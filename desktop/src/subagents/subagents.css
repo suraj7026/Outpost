@@ -47,6 +47,7 @@
 .subagent-card-footer .subagent-copy-notice { flex: 1; }
 .subagent-run-panel { min-height: 0; height: 100%; max-width: 100%; border-left: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; overflow: hidden; }
 .subagent-inspector-header { display: flex; align-items: center; justify-content: space-between; flex: none; min-height: 48px; gap: 8px; padding: 6px 14px 6px 20px; border-bottom: 1px solid var(--line); }
+.subagent-run-panel .subagent-inspector-header { padding-right: 58px; }
 .subagent-inspector-header > span { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; min-width: 0; }
 .subagent-inspector-header > span > svg { flex: none; }
 .subagent-run-heading { padding: 21px 24px 18px; flex: none; min-width: 0; }

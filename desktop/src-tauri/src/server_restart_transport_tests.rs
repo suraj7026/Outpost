@@ -62,7 +62,7 @@ fn bootstrap_command_is_short_and_contains_only_loader_and_trusted_metadata() {
     assert!(!command.contains(&STANDARD.encode(source)));
     assert!(!command.contains("fixture-secret"));
     assert!(!command.contains("resetId"));
-    for privilege in ["", "sudo -n -- ", PASSWORD_PRIVILEGE] {
+    for privilege in ["", "/usr/bin/sudo -n -- ", PASSWORD_PRIVILEGE] {
         assert!(privilege.len() + command.len() < MAX_RESTART_COMMAND);
     }
     let grown = vec![b'#'; MAX_HELPER_BYTES];
@@ -191,7 +191,7 @@ fn synthetic_ssh_rejects_legacy_json_only_and_unverified_prefixes() {
     args.extend([
         "--".into(),
         f.entry.target.host.clone(),
-        format!("sudo -n -- {}", helper_command().unwrap()),
+        format!("/usr/bin/sudo -n -- {}", helper_command().unwrap()),
     ]);
     let valid = helper_frame(Zeroizing::new(Vec::new()), HELPER.as_bytes(), &packet).unwrap();
     let mut wrong_hash = valid.to_vec();

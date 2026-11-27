@@ -38,10 +38,10 @@ assert '-oStrictHostKeyChecking=yes' in sys.argv
 assert len(sys.argv[-1].encode()) < 8192
 command=shlex.split(sys.argv[-1])
 stream=sys.stdin.buffer
-if command[:6] == ['sudo','-k','-S','-p','','--']:
+if command[:6] == ['/usr/bin/sudo','-k','-S','-p','','--']:
     assert stream.readline() == b'fixture-secret\n'
     command=command[6:]
-elif command[:3] == ['sudo','-n','--']:
+elif command[:3] == ['/usr/bin/sudo','-n','--']:
     command=command[3:]
 assert len(command) == 8 and command[:5] == ['/usr/bin/python3','-I','-B','-S','-c']
 loader=base64.b64encode((root/'setup_restart_bootstrap.py').read_bytes()).decode('ascii')
@@ -65,7 +65,7 @@ if (root/'pause-helper-mode').exists() and (root/'pause-helper-mode').read_text(
         time.sleep(0.01)
 base={'schemaVersion':1,'resetId':r['resetId'],**{k:r['expected'][k] for k in ('operationId','environmentId','releaseId')}}
 if r['mode']=='stop':
-    assert 'sudo ' in sys.argv[-1]
+    assert sys.argv[-1].startswith('/usr/bin/sudo ')
     (root/'active').unlink(missing_ok=True)
     raise SystemExit(0)
 preparation=root/'recovery-preparation.json'
@@ -297,8 +297,8 @@ fn native_contract_scope_and_purpose_auth_are_separate() {
         .unwrap()
         .as_str()
         .unwrap();
-    assert!(command.starts_with("sudo -n -- /usr/bin/python3 -I -B -S -c"));
-    assert_eq!(command, format!("sudo -n -- {}", helper_command().unwrap()));
+    assert!(command.starts_with("/usr/bin/sudo -n -- /usr/bin/python3 -I -B -S -c"));
+    assert_eq!(command, format!("/usr/bin/sudo -n -- {}", helper_command().unwrap()));
     for mode in ["review", "stop", "apply"] {
         let script = authorization::script(
             authorization::Purpose::from_mode(mode).unwrap(),

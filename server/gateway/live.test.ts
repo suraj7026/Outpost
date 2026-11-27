@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ledger } from '../core/ledger.js';
 import { id } from '../core/contracts.js';
+import { httpRequestSigningPayload } from '../environment/contracts.js';
 import { Coordinator, publicKinds } from './coordinator.js';
 import { digest } from '../core/contracts.js';
 import { httpServer } from './http.js';
@@ -21,7 +22,7 @@ test('signed SSE streams partial output, reconnects from snapshots, and closes o
   const base = `http://127.0.0.1:${address.port}`, abort = new AbortController();
   const connect = async (valid = true) => {
     const bytes = Buffer.from(JSON.stringify({ deviceId,issuedAt: Date.now(),type: 'subscribe',payload: {} }));
-    return fetch(`${base}/v1/stream`,{ method: 'POST',body: bytes,signal: AbortSignal.any([abort.signal,AbortSignal.timeout(5000)]),headers: { 'x-outpost-signature': valid ? sign(null,bytes,keys.privateKey).toString('base64') : 'invalid' } });
+    return fetch(`${base}/v1/stream`,{ method: 'POST',body: bytes,signal: AbortSignal.any([abort.signal,AbortSignal.timeout(5000)]),headers: { 'x-outpost-signature': valid ? sign(null,httpRequestSigningPayload('POST','/v1/stream',bytes),keys.privateKey).toString('base64') : 'invalid' } });
   };
   try {
     assert.notEqual((await connect(false)).status,200);
@@ -110,7 +111,7 @@ test('automation.preview and automation.delete enforce revisions, idempotency, s
   const base = `http://127.0.0.1:${address.port}`, abort = new AbortController();
   const post = async (path: string, body: object) => {
     const bytes = Buffer.from(JSON.stringify(body));
-    return fetch(`${base}${path}`, { method: 'POST', body: bytes, headers: { 'x-outpost-signature': sign(null, bytes, keys.privateKey).toString('base64') } });
+    return fetch(`${base}${path}`, { method: 'POST', body: bytes, headers: { 'x-outpost-signature': sign(null, httpRequestSigningPayload('POST', path, bytes), keys.privateKey).toString('base64') } });
   };
   const cmd = (type: string, aggregateId: string, expectedRevision: number, payload: object, idempotencyKey = id()) => ({
     protocolVersion: 1, commandId: id(), idempotencyKey, deviceId, issuedAt: Date.now(), type, aggregateId, expectedRevision, payload,
@@ -140,7 +141,7 @@ test('automation.preview and automation.delete enforce revisions, idempotency, s
 
     // 2. Open SSE stream before saving/deleting
     const subBytes = Buffer.from(JSON.stringify({ deviceId, issuedAt: Date.now(), type: 'subscribe', payload: {} }));
-    const streamRes = await fetch(`${base}/v1/stream`, { method: 'POST', body: subBytes, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]), headers: { 'x-outpost-signature': sign(null, subBytes, keys.privateKey).toString('base64') } });
+    const streamRes = await fetch(`${base}/v1/stream`, { method: 'POST', body: subBytes, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]), headers: { 'x-outpost-signature': sign(null, httpRequestSigningPayload('POST', '/v1/stream', subBytes), keys.privateKey).toString('base64') } });
     assert.equal(streamRes.status, 200);
     const reader = streamRes.body!.getReader(), decoder = new TextDecoder(); let buffer = '';
     const nextFrame = async (): Promise<Record<string, unknown>> => {
@@ -247,4 +248,80 @@ test('restart preserves checkpoints but marks live records interrupted',() => {
     const record = db.need('message',messageId);
     assert.equal(record.data.streaming,false); assert.equal(record.data.interrupted,true); assert.equal(record.data.text,'checkpoint');
   } finally { db.close(); rmSync(coordinator.root,{ recursive: true,force: true }); }
+});
+
+test('LiveFeed.serve() fails before flushing headers on snapshot error, survives transient poll failures, resyncs on compaction, and clears timers on close', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-live-resilience-'));
+  const db = new Ledger(join(root, 'ledger.sqlite'));
+  const coordinator = new Coordinator(db, root);
+  const keys = generateKeyPairSync('ed25519'), deviceId = id();
+  coordinator.devices.pair(deviceId, 'fixture', keys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64'));
+  const server = httpServer(coordinator, 'unused');
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+  const abort = new AbortController();
+  const openStream = () => {
+    const bytes = Buffer.from(JSON.stringify({ deviceId, issuedAt: Date.now(), type: 'subscribe', payload: {} }));
+    return fetch(`${base}/v1/stream`, {
+      method: 'POST',
+      body: bytes,
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]),
+      headers: { 'x-outpost-signature': sign(null, httpRequestSigningPayload('POST', '/v1/stream', bytes), keys.privateKey).toString('base64') },
+    });
+  };
+  try {
+    // 1) Snapshot error occurs BEFORE headers are sent -> returns clean HTTP 400 JSON, no ERR_HTTP_HEADERS_SENT crash.
+    const originalSnapshot = db.snapshot.bind(db);
+    let failSnapshotOnce = true;
+    t.mock.method(db, 'snapshot', (kinds: string[]) => {
+      if (failSnapshotOnce) { failSnapshotOnce = false; throw new Error('simulated_snapshot_failure'); }
+      return originalSnapshot(kinds);
+    });
+    const failed = await openStream();
+    assert.equal(failed.status, 400);
+    assert.equal((await failed.json() as { error: string }).error, 'invalid_request');
+
+    // 2) Open healthy stream, inject transient db.events() error, and confirm stream survives and still delivers events.
+    const originalEvents = db.events.bind(db);
+    let failPollCount = 2;
+    t.mock.method(db, 'events', (after?: number, limit?: number) => {
+      if (failPollCount > 0) { failPollCount--; throw new Error('SQLITE_BUSY'); }
+      return originalEvents(after, limit);
+    });
+    const res = await openStream();
+    assert.equal(res.status, 200);
+    const reader = res.body!.getReader(), decoder = new TextDecoder();
+    let buffer = '';
+    const next = async (): Promise<Record<string, unknown>> => {
+      while (!buffer.includes('\n\n')) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+      const end = buffer.indexOf('\n\n'), frame = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      return JSON.parse(frame.slice(6));
+    };
+    assert.equal((await next()).type, 'snapshot');
+    db.put('task', id(), 0, { goal: 'after transient poll error' });
+    const recordsFrame = await next();
+    assert.equal(recordsFrame.type, 'records');
+
+    // 3) Pending debounce timers in LiveFeed.timers are cleared by close().
+    const msgId = id(), taskId = id();
+    coordinator.live.publish('message', msgId, { taskId, text: 'first' });
+    coordinator.live.publish('message', msgId, { taskId, text: 'second-debounced' });
+    const timersMap = (coordinator.live as unknown as { timers: Map<string, ReturnType<typeof setTimeout>> }).timers;
+    assert.equal(timersMap.size, 1);
+    coordinator.live.close();
+    assert.equal(timersMap.size, 0);
+    await reader.cancel();
+  } finally {
+    abort.abort();
+    coordinator.live.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

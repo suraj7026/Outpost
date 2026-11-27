@@ -1,0 +1,77 @@
+.error-boundary-root {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg, #0f1011);
+  color: var(--text, #ededef);
+  overflow: auto;
+  z-index: 1000;
+}
+
+.error-boundary-pane {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 1 auto;
+  min-height: 220px;
+  width: 100%;
+  padding: 24px;
+  background: var(--surface, #16171a);
+  color: var(--text, #ededef);
+  overflow: auto;
+}
+
+.error-boundary-card {
+  width: 100%;
+  max-width: 520px;
+  padding: 24px;
+  border-radius: 14px;
+  border: 1px solid var(--line, #26282c);
+  background: var(--surface, #16171a);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.error-boundary-pane .error-boundary-card {
+  background: var(--raised, #1c1d21);
+}
+
+.error-boundary-card h1,
+.error-boundary-card h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--text, #ededef);
+}
+
+.error-boundary-card p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted, #a1a3a8);
+}
+
+.error-boundary-summary {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #26282c);
+  background: var(--bg, #0f1011);
+  color: var(--danger, #f3a49e);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.error-boundary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}

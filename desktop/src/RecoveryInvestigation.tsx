@@ -8,7 +8,7 @@ import { chosenModel, type ModelRef } from './agent/types';
 import { preferredCloudModel } from './models';
 import { Button, Dialog } from './Interface';
 import { ControlMode, ControlModeHelp } from './ComposerControls';
-import { modeBlocker, supportsAuto, type ControlMode as Mode } from './control-mode';
+import { modeBlocker, type ControlMode as Mode } from './control-mode';
 import { manualRecoverySteps, parseRecoveryReport, recoverySummary, type RecoveryReport } from './recovery-diagnostics';
 import './recovery-investigation.css';
 
@@ -88,7 +88,7 @@ export default function RecoveryInvestigation({ connection, onClose, openChat }:
       if (blocked) { setNotice(blocked); return; }
       const id = crypto.randomUUID();
       setSubmitted(true);
-      const result = await owner.command('recovery.investigate', id, 0, { ...selection, ...(supportsAuto(latest.runtime) ? { mode } : {}) });
+      const result = await owner.command('recovery.investigate', id, 0, { ...selection, mode });
       if (!mounted.current || key !== currentEvidence.current) return;
       if (result) {
         setCreatedId(id);

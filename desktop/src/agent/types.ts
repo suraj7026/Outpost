@@ -14,6 +14,16 @@ export type Login = { id: string; providerId: string; method: string; expiresAt:
     { type: 'auth_url'; url: string; instructions?: string } |
     { type: 'device_code'; userCode: string; verificationUri: string })[] };
 export const providerLabel = (id: string) => id === 'ollama-cloud' ? 'Ollama' : id === 'outpost-ollama' ? 'Ollama (previous connection)' : id;
+
+/** Readable model name from an id. `deepseek-v4.1-flash` → `deepseek v4.1 flash`, `gpt-5.6-sol` → `gpt 5.6 Sol`. */
+export function modelDisplayName(modelId: string): string {
+  const trimmed = modelId.trim();
+  if (!trimmed || /\s/.test(trimmed)) return trimmed;
+  const withoutTag = trimmed.replace(/:(?:cloud|latest)$/i, '').replace(/-cloud$/i, '');
+  const parts = withoutTag.split(/[-_]+/).filter(Boolean);
+  if (parts.length === 1) return parts[0];
+  return parts.map(part => part.toLowerCase() === 'sol' ? 'Sol' : part).join(' ');
+}
 export const sameModel = (a: ModelRef | null | undefined, b: ModelRef | null | undefined) =>
   !!a && !!b && a.providerId === b.providerId && a.modelId === b.modelId;
 export function chosenModel(catalogue: Catalogue | null, selected: ModelRef | null, initial?: ModelRef | null): ModelRef | null {

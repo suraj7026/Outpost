@@ -100,9 +100,15 @@ fn server_observed(
                     .expect("signature");
                 let sig =
                     ed25519_dalek::Signature::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+                let mut request_line = header.split_ascii_whitespace();
+                let method = request_line.next().unwrap();
+                let target = request_line.next().unwrap();
+                let absolute = reqwest::Url::parse(target).ok();
+                let path = absolute.as_ref().map_or(target, |url| url.path());
+                let signed = http_request_signing_payload(method, path, body);
                 SigningKey::from_bytes(&[7; 32])
                     .verifying_key()
-                    .verify_strict(body, &sig)
+                    .verify_strict(&signed, &sig)
                     .unwrap();
                 assert_eq!(
                     value["protocolVersion"],

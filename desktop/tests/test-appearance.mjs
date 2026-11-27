@@ -323,7 +323,7 @@ async function checkThemePreferences() {
     await checkTheme(page, 'auto', 'dark');
     await themeRadio(page, 'light').check();
     await nativeTheme(page, 'light');
-    assert.deepEqual(await savedAppearance(page), { ...preferences, theme: 'light', conversationDetail: 'compact', startupPage: 'home' }, 'Theme validation and selection preserve every other appearance preference and initialize conversation detail'); checks++;
+    assert.deepEqual(await savedAppearance(page), { ...preferences, theme: 'light', conversationDetail: 'compact', startupPage: 'home', font: 'google', fontSize: 14 }, 'Theme validation and selection preserve every other appearance preference and initialize conversation detail'); checks++;
     await page.reload();
     await page.getByRole('heading', { name: 'Settings', exact: true, level: 1 }).waitFor();
     await checkTheme(page, 'light', 'light');

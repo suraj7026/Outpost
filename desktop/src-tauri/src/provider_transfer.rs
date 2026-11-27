@@ -113,17 +113,45 @@ pub struct Selection {
     id: String,
     replace: bool,
 }
-#[tauri::command]
-pub async fn provider_transfer_start(
-    registry: tauri::State<'_, environments::Registry>,
+
+async fn authorize_transfer_native(
+    title: String,
+    message: String,
+    button: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        native_authorization::confirm_action(&title, &message, &button, &cancelled)
+            .map_err(|error| format!("Provider credential transfer not authorized: {error}"))
+    })
+    .await
+    .map_err(|_| "Native authorization interrupted".to_string())?
+}
+
+async fn provider_transfer_start_with<F, Fut>(
+    registry: &environments::Registry,
     review_id: String,
     operation_id: String,
     selection: Vec<Selection>,
     approved: bool,
-) -> Result<Value, String> {
+    authorize: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(String, String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     environments::validate_id(&operation_id)?;
     if !approved || selection.is_empty() || selection.len() > 16 {
         return Err("Review and approve selected providers first".into());
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for item in &selection {
+        if item.id.trim().is_empty()
+            || item.id.chars().any(char::is_control)
+            || !seen_ids.insert(item.id.clone())
+        {
+            return Err("Invalid or duplicate provider selection".into());
+        }
     }
     let review = REVIEWS
         .lock()
@@ -135,16 +163,57 @@ pub async fn provider_transfer_start(
     }
     let from = registry.get(&review.source)?;
     let to = registry.get(&review.destination)?;
+    let from_meta = registry.environment_snapshot(&review.source)?;
+    let to_meta = registry.environment_snapshot(&review.destination)?;
     let providers = review.inventory["providers"]
         .as_array()
         .ok_or("Invalid source inventory")?;
     let mut selected = Vec::new();
+    let mut summary_ids = Vec::new();
     for item in selection {
         let provider = providers
             .iter()
             .find(|p| p["id"].as_str() == Some(&item.id))
             .ok_or("Provider was not reviewed")?;
+        summary_ids.push(if item.replace {
+            format!("{} (replace)", item.id)
+        } else {
+            item.id.clone()
+        });
         selected.push(json!({"provider":provider,"replace":item.replace}));
+    }
+    let title = "Outpost provider credential transfer".to_string();
+    let button = "Export and transfer credentials".to_string();
+    let message = format!(
+        "Export provider credentials [{}] from \"{}\" ({}, id {}) to \"{}\" ({}, id {})? Credentials are sealed for the destination server and never returned to the app page.",
+        summary_ids.join(", "),
+        from_meta.label(),
+        from_meta.active_route(),
+        review.source,
+        to_meta.label(),
+        to_meta.active_route(),
+        review.destination,
+    );
+    authorize(title, message, button).await?;
+    // Revalidate ownership and routes after native OS confirmation to prevent route swaps.
+    let from_after = registry.environment_snapshot(&review.source)?;
+    let to_after = registry.environment_snapshot(&review.destination)?;
+    if from_after.active_route() != from_meta.active_route()
+        || from_after.ssh_binding() != from_meta.ssh_binding()
+        || to_after.active_route() != to_meta.active_route()
+        || to_after.ssh_binding() != to_meta.ssh_binding()
+    {
+        return Err(
+            "Server route or SSH binding changed during authorization; review transfer again."
+                .into(),
+        );
+    }
+    let from = registry.get(&review.source)?;
+    let to = registry.get(&review.destination)?;
+    if from.removed.load(std::sync::atomic::Ordering::SeqCst)
+        || to.removed.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err("Environment removed during authorization".into());
     }
     let ticket = to
         .agent_request(json!({"type":"transfer.prepare","operationId":operation_id,
@@ -158,4 +227,23 @@ pub async fn provider_transfer_start(
         .agent_request(json!({"type":"transfer.apply","sealed":packet}))
         .await?;
     Ok(public_receipt(&result))
+}
+
+#[tauri::command]
+pub async fn provider_transfer_start(
+    registry: tauri::State<'_, environments::Registry>,
+    review_id: String,
+    operation_id: String,
+    selection: Vec<Selection>,
+    approved: bool,
+) -> Result<Value, String> {
+    provider_transfer_start_with(
+        &registry,
+        review_id,
+        operation_id,
+        selection,
+        approved,
+        authorize_transfer_native,
+    )
+    .await
 }

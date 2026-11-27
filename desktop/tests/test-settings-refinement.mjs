@@ -7,7 +7,7 @@ import { openSettings, settingsTestAssets } from '../settings-test-navigation.mj
 const engineName = process.env.OUTPOST_TEST_BROWSER || 'chromium';
 assert.ok(['chromium', 'webkit'].includes(engineName), 'OUTPOST_TEST_BROWSER must be chromium or webkit');
 const storageKey = 'outpost.appearance.v1';
-const defaults = { startupPage: 'home', theme: 'auto', conversationWidth: 'narrow', conversationDetail: 'compact', frosted: false, opacity: 45, sidebarCollapsed: false };
+const defaults = { startupPage: 'home', theme: 'auto', font: 'google', conversationWidth: 'narrow', conversationDetail: 'compact', frosted: false, opacity: 45, sidebarCollapsed: false };
 const groups = [
   { title: 'On startup', name: 'startup-page', key: 'startupPage', options: [['New task home page', 'home'], ['Last working page', 'last']] },
   { title: 'Theme', name: 'theme', key: 'theme', options: [['Auto', 'auto'], ['Light', 'light'], ['Dark', 'dark']] },
@@ -83,6 +83,7 @@ function installFixture({ origin, storageKey, defaults, options }) {
       if (command === 'sidebar_pointer_inside') return false;
       if (command === 'setup_list' || command === 'setup_history_list') return [];
       if (command === 'automatic_updates_status' || command === 'automatic_updates_tick') return { enabled: false, targets: [], activeEnvironmentId: null, servers: [] };
+if (command === 'server_update_status' || command === 'server_update_check') return { environmentId: args?.environmentId ?? null, bundled: { id: "host-aaaaaaaaaaaaaaaaaaaa", size: 1024, sha256: "a".repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: "host-aaaaaaaaaaaaaaaaaaaa", previousRelease: null, state: "idle", stage: "Ready", operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
       if (command === 'environment_list') return { registry: { version: 1, legacyMutationsRetired: false, selectedEnvironmentId: null, environments: {} }, legacy: { endpoint: 'https://settings.invalid', pending: false } };
       if (command === 'connection_info') return { endpoint: 'https://settings.invalid', deviceId: 'settings-fixture', publicKey: '', pending: false, nativeSidebar: false, lifecycle: { state: 'connected', error: null } };
       if (command === 'query') {
@@ -159,8 +160,8 @@ async function saved(page, expected) {
 
 async function semantics(page, route) {
   const sections = page.locator('.appearance-controls > .ui-section');
-  equal(await sections.locator('.ui-section-heading h2').allTextContents(), ['Startup', 'Theme', 'Conversation', 'Window'], 'Four ordered shared sections');
-  equal(await sections.count(), 4, 'Exactly four sections');
+  equal(await sections.locator('.ui-section-heading h2').allTextContents(), ['Startup', 'Theme', 'Type', 'Conversation', 'Window'], 'Five ordered shared sections');
+  equal(await sections.count(), 5, 'Exactly five sections');
   equal(await page.locator('.settings-workspace .settings-link-list').count(), 0, 'Settings is not the old navigation menu');
   if (route === '#settings') equal(await page.locator('.page-heading .settings-header-icon svg').count(), 1, 'Root header has an icon');
   for (const group of groups) {
@@ -224,6 +225,10 @@ async function exercise(page, route, scheme) {
   await semantics(page, route);
   await noOverflow(page);
   equal(await page.locator('html').getAttribute('data-theme'), scheme, 'Auto resolves to the system scheme');
+  equal(await page.locator('html').getAttribute('data-font'), 'google', 'Google Sans is the default interface font');
+  check(await page.locator('nav[aria-label="Main navigation"] button', { hasText: 'Machines' }).evaluate(node => getComputedStyle(node).textTransform === 'none'), 'Google Sans keeps menu names as written');
+  const font = page.getByRole('combobox', { name: 'Font', exact: true });
+  equal(await font.evaluate(node => node.tagName === 'SELECT' && [...node.options].map(option => [option.label, option.value])), [['Google Sans', 'google'], ['Selawik', 'selawik']], 'Font is a dropdown of Google Sans and Selawik');
   check(await page.locator('#glass-opacity').isDisabled(), 'Opacity starts disabled with frost off');
   await previewState(page, 'off', false);
   for (const group of groups) {
@@ -239,6 +244,15 @@ async function exercise(page, route, scheme) {
     await page.keyboard.press('ArrowRight');
     check(await groupFor(page, group.title).getByRole('radio').nth(1).isChecked(), `${group.title} supports native arrow-key selection`);
   }
+  await font.selectOption('selawik');
+  await saved(page, { font: 'selawik' });
+  check(await page.evaluate(() => {
+    const family = getComputedStyle(document.body).fontFamily;
+    return document.documentElement.dataset.font === 'selawik' && family.startsWith('Selawik') && !family.includes('Segoe');
+  }), 'Selawik selection uses only the bundled face');
+  await font.selectOption('google');
+  await saved(page, { font: 'google' });
+  await font.selectOption('selawik');
   await groupFor(page, 'Theme').getByRole('radio', { name: 'Auto', exact: true }).check();
   await page.emulateMedia({ colorScheme: scheme === 'dark' ? 'light' : 'dark' });
   await page.waitForFunction(expected => document.documentElement.dataset.theme === expected, scheme === 'dark' ? 'light' : 'dark');
@@ -277,12 +291,24 @@ async function exercise(page, route, scheme) {
   }, expanded);
   check(true, 'Both preview sidebar and main pane move when collapsed');
   await noOverflow(page);
-  const expected = { startupPage: 'last', theme: 'dark', conversationWidth: 'wide', conversationDetail: 'extended', frosted: true, opacity: 64, sidebarCollapsed: true };
+  const fontSize = page.getByRole('slider', { name: 'Font size', exact: true });
+  await fontSize.fill('5');
+  await saved(page, { fontSize: 18 });
+  check(await page.evaluate(() => document.documentElement.dataset.fontSize === '18' && getComputedStyle(document.querySelector('.ui-row-content > strong')).fontSize === '18px'), 'Font size 18 scales interface text');
+  await page.getByRole('button', { name: '14', exact: true }).click();
+  await saved(page, { fontSize: 14 });
+  await page.getByRole('button', { name: '18', exact: true }).click();
+  await noOverflow(page);
+  check(await page.locator('nav[aria-label="Main navigation"] button', { hasText: 'Machines' }).evaluate(node => getComputedStyle(node).textTransform === 'lowercase'), 'Selawik lowercases menu names');
+  check(await page.locator('.page-heading h1').evaluate(node => getComputedStyle(node).textTransform === 'lowercase'), 'Selawik lowercases the page name');
+  const expected = { startupPage: 'last', theme: 'dark', font: 'selawik', fontSize: 18, conversationWidth: 'wide', conversationDetail: 'extended', frosted: true, opacity: 64, sidebarCollapsed: true };
   await saved(page, expected);
   await page.reload();
   await ready(page, route);
   await saved(page, expected);
   for (const group of groups) check(await groupFor(page, group.title).locator(`input[value="${expected[group.key]}"]`).isChecked(), `${group.title} restores after reload`);
+  equal(await page.getByRole('combobox', { name: 'Font', exact: true }).inputValue(), 'selawik', 'Selawik restores after reload');
+  equal(await page.getByRole('slider', { name: 'Font size', exact: true }).inputValue(), '5', 'Font size pick restores after reload');
   check(await toggle(page, 'Frosted glass').isChecked() && await toggle(page, 'Collapse sidebar').isChecked(), 'Both switches restore after reload');
   equal(await range.inputValue(), '64', 'Opacity restores after reload');
   await previewState(page, 'on', true);

@@ -30,8 +30,11 @@ def metadata(path: Path) -> str:
 
 def executable(path: Path, prefix: Path) -> bool:
     """Allow in-prefix runtime links, including shared Node and Python."""
-    target = path.resolve(strict=True)
-    info = target.stat()
+    try:
+        target = path.resolve(strict=True)
+        info = target.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     return (target.is_relative_to(prefix) and stat.S_ISREG(info.st_mode)
             and bool(info.st_mode & 0o111) and not info.st_mode & 0o022)
 
@@ -87,33 +90,56 @@ def inspect(root: Path, browser: bool, full_control: bool, uv_dirs: list[Path],
         findings.append('current: expected a valid symlink to a protected directory under releases/')
         release = None
 
+    is_v2 = bool(release is not None and (release / 'server/main.js').is_file())
+
+    def protected_regular(path: Path, expected_mode: int) -> bool:
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == uid and stat.S_IMODE(info.st_mode) == expected_mode)
+
     if release is not None:
-        check('Node: missing, broken, insecure or non-executable node/bin/node',
-              lambda: executable(release / 'node/bin/node', prefix))
+        check('Node: missing, broken, insecure or non-executable node binary',
+              lambda: (
+                  executable(prefix / 'runtimes/node/bin/node', prefix)
+                  or (not is_v2 and executable(release / 'node/bin/node', prefix))
+              ))
         if browser:
-            project = release / 'server/browser-engine'
-            check('Python: missing, broken, insecure or non-executable browser venv interpreter',
-                  lambda: executable(project / '.venv/bin/python', prefix))
-            check('uv: missing, broken, insecure or non-executable node/bin/uv',
-                  lambda: executable(release / 'node/bin/uv', prefix))
-            check('uv.lock: missing or invalid browser dependency lock',
-                  lambda: bool(tomllib.loads(metadata(project / 'uv.lock')).get('package')))
-
-            def browser_cache() -> bool:
+            def browser_runtime() -> bool:
                 pins = json.loads(metadata(release / 'deploy/environment/runtime-pins.json'))
-                slot = pins['camoufoxVersion'] + '-' + pins['camoufoxBuild']
-                if not re.fullmatch(r'[A-Za-z0-9.-]+', slot) or slot in ('.', '..'):
+                if pins.get('browserRuntime') != 'playwright-x11-v2':
                     return False
-                cache = release / 'browsers/camoufox/browsers/official' / slot
-                if cache.resolve(strict=True) != cache:
+                ext = 'js' if is_v2 else 'ts'
+                browser_dir = release / 'server/browser'
+                if not all((browser_dir / f'{name}.{ext}').is_file() for name in ('engine', 'display', 'sessions')):
                     return False
-                version = json.loads(metadata(cache / 'version.json'))
-                return (all(version[key] == pins[pin] for key, pin in (
-                    ('version', 'camoufoxVersion'), ('build', 'camoufoxBuild'),
-                    ('interface', 'camoufoxInterface'), ('sha256', 'camoufoxSha256')))
-                    and executable(cache / 'camoufox-bin', cache))
+                if not (release / 'node_modules/playwright-core/package.json').is_file():
+                    return False
+                policy_path = root / 'etc/opt/chrome/policies/managed/outpost.json'
+                if policy_path.exists() or root == Path('/'):
+                    try:
+                        policy = json.loads(metadata(policy_path))
+                    except (OSError, ValueError):
+                        return False
+                    if policy.get('DeveloperToolsAvailability') == 2 or policy.get('BrowserSignin') != 0:
+                        return False
+                    blocklist = policy.get('URLBlocklist')
+                    allowlist = policy.get('URLAllowlist')
+                    if not isinstance(blocklist, list) or 'chrome://*' not in blocklist:
+                        return False
+                    if not isinstance(allowlist, list) or 'chrome://new-tab-page' not in allowlist:
+                        return False
+                if root != Path('/'):
+                    return True
+                core_x11_bins = ('/usr/bin/openbox', '/usr/bin/xauth')
+                has_xvnc = Path('/usr/bin/Xvnc').is_file()
+                has_xvfb_vnc = Path('/usr/bin/Xvfb').is_file() and Path('/usr/bin/x11vnc').is_file()
+                chrome_bins = ('/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser')
+                return all(Path(p).is_file() for p in core_x11_bins) and (has_xvnc or has_xvfb_vnc) and any(Path(p).is_file() for p in chrome_bins)
 
-            check('Browser cache: missing executable or metadata does not match Camoufox pins', browser_cache)
+            check('Browser runtime: missing playwright-x11-v2 engine modules, playwright-core, valid Chrome policy, or system X11/Chrome binaries', browser_runtime)
 
     for name, mode in [('coordinator', 0o700), ('worker', 0o700), ('workspaces', 0o2770)]:
         def data_mode() -> bool:
@@ -121,10 +147,30 @@ def inspect(root: Path, browser: bool, full_control: bool, uv_dirs: list[Path],
             return stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == mode
         check(f'Data permissions: {name} must be a directory with mode {mode:04o}', data_mode)
 
+    if is_v2:
+        check('Updater publisher key: /etc/outpost-native/publisher.pub must be a 0644 root-owned regular file',
+              lambda: protected_regular(config / 'publisher.pub', 0o644))
+        check('Updater CLI: /usr/local/bin/outpost-ctl must be a 0755 root-owned regular file',
+              lambda: any(
+                  protected_regular(root / rel, 0o755)
+                  for rel in ('usr/local/bin/outpost-ctl', 'usr/local/sbin/outpost-ctl')
+              ))
+        check('Updater socket unit: outpost-updater.socket must be a 0644 root-owned regular file',
+              lambda: protected_regular(units / 'outpost-updater.socket', 0o644))
 
-    for name, user, entry in [('worker', 'outpost-pi', 'server/pi-worker/main.ts'),
-                              ('coordinator', 'outpost-coord', 'server/main.ts'),
-                              *([('host', 'root', 'deploy/agent/host-executor.mjs')] if full_control else [])]:
+        def update_dirs_valid() -> bool:
+            u_info = (data / 'update').lstat()
+            i_info = (data / 'update/incoming').lstat()
+            return (stat.S_ISDIR(u_info.st_mode) and u_info.st_uid == uid and stat.S_IMODE(u_info.st_mode) == 0o750
+                    and stat.S_ISDIR(i_info.st_mode) and stat.S_IMODE(i_info.st_mode) == 0o750)
+
+        check('Updater directories: update (0750 root) and update/incoming (0750) permissions invalid', update_dirs_valid)
+
+    for name, user, entry_v1, entry_v2 in [
+        ('worker', 'outpost-pi', 'server/pi-worker/main.ts', 'server/pi-worker/main.js'),
+        ('coordinator', 'outpost-coord', 'server/main.ts', 'server/main.js'),
+        *([('host', 'root', 'deploy/agent/host-executor.mjs', 'deploy/agent/host-executor.mjs')] if full_control else []),
+    ]:
         check(f'Config permissions: {name}.env must be a protected, singly linked 0600 file',
               lambda: env_mode(config, f'{name}.env', uid, fix))
 
@@ -135,10 +181,13 @@ def inspect(root: Path, browser: bool, full_control: bool, uv_dirs: list[Path],
             args = '' if name == 'host' else ' --import tsx'
             # A fixture mirrors absolute installed paths, not the fixture's temporary prefix.
             installed = Path('/') / release.relative_to(root)
-            required = {'User': [user], 'EnvironmentFile': [f'{CONFIG}/{name}.env'],
-                        'ExecStart': [f'{installed}/node/bin/node{args} {installed}/{entry}']}
+            v2_exec = f'{PREFIX}/runtimes/node/bin/node {PREFIX}/current/{entry_v2}'
+            allowed_execs = {v2_exec} if is_v2 else {
+                f'{installed}/node/bin/node{args} {installed}/{entry_v1}',
+                f'{PREFIX}/runtimes/node/bin/node{args} {PREFIX}/current/{entry_v1}',
+            }
             service = False
-            values: dict[str, list[str]] = {key: [] for key in required}
+            values: dict[str, list[str]] = {'User': [], 'EnvironmentFile': [], 'ExecStart': []}
             for line in metadata(unit).splitlines():
                 line = line.strip()
                 if line.startswith('['):
@@ -146,7 +195,10 @@ def inspect(root: Path, browser: bool, full_control: bool, uv_dirs: list[Path],
                 key, sep, value = line.partition('=')
                 if service and sep and key.strip() in values:
                     values[key.strip()].append(value.strip())
-            return values == required
+            return (values['User'] == [user]
+                    and values['EnvironmentFile'] == [f'{CONFIG}/{name}.env']
+                    and len(values['ExecStart']) == 1
+                    and values['ExecStart'][0] in allowed_execs)
 
         check(f'Systemd unit: {name} missing, unsafe or does not match the active release', unit_valid)
 
@@ -173,7 +225,7 @@ def main() -> int:
     mode.add_argument('--check', action='store_true')
     mode.add_argument('--fix', action='store_true', help='only tighten protected native env files to 0600')
     parser.add_argument('--root', type=Path, default=Path('/'), help='alternate fixture filesystem root')
-    parser.add_argument('--browser', action='store_true', help='check the optional Camoufox installation')
+    parser.add_argument('--browser', action='store_true', help='check the optional Chrome X11 virtual display runtime')
     parser.add_argument('--full-control', action='store_true', help='check the optional host executor unit')
     parser.add_argument('--uv-lock-dir', action='append', type=Path, default=[], help='inspect a known uv lock directory (repeatable; nonrecursive)')
     parser.add_argument('--stale-seconds', type=int, default=86400)

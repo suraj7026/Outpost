@@ -27,7 +27,7 @@ export function workspaceFixture(options = {}) {
         const attachmentText = `# Retrieved attachment ${marker}\nArtifact bytes, not metadata.\n`;
         records.push(row('artifact', `${taskId}-attachment`, { taskId, name: 'attachment.md', mime: 'text/markdown', size: Buffer.byteLength(attachmentText), hash: hash(attachmentText) }, 6));
       }
-      if (!options.empty) records.push(row('browser', taskId, { taskId, state: 'running', mode: 'direct', engine: 'camoufox', url: 'https://workspace-browser.invalid/research', action: 'Reading synthetic page' }, 7));
+      if (!options.empty) records.push(row('browser', taskId, { taskId, state: 'running', mode: 'direct', engine: 'chrome-x11', url: 'https://workspace-browser.invalid/research', action: 'Reading synthetic page' }, 7));
     }
     const artifacts = Object.fromEntries([workspaceTask, workspaceOtherTask].map(taskId => {
       const taskLabel = taskId === workspaceTask ? 'Shared workspace task' : 'Other workspace task';
@@ -80,6 +80,17 @@ export function installWorkspaceTransport({ registry, states }) {
       if (command === 'environment_list') return { registry: structuredClone(registry), legacy: { endpoint: null, pending: false } };
       if (command === 'setup_list') return [];
       if (['automatic_updates_status', 'automatic_updates_tick'].includes(command)) return structuredClone(control.automaticStatus);
+      if (['server_update_status', 'server_update_check'].includes(command)) {
+        const envId = args.environmentId;
+        const override = control.serverUpdateStatus?.[envId];
+        if (override) return structuredClone(override);
+        return {
+          environmentId: envId,
+          bundled: { id: 'host-aaaaaaaaaaaaaaaaaaaa', size: 1024, sha256: 'a'.repeat(64) },
+          server: { schema: 2, updaterReady: true, currentRelease: 'host-aaaaaaaaaaaaaaaaaaaa', previousRelease: null, state: 'idle', stage: 'Ready', operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: ['host-aaaaaaaaaaaaaaaaaaaa'] },
+          updateAvailable: false,
+        };
+      }
       if (command === 'connection_info') return { endpoint: null, pending: false, nativeSidebar: false };
       if (command === 'disconnect' && !args.pause) return;
       if (command === 'environment_select' && states[args.environmentId]) { registry.selectedEnvironmentId = args.environmentId; return structuredClone(registry); }
@@ -92,7 +103,7 @@ export function installWorkspaceTransport({ registry, states }) {
       if (op === 'query') {
         if (state.offline) throw new Error('Synthetic workspace owner offline');
         if (args.kind === 'snapshot') return { protocolVersion: 1, cursor: state.cursor, records: structuredClone(state.records) };
-        if (args.kind === 'runtime') return { configured: true, model: 'workspace-fixture', piManagement: false, browserDirect: false, browserTakeover: true, browserEngine: 'camoufox', hostAdministration: false };
+        if (args.kind === 'runtime') return { configured: true, model: 'workspace-fixture', piManagement: false, browserDirect: false, browserTakeover: true, browserEngine: 'chrome-x11', hostAdministration: false };
         if (args.kind === 'models') return { models: ['workspace-fixture'], defaultModel: 'workspace-fixture' };
         if (args.kind === 'events') return { events: [], nextCursor: state.cursor, hasMore: false };
         const payload = args.payload;

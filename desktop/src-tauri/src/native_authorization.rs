@@ -20,14 +20,14 @@ const DIALOG_SECONDS: u64 = 170;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Purpose {
+pub(crate) enum Purpose {
     Review,
     RecoveryReview,
     Stop,
     Apply,
 }
 impl Purpose {
-    pub(super) fn from_mode(mode: &str) -> Result<Self, Error> {
+    pub(crate) fn from_mode(mode: &str) -> Result<Self, Error> {
         match mode {
             "review" => Ok(Self::Review),
             "recover_review" => Ok(Self::RecoveryReview),
@@ -55,7 +55,7 @@ impl Purpose {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ProcessPhase {
+pub(crate) enum ProcessPhase {
     Pipe,
     Spawn,
     Read,
@@ -78,7 +78,7 @@ impl ProcessPhase {
 
 // These variants contain only provenance we actually observed, never subprocess text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Error {
+pub(crate) enum Error {
     UserCancel,
     Timeout,
     Unavailable,
@@ -110,9 +110,9 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-pub(super) struct Secret(Zeroizing<Vec<u8>>);
+pub(crate) struct Secret(Zeroizing<Vec<u8>>);
 impl Secret {
-    pub(super) fn into_input(self) -> Zeroizing<Vec<u8>> {
+    pub(crate) fn into_input(self) -> Zeroizing<Vec<u8>> {
         self.0
     }
 }
@@ -133,7 +133,7 @@ fn apple_string(value: &str) -> String {
     )
 }
 
-pub(super) fn script(purpose: Purpose, target: &str, password: bool) -> String {
+pub(crate) fn script(purpose: Purpose, target: &str, password: bool) -> String {
     let prompt = apple_string(&format!(
         "{target}. {} {}",
         purpose.description(),
@@ -178,7 +178,66 @@ end try
     )
 }
 
-pub(super) fn prompt(
+#[allow(dead_code)]
+pub(crate) fn confirm_action_script(
+    title: &str,
+    message: &str,
+    confirm_button: &str,
+) -> Result<String, Error> {
+    if title.trim().is_empty()
+        || message.trim().is_empty()
+        || confirm_button.trim().is_empty()
+        || confirm_button == "Cancel"
+        || title.chars().any(char::is_control)
+        || confirm_button.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let prompt = apple_string(message);
+    let title = apple_string(title);
+    let button = apple_string(confirm_button);
+    Ok(format!(
+        r#"try
+    tell current application to activate
+end try
+try
+    set dialogReply to (display dialog {prompt} buttons {{"Cancel", {button}}} default button "Cancel" cancel button "Cancel" with title {title} giving up after {DIALOG_SECONDS})
+    if gave up of dialogReply then return "{PREFIX}timeout"
+    if button returned of dialogReply is not {button} then return "{PREFIX}invalidResponse"
+    return "{PREFIX}approved"
+on error number errorNumber
+    if errorNumber is -128 then return "{PREFIX}userCancel"
+    return "{PREFIX}processFailure:" & (errorNumber as text)
+end try
+"#
+    ))
+}
+
+#[allow(dead_code)]
+pub(crate) fn confirm_action(
+    title: &str,
+    message: &str,
+    confirm_button: &str,
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(Error::RequestCancel);
+    }
+    let source = confirm_action_script(title, message, confirm_button)?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new("/usr/bin/osascript");
+        command.args(["-s", "he", "-e", &source]);
+        run_prompt_command(&mut command, false, cancelled, PROCESS_TIMEOUT).map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = source;
+        Err(Error::Unavailable)
+    }
+}
+
+pub(crate) fn prompt(
     purpose: Purpose,
     target: &str,
     password: bool,
@@ -241,7 +300,7 @@ fn parse_output(bytes: &[u8], password: bool) -> Result<Secret, Error> {
     }
 }
 
-pub(super) fn run_prompt_command(
+pub(crate) fn run_prompt_command(
     command: &mut Command,
     password: bool,
     cancelled: &AtomicBool,

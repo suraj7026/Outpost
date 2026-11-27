@@ -64,6 +64,137 @@
 .task-unified .resource-link > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .task-unified .resource-link > svg { flex: none; }
 
+/* Minimal Modern Status / Takeover / Recovery Card (uniform 1px hairline, zero colored side bar) */
+.task-unified .task-status-card {
+  margin: 4px 0 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card-surface, var(--surface));
+  overflow: hidden;
+}
+.task-unified .task-status-card-main {
+  padding: 15px 16px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.task-unified .task-status-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.task-unified .task-status-card-title {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+.task-unified .task-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+.task-unified .task-status-pill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--subtle);
+}
+.task-unified .task-status-pill[data-tone="positive"]::before {
+  background: var(--positive);
+}
+.task-unified .task-status-pill[data-tone="warning"]::before {
+  background: var(--warning);
+}
+.task-unified .task-status-card-main > p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.task-unified .task-status-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--raised) 55%, var(--card-surface, var(--surface)));
+}
+.task-unified .task-status-card-actions .primary {
+  min-height: 30px;
+  padding: 5px 14px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+.task-unified .task-status-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.task-unified .task-status-ghost:hover:not(:disabled) {
+  background: var(--active);
+  color: var(--text);
+}
+.task-unified .task-status-technical,
+.task-unified .message-technical-json {
+  margin-top: 4px;
+}
+.task-unified .message-technical-json {
+  margin: 0 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+  background: var(--card-surface, var(--surface));
+}
+.task-unified .task-status-technical > summary,
+.task-unified .message-technical-json > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--subtle);
+  cursor: pointer;
+}
+.task-unified .task-status-technical > summary:hover,
+.task-unified .message-technical-json > summary:hover {
+  color: var(--text);
+}
+.task-unified .task-status-technical pre,
+.task-unified .message-technical-json pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  max-height: 220px;
+  overflow: auto;
+}
+
 @media (max-width: 1000px) {
   .task-unified .task-columns.with-resources { grid-template-columns: minmax(0, 1fr); }
   .task-unified .task-resources { position: absolute; z-index: 5; inset: 0 0 0 auto; width: min(420px, 100%); }

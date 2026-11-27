@@ -4,6 +4,7 @@
 .provider-runtime-callout > div { min-width:0; }
 .provider-runtime-callout strong { font-weight:550; }
 .provider-runtime-callout small { display:block; color:var(--muted); margin-top:4px; }
+.provider-runtime-callout .runtime-update-actions-end { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; flex:none; }
 .provider-runtime-check { display:flex; align-items:flex-start; gap:8px; margin:18px 0 10px; font-size:12px; }
 .provider-runtime-check input { flex:none; margin-top:3px; }
 .provider-runtime-dialog .ui-facts code { overflow-wrap:anywhere; }

@@ -27,6 +27,7 @@ function fixture(options) {
     cursor: 1, pending: !!options.pending, pendingError: options.pendingError ?? null, managed: !!options.managed,
     records: [
       row('task', taskId, { goal: 'Response controls fixture', profile: 'code', state: options.state ?? 'running', provider: 'fixture-provider', model: 'initial-model' }, revision),
+      row('policy', taskId, { mode: 'full_control' }),
       row('message', 'history', { taskId, author: 'assistant', streaming: true,
         text: Array.from({ length: 40 }, (_, i) => `Synthetic paragraph ${i + 1}. Previously observed output remains readable while the task is active.`).join('\n\n') }, 1, 1),
     ],
@@ -73,6 +74,7 @@ function installTransport({ owner, state }) {
       if (wireCommand === 'environment_list') return { registry: structuredClone(registry), legacy: { endpoint: null, pending: false } };
       if (wireCommand === 'setup_list') return [];
       if (wireCommand === 'automatic_updates_status' || wireCommand === 'automatic_updates_tick') return { enabled: false, targets: [], activeEnvironmentId: null, servers: [] };
+if (wireCommand === 'server_update_status' || wireCommand === 'server_update_check') return { environmentId: args?.environmentId ?? null, bundled: { id: "host-aaaaaaaaaaaaaaaaaaaa", size: 1024, sha256: "a".repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: "host-aaaaaaaaaaaaaaaaaaaa", previousRelease: null, state: "idle", stage: "Ready", operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
       if (wireCommand === 'connection_info') return { endpoint: null, pending: false, nativeSidebar: false };
       if (wireCommand === 'disconnect') return;
       if (!wireCommand.startsWith('environment_') || args.environmentId !== owner) return unexpected(`Unscoped or wrong-owner IPC: ${wireCommand}`);
@@ -314,7 +316,7 @@ try {
         await scenario(engine, `steer-${managed ? 'selected-model' : 'unmanaged'}`, { managed }, async (page, dialogs) => {
           if (managed) {
             await page.locator('.model-picker-trigger').click();
-            await page.getByRole('group', { name: 'Available models' }).getByRole('button', { name: /Selected fixture model/ }).click();
+            await page.getByRole('dialog', { name: 'Model' }).getByText('Selected fixture model', { exact: true }).click();
           }
           await input(page).fill('  Steer the next step  \n');
           await waitAction(page, 'send');

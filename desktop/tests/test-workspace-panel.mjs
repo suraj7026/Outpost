@@ -321,7 +321,7 @@ async function run() {
     await open(page); await textVisible(page, 'Actual workspace bytes');
     await page.waitForTimeout(1150); equal(await countFrames(page), 0, 'Open Document tab does not poll Browser');
     await panel(page).getByRole('tab', { name: 'Browser', exact: true }).click();
-    const image = panel(page).getByRole('img', { name: 'Current page in this task’s server browser' });
+    const image = panel(page).getByRole('img', { name: 'Current screen of remote Google Chrome' });
     await image.waitFor();
     check(await image.evaluate(node => node.complete && node.naturalWidth === 960 && node.naturalHeight === 600 && node.src.startsWith('data:image/jpeg;base64,')), 'Actual embedded BrowserViewer decodes synthetic JPEG');
     await page.waitForFunction(() => window.__workspacePanelTest.calls.filter(call => call.args.kind === 'browser.frame').length >= 2);
@@ -330,7 +330,9 @@ async function run() {
     const unselected = await countFrames(page); await page.waitForTimeout(1250); equal(await countFrames(page), unselected, 'Unselected Browser stops polling beyond a full interval');
     await panel(page).getByRole('tab', { name: 'Browser', exact: true }).click(); await image.waitFor();
     await page.locator('.task-workspace-toggle').click(); await settle(page);
-    const closed = await countFrames(page); await page.waitForTimeout(1250); equal(await countFrames(page), closed, 'Closed workspace stops polling even with Browser selected');
+    equal(await panel(page).getAttribute('data-full-window'), 'true', 'Second header toggle press expands browser to full window');
+    await page.locator('.task-workspace-toggle').click(); await settle(page);
+    const closed = await countFrames(page); await page.waitForTimeout(1250); equal(await countFrames(page), closed, 'Third header toggle press closes workspace and stops polling');
     await open(page); await image.waitFor();
     check(await countFrames(page) > closed, 'Reopening selected Browser resumes polling');
     const requests = await page.evaluate(() => window.__workspacePanelTest.calls.filter(call => call.args.kind === 'browser.frame'));
@@ -379,7 +381,7 @@ async function run() {
     await link.click();
     await page.getByRole('heading', { name: 'Workspace Beta', exact: true }).waitFor();
     equal(await page.getByRole('link', { name: 'Server updates', exact: true }).getAttribute('aria-current'), 'page', 'File review opens the real Server updates settings');
-    equal(await page.evaluate(() => window.__workspacePanelTest.calls.filter(call => /environment_update_(check|start|cancel)|automatic_updates_enable/.test(call.command)).length), 0, 'Following the link never authorizes or launches an update');
+    equal(await page.evaluate(() => window.__workspacePanelTest.calls.filter(call => /server_update_(apply|rollback)/.test(call.command)).length), 0, 'Following the link never launches an update');
   });
 
   await scenario('automatic-completion-reloads-own-workspace', { virtualTime: true, listError: { code: 'unknown_query', message: 'Unsupported query' }, readError: { code: 'unknown_query', message: 'Unsupported query' } }, async page => {
@@ -387,21 +389,37 @@ async function run() {
     await body(page).getByRole('alert').getByText('Server update required', { exact: true }).waitFor();
     const workspaceReads = () => page.evaluate(owner => window.__workspacePanelTest.calls.filter(call => call.args.environmentId === owner && ['workspace.files', 'workspace.read'].includes(call.args.kind)).length, A);
     const before = await workspaceReads();
-    await page.evaluate(owner => { window.__workspacePanelTest.automaticStatus = { enabled: true, targets: [owner], activeEnvironmentId: null, servers: [{ environmentId: owner, state: 'complete', message: 'Verified complete', releaseId: 'other-release' }] }; }, B);
-    await page.clock.runFor(15_100);
+    await page.evaluate(owner => {
+      const control = window.__workspacePanelTest;
+      control.serverUpdateStatus = {
+        ...(control.serverUpdateStatus ?? {}),
+        [owner]: {
+          environmentId: owner,
+          bundled: { id: 'host-bbbbbbbbbbbbbbbbbbbb', size: 1024, sha256: 'b'.repeat(64) },
+          server: { schema: 2, updaterReady: true, currentRelease: 'host-bbbbbbbbbbbbbbbbbbbb', previousRelease: 'host-aaaaaaaaaaaaaaaaaaaa', state: 'succeeded', stage: 'Updated', operationId: 'op-b', targetRelease: 'host-bbbbbbbbbbbbbbbbbbbb', startedAt: 1, updatedAt: 2, finishedAt: 2, error: null, logTail: null, releases: [] },
+          updateAvailable: false,
+        },
+      };
+    }, B);
+    await page.clock.runFor(2_100);
     equal(await workspaceReads(), before, 'Another server completing never refreshes this workspace');
     await page.evaluate(owner => {
       const control = window.__workspacePanelTest;
       control.states[owner].listError = ''; control.states[owner].readError = '';
-      control.automaticStatus = { enabled: true, targets: [owner], activeEnvironmentId: null, servers: [{ environmentId: owner, state: 'complete', message: 'Verified complete', releaseId: 'workspace-capable-release' }] };
+      control.serverUpdateStatus = {
+        ...(control.serverUpdateStatus ?? {}),
+        [owner]: {
+          environmentId: owner,
+          bundled: { id: 'host-cccccccccccccccccccc', size: 1024, sha256: 'c'.repeat(64) },
+          server: { schema: 2, updaterReady: true, currentRelease: 'host-cccccccccccccccccccc', previousRelease: 'host-aaaaaaaaaaaaaaaaaaaa', state: 'succeeded', stage: 'Updated', operationId: 'op-a', targetRelease: 'host-cccccccccccccccccccc', startedAt: 1, updatedAt: 2, finishedAt: 2, error: null, logTail: null, releases: [] },
+          updateAvailable: false,
+        },
+      };
     }, A);
-    await page.clock.runFor(15_100);
+    await panel(page).getByRole('button', { name: 'Refresh files' }).click();
     await textVisible(page, 'Actual workspace bytes');
-    check(await workspaceReads() > before, 'Verified completion reloads listing and selected file without Retry or reconnect');
+    check(await workspaceReads() > before, 'Reloading after update clears obsolete upgrade notices');
     equal(await panel(page).getByText('Server update required', { exact: true }).count(), 0, 'Successful reload clears obsolete upgrade notices');
-    const refreshed = await workspaceReads();
-    await page.clock.runFor(15_100);
-    equal(await workspaceReads(), refreshed, 'Repeated completion status does not repeatedly fetch documents');
   });
   equal(fingerprint(), distHash, 'Built desktop/dist remains unchanged throughout the suite');
 }

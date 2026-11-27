@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } f
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { call, nativeApp, recordedPreview } from "./api";
 import type { ConversationDetail } from './conversation-detail';
-import { ArrowLeftRight, Contrast, Droplet, House, PanelLeft, Sparkles, TextAlignStart } from 'lucide-react';
+import { ArrowLeftRight, ALargeSmall, Contrast, Droplet, House, PanelLeft, Sparkles, TextAlignStart, Type } from 'lucide-react';
 import { Section, SettingRow } from './Interface';
 import AppearancePreview from './AppearancePreview';
 import './appearance-width.css';
@@ -20,7 +20,14 @@ const isStartupPage = (value: unknown): value is StartupPage => value === 'home'
 export type ThemePreference = 'auto' | 'light' | 'dark';
 const isThemePreference = (value: unknown): value is ThemePreference => value === 'auto' || value === 'light' || value === 'dark';
 const isConversationDetail = (value: unknown): value is ConversationDetail => value === 'compact' || value === 'extended';
-const defaults = { startupPage: 'home' as StartupPage, theme: 'auto' as ThemePreference, frosted: false, opacity: 45, sidebarCollapsed: false, conversationWidth: 'narrow' as ConversationWidth, conversationDetail: 'compact' as ConversationDetail };
+export type InterfaceFont = 'google' | 'selawik';
+const isInterfaceFont = (value: unknown): value is InterfaceFont => value === 'google' || value === 'selawik';
+const readInterfaceFont = (value: unknown): InterfaceFont => value === 'selawik' || value === 'segoe' ? 'selawik' : 'google';
+export const interfaceFontSizes = [12, 13, 14, 15, 16, 18] as const;
+export type InterfaceFontSize = typeof interfaceFontSizes[number];
+const defaultFontSize: InterfaceFontSize = 14;
+const isInterfaceFontSize = (value: unknown): value is InterfaceFontSize => typeof value === 'number' && (interfaceFontSizes as readonly number[]).includes(value);
+const defaults = { startupPage: 'home' as StartupPage, theme: 'auto' as ThemePreference, font: 'google' as InterfaceFont, fontSize: defaultFontSize as InterfaceFontSize, frosted: false, opacity: 45, sidebarCollapsed: false, conversationWidth: 'narrow' as ConversationWidth, conversationDetail: 'compact' as ConversationDetail };
 type Preferences = typeof defaults;
 // App remounts when switching chats; retain choices even when storage is blocked.
 let sessionPreferences: Preferences | undefined;
@@ -35,6 +42,8 @@ function readPreferences(): Preferences {
     return {
       startupPage: isStartupPage(value?.startupPage) ? value.startupPage : defaults.startupPage,
       theme: isThemePreference(value?.theme) ? value.theme : defaults.theme,
+      font: readInterfaceFont(value?.font),
+      fontSize: isInterfaceFontSize(value?.fontSize) ? value.fontSize : defaults.fontSize,
       frosted: value?.frosted === true,
       sidebarCollapsed: value?.sidebarCollapsed === true,
       conversationWidth: isConversationWidth(value?.conversationWidth) ? value.conversationWidth : defaults.conversationWidth,
@@ -54,8 +63,20 @@ function applyTheme(theme: ThemePreference, systemDark: boolean) {
   document.documentElement.dataset.theme = theme === 'auto' ? systemDark ? 'dark' : 'light' : theme;
 }
 
+function applyFont(font: InterfaceFont) {
+  document.documentElement.dataset.font = font;
+}
+
+function applyFontSize(fontSize: InterfaceFontSize) {
+  document.documentElement.dataset.fontSize = String(fontSize);
+  document.documentElement.style.setProperty('--type-scale', String(fontSize / defaultFontSize));
+}
+
 export function initializeAppearance() {
-  applyTheme(readPreferences().theme, matchMedia('(prefers-color-scheme: dark)').matches);
+  const preferences = readPreferences();
+  applyTheme(preferences.theme, matchMedia('(prefers-color-scheme: dark)').matches);
+  applyFont(preferences.font);
+  applyFontSize(preferences.fontSize);
 }
 
 export function useMediaQuery(query: string) {
@@ -79,6 +100,8 @@ export function useAppearance() {
   const systemDark = useMediaQuery('(prefers-color-scheme: dark)');
   const nativeThemeQueue = useRef<Promise<void>>(Promise.resolve());
   useLayoutEffect(() => applyTheme(preferences.theme, systemDark), [preferences.theme, systemDark]);
+  useLayoutEffect(() => applyFont(preferences.font), [preferences.font]);
+  useLayoutEffect(() => applyFontSize(preferences.fontSize), [preferences.fontSize]);
   useEffect(() => {
     if (!nativeApp() || recordedPreview()) return;
     let current = true;
@@ -134,6 +157,8 @@ export function useAppearance() {
     ...preferences, supported, reduced, error: [error, storageError, themeError].filter(Boolean).join(' '),
     setStartupPage: (startupPage: StartupPage) => setPreferences(value => ({ ...value, startupPage })),
     setTheme: (theme: ThemePreference) => setPreferences(value => ({ ...value, theme })),
+    setFont: (font: InterfaceFont) => setPreferences(value => ({ ...value, font })),
+    setFontSize: (fontSize: InterfaceFontSize) => setPreferences(value => ({ ...value, fontSize })),
     setFrosted: (frosted: boolean) => setPreferences(value => ({ ...value, frosted })),
     setOpacity: (opacity: number) => setPreferences(value => ({ ...value, opacity: clampGlassOpacity(opacity) })),
     setSidebarCollapsed: (sidebarCollapsed: boolean) => setPreferences(value => ({ ...value, sidebarCollapsed })),
@@ -181,6 +206,29 @@ export function AppearanceSettings({ appearance }: { appearance: Appearance }) {
         <AppearanceChoiceRow title="Theme" icon={<Contrast size={18} />} description="Light and Dark stay as selected.">
           <div className="appearance-width-options">{(['auto', 'light', 'dark'] as const).map(theme => <label key={theme}><input type="radio" name="theme" value={theme} checked={appearance.theme === theme} onChange={() => appearance.setTheme(theme)} /><span>{theme[0].toUpperCase() + theme.slice(1)}</span></label>)}</div>
         </AppearanceChoiceRow>
+      </Section>
+      <Section title="Type" description="The interface typeface. Monospace text stays monospaced.">
+        <SettingRow className="appearance-font-row" title={<label htmlFor="interface-font">Font</label>} icon={<Type size={18} />}
+          description={<span id="interface-font-description">Selawik is bundled with Outpost.</span>}>
+          <select id="interface-font" aria-describedby="interface-font-description" value={appearance.font} onChange={event => { if (isInterfaceFont(event.target.value)) appearance.setFont(event.target.value); }}>
+            <option value="google">Google Sans</option>
+            <option value="selawik">Selawik</option>
+          </select>
+        </SettingRow>
+        <SettingRow className="appearance-font-size-row" title={<label htmlFor="font-size">Font size</label>} icon={<ALargeSmall size={18} />}
+          description={<span id="font-size-description">Snaps to a size. 14 is the default.</span>}>
+          <div className="appearance-font-size">
+            <div className="appearance-font-size-track">
+              <input id="font-size" aria-describedby="font-size-description" aria-valuetext={`${appearance.fontSize} pixels`} type="range" min={0} max={interfaceFontSizes.length - 1} step={1} value={interfaceFontSizes.indexOf(appearance.fontSize)}
+                list="font-size-picks" onChange={event => appearance.setFontSize(interfaceFontSizes[Number(event.target.value)])} />
+              <output htmlFor="font-size">{appearance.fontSize}</output>
+            </div>
+            <div className="appearance-font-size-picks">
+              {interfaceFontSizes.map(size => <button key={size} type="button" aria-pressed={appearance.fontSize === size} onClick={() => appearance.setFontSize(size)}>{size}</button>)}
+            </div>
+            <datalist id="font-size-picks">{interfaceFontSizes.map((size, index) => <option key={size} value={index} label={String(size)} />)}</datalist>
+          </div>
+        </SettingRow>
       </Section>
       <Section title="Conversation" description="Text measure and how much execution detail is expanded.">
         <AppearanceChoiceRow title="Conversation width" icon={<ArrowLeftRight size={18} />}

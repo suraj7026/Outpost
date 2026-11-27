@@ -84,13 +84,18 @@ class Ownership implements CoordinatorOwnership {
   get active() { return this.live; }
   constructor(readonly epoch: number, readonly client: PoolClient, readonly store: PostgresRepository) {
     client.on('error', () => { this.invalidate(); });
-    client.on('end', () => { this.invalidate(); });
+    client.on('end', () => { this.invalidate(); this.store.unregisterOwner(this); });
   }
   async release(): Promise<void> {
     if (this.released) return;
-    this.released = true; this.invalidate();
-    // Destroy the dedicated session, releasing only its advisory lock.
-    this.client.release(true);
+    this.released = true;
+    try {
+      this.invalidate();
+      // Destroy the dedicated session, releasing only its advisory lock.
+      this.client.release(true);
+    } finally {
+      this.store.unregisterOwner(this);
+    }
   }
 }
 class Transaction extends Reader implements RepositoryTransaction {
@@ -204,10 +209,17 @@ class Transaction extends Reader implements RepositoryTransaction {
 export class PostgresRepository extends Reader implements Repository {
   private closed = false;
   private readonly owners = new Set<Ownership>();
+  unregisterOwner(owner: Ownership): void { this.owners.delete(owner); }
   private constructor(private readonly pool: Pool) { super(pool); }
   static async migrate(config: PostgresConfig): Promise<void> {
     const pool = createPool(config);
-    try { const client = await pool.connect(); try { await migrate(client); } finally { client.release(); } }
+    try {
+      const client = await pool.connect();
+      let failed = false;
+      try { await migrate(client); }
+      catch (error) { failed = true; throw error; }
+      finally { client.release(failed); }
+    }
     catch { throw databaseError(); } finally { await pool.end(); }
   }
   static async open(config: PostgresConfig): Promise<PostgresRepository> {
@@ -241,6 +253,7 @@ export class PostgresRepository extends Reader implements Repository {
     let client: PoolClient;
     try { client = await this.pool.connect(); } catch { throw databaseError(); }
     const tx = new Transaction(client, owner, signal);
+    let rollbackFailed = false;
     try {
       checkCancellation(signal);
       await query(client, 'BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE');
@@ -256,29 +269,33 @@ export class PostgresRepository extends Reader implements Repository {
       checkCancellation(signal);
       await query(client, 'COMMIT'); return result;
     } catch (error) {
-      await query(client, 'ROLLBACK').catch(() => undefined);
+      try { await query(client, 'ROLLBACK'); } catch { rollbackFailed = true; }
       if (error instanceof Fault && /^[a-z][a-z0-9_]{0,79}$/.test(error.code)) {
         throw error.code === 'database_error' ? databaseError() : new Fault(error.code, error.code, error.status);
       }
       throw new Fault('transaction_failed', 'Transaction callback failed');
-    } finally { tx.close(); client.release(); }
+    } finally { tx.close(); client.release(rollbackFailed); }
   }
   async snapshot(kinds: string[]): Promise<Snapshot> {
     this.check();
     let client: PoolClient;
     try { client = await this.pool.connect(); } catch { throw databaseError(); }
     const reader = new Reader(client);
+    let rollbackFailed = false;
     try {
       await query(client, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       const cursor = await reader.cursor(), records: RecordValue[] = [];
       for (const kind of kinds) records.push(...await reader.list(kind));
       await query(client, 'COMMIT'); return { protocolVersion: 1, cursor, records };
-    } catch (error) { await query(client, 'ROLLBACK').catch(() => undefined); throw error; }
-    finally { client.release(); }
+    } catch (error) {
+      try { await query(client, 'ROLLBACK'); } catch { rollbackFailed = true; }
+      throw error;
+    }
+    finally { client.release(rollbackFailed); }
   }
   async close(): Promise<void> {
     if (this.closed) return; this.closed = true;
-    for (const owner of this.owners) await owner.release();
+    for (const owner of [...this.owners]) await owner.release();
     await this.pool.end();
   }
 }

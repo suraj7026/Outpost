@@ -29,6 +29,46 @@
   font-weight: 400 700;
   font-display: swap;
 }
+/* Selawik is Microsoft's open-source UI face, bundled for the Appearance font menu. */
+@font-face {
+  font-family: "Selawik";
+  src: url("./assets/fonts/Selawik-Light.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 300;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Selawik";
+  src: url("./assets/fonts/Selawik-Semilight.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 350;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Selawik";
+  src: url("./assets/fonts/Selawik-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Selawik";
+  src: url("./assets/fonts/Selawik-Semibold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Selawik";
+  src: url("./assets/fonts/Selawik-Bold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
 :root {
   --font-sans: "Google Sans Flex", "Google Sans", system-ui, sans-serif;
+}
+:root[data-font="selawik"] {
+  --font-sans: "Selawik", system-ui, sans-serif;
+  font-synthesis: style;
 }

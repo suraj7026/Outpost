@@ -12,6 +12,7 @@ export interface InstallPlan {
   planId: string; operationId: string; environmentId: string; releaseId: string;
   sha256: string; size: number; expiresAt: number; browser: boolean; fullControl: boolean; coexistenceRequired: boolean;
   deviceId: string; publicKey: string; nodeVersion: string;
+  publisherFingerprint?: string;
 }
 export interface InstallProgress {
   operationId: string; environmentId: string; releaseId: string; state: string;

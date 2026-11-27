@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Ledger } from '../core/ledger.js';
 import { id } from '../core/contracts.js';
+import { httpRequestSigningPayload } from '../environment/contracts.js';
 import { Coordinator } from './coordinator.js';
 import { httpServer } from './http.js';
 
@@ -89,8 +90,9 @@ test('workspace queries require signed enrolled devices and environment binding 
     const envelope = { ...(version === 2 ? { protocolVersion: 2, environmentId: options.environmentId ?? coordinator.environment.environmentId } : {}),
       deviceId: options.deviceId ?? deviceId, issuedAt: options.issuedAt ?? Date.now(), type, payload };
     const bytes = Buffer.from(JSON.stringify(envelope));
-    return fetch(`${base}/v${version}/query`, { method: 'POST', body: options.tamper ? JSON.stringify({ ...envelope, payload: {} }) : bytes,
-      headers: options.signed === false ? {} : { 'x-outpost-signature': sign(null, bytes, keys.privateKey).toString('base64') } });
+    const path = `/v${version}/query`;
+    return fetch(`${base}${path}`, { method: 'POST', body: options.tamper ? JSON.stringify({ ...envelope, payload: {} }) : bytes,
+      headers: options.signed === false ? {} : { 'x-outpost-signature': sign(null, httpRequestSigningPayload('POST', path, bytes), keys.privateKey).toString('base64') } });
   }
   for (const type of ['workspace.files', 'workspace.read']) {
     const payload = { taskId: first, ...(type === 'workspace.read' ? { path: 'review.txt' } : {}) };

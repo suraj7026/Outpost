@@ -9,8 +9,9 @@ export async function startLocalWorker(root: string, workspaceRoot: string, shar
   const token = randomBytes(32).toString('hex');
   const env = Object.fromEntries(['HOME', 'USERPROFILE', 'PATH', 'TMPDIR', 'TEMP', 'LANG', 'OLLAMA_API_KEY']
     .map(key => [key, process.env[key]]));
-  const child = fork(fileURLToPath(new URL('./main.ts', import.meta.url)), [], {
-    execArgv: ['--import', 'tsx'],
+  const compiled = import.meta.url.endsWith('.js');
+  const child = fork(fileURLToPath(new URL(compiled ? './main.js' : './main.ts', import.meta.url)), [], {
+    execArgv: compiled ? [] : ['--import', 'tsx'],
     env: { ...env, PI_CODING_AGENT_DIR: join(root, 'pi-worker', 'profile'),
       OUTPOST_PI_WORKSPACES: workspaceRoot, OUTPOST_PI_SESSIONS: join(root, 'pi-worker', 'sessions'),
       OUTPOST_WORKSPACE_SHARED: String(shared), OUTPOST_PI_LOCAL_TOKEN: token,

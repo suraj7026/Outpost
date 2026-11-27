@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, lstatSync, existsSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { InMemoryCredentialStore, type Credential } from '@earendil-works/pi-ai';
 import { ModelRuntime, SettingsManager, VERSION } from '@earendil-works/pi-coding-agent';
@@ -12,27 +12,104 @@ import { OllamaAccessVerifier, refreshOllamaModels } from './ollama-access.js';
 import { registerModelAccess, type AccessVerifiers } from './model-access.js';
 
 const object = z.record(z.string(), z.json());
+export const MAX_PROFILE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_LOCK_STALE_MS = 30_000;
+const lockOwnerSchema = z.object({
+  pid: z.number().int().positive(),
+  startedAt: z.number().finite(),
+  token: z.string().optional(),
+});
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 export class PiProfile {
   readonly directory: string;
   readonly version = VERSION;
   private writes: Promise<unknown> = Promise.resolve();
   private readonly ollamaAccess = new OllamaAccessVerifier();
-  constructor(directory: string, readonly releaseId = 'unmanaged', private accessVerifiers: AccessVerifiers = new Map()) {
+  constructor(
+    directory: string,
+    readonly releaseId = 'unmanaged',
+    private accessVerifiers: AccessVerifiers = new Map(),
+    private lockStaleMs = DEFAULT_LOCK_STALE_MS,
+  ) {
     if (!isAbsolute(directory)) throw managementError('absolute_pi_profile_required');
     this.directory = resolve(directory);
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     if (lstatSync(this.directory).isSymbolicLink()) throw managementError('pi_profile_symlink_denied');
   }
-  private read(name: string): string {
-    const path = join(this.directory, name);
+  private readBoundedFile(path: string, maxBytes: number): string | undefined {
+    let fd: number | undefined;
     try {
-      if (!lstatSync(path).isFile()) throw managementError('pi_profile_regular_file_required');
-      const data = readFileSync(path, 'utf8');
-      if (Buffer.byteLength(data) > 4 * 1024 * 1024) throw managementError('pi_configuration_too_large');
+      if (lstatSync(path).isSymbolicLink()) throw managementError('pi_profile_regular_file_required');
+      const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+      fd = openSync(path, flags);
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) throw managementError('pi_profile_regular_file_required');
+      if (stat.size > maxBytes) throw managementError('pi_configuration_too_large');
+      const buffer = Buffer.allocUnsafe(stat.size);
+      let offset = 0;
+      while (offset < stat.size) {
+        const bytesRead = readSync(fd, buffer, offset, stat.size - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset >= maxBytes) {
+        const probe = Buffer.allocUnsafe(1);
+        if (readSync(fd, probe, 0, 1, offset) > 0) throw managementError('pi_configuration_too_large');
+      }
+      const data = buffer.subarray(0, offset).toString('utf8');
+      if (Buffer.byteLength(data) > maxBytes) throw managementError('pi_configuration_too_large');
       return data;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '{}';
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') return undefined;
+      if (code === 'ELOOP') throw managementError('pi_profile_regular_file_required');
       throw error;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+  private read(name: string): string {
+    return this.readBoundedFile(join(this.directory, name), MAX_PROFILE_BYTES) ?? '{}';
+  }
+  private fsyncPath(path: string) {
+    let fd: number | undefined;
+    try {
+      try { fd = openSync(path, constants.O_RDWR); }
+      catch { fd = openSync(path, constants.O_RDONLY); }
+      fsyncSync(fd);
+    } catch {
+      // Best-effort durability flush when filesystem denies fsync on fd.
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+  private writeStagingSync(staging: string, content: string) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(staging, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      writeFileSync(fd, content, 'utf8');
+      fsyncSync(fd);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+  private writeAtomicSync(target: string, content: string, prefix: string) {
+    const staging = join(this.directory, `${prefix}-${randomUUID()}.tmp`);
+    try {
+      this.writeStagingSync(staging, content);
+      renameSync(staging, target);
+    } finally {
+      rmSync(staging, { force: true });
     }
   }
   generation(): string {
@@ -42,17 +119,21 @@ export class PiProfile {
   get maintenance() { return existsSync(join(this.directory, '.outpost-maintenance.json')); }
   holdMaintenance(owner: string, operationId: string) {
     const path = join(this.directory, '.outpost-maintenance.json');
-    if (existsSync(path)) {
-      const previous = JSON.parse(readFileSync(path, 'utf8'));
+    const existing = this.readBoundedFile(path, MAX_PROFILE_BYTES);
+    if (existing !== undefined) {
+      const previous = JSON.parse(existing) as { owner?: unknown; operationId?: unknown };
       if (previous.owner !== owner || previous.operationId !== operationId) throw managementError('maintenance_already_active');
-    } else writeFileSync(path, JSON.stringify({ owner, operationId }), { mode: 0o600, flag: 'wx' });
+      return;
+    }
+    this.writeAtomicSync(path, JSON.stringify({ owner, operationId }), '.outpost-maintenance');
   }
   releaseMaintenance(owner: string, operationId: string) {
     const path = join(this.directory, '.outpost-maintenance.json');
-    if (!existsSync(path)) return;
-    const previous = JSON.parse(readFileSync(path, 'utf8'));
+    const existing = this.readBoundedFile(path, MAX_PROFILE_BYTES);
+    if (existing === undefined) return;
+    const previous = JSON.parse(existing) as { owner?: unknown; operationId?: unknown };
     if (previous.owner !== owner || previous.operationId !== operationId) throw managementError('maintenance_owner_mismatch');
-    rmSync(path);
+    rmSync(path, { force: true });
   }
   settings() {
     return SettingsManager.create(this.directory, this.directory, { projectTrusted: false });
@@ -66,8 +147,7 @@ export class PiProfile {
     return z.uuid().parse(this.readInstallationId(path));
   }
   private readInstallationId(path: string) {
-    try { if (!lstatSync(path).isFile()) throw managementError('pi_profile_regular_file_required'); return readFileSync(path, 'utf8'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+    return this.readBoundedFile(path, 256);
   }
   async saveCredential(provider: string, credential: Credential, expected: string, signal: AbortSignal) {
     await this.mutate(expected, async () => {
@@ -94,15 +174,116 @@ export class PiProfile {
     if (runtime.getError()) throw managementError('pi_provider_configuration_invalid');
     return runtime;
   }
+  private inspectStaleLock(lockDir: string): { stale: true; pid: number | null; startedAt: number } | { stale: false } {
+    try {
+      const stat = statSync(lockDir);
+      const ownerPath = join(lockDir, 'owner.json');
+      const raw = this.readBoundedFile(ownerPath, 4096);
+      if (raw !== undefined) {
+        const parsed = lockOwnerSchema.safeParse(JSON.parse(raw));
+        if (parsed.success) {
+          const age = Date.now() - parsed.data.startedAt;
+          if (age >= this.lockStaleMs && !isPidAlive(parsed.data.pid)) {
+            return { stale: true, pid: parsed.data.pid, startedAt: parsed.data.startedAt };
+          }
+          return { stale: false };
+        }
+      }
+      if (Date.now() - stat.mtimeMs >= this.lockStaleMs) {
+        return { stale: true, pid: null, startedAt: stat.mtimeMs };
+      }
+      return { stale: false };
+    } catch {
+      return { stale: false };
+    }
+  }
+  private writeLockOwner(lockDir: string, token: string) {
+    const ownerPath = join(lockDir, 'owner.json');
+    const staging = join(lockDir, `.owner-${token}.tmp`);
+    try {
+      this.writeStagingSync(staging, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token }));
+      renameSync(staging, ownerPath);
+    } finally {
+      rmSync(staging, { force: true });
+    }
+  }
+  private acquireConfigLock(): () => void {
+    const lock = join(this.directory, '.outpost-configuration-lock');
+    const token = randomUUID();
+    const release = () => {
+      try {
+        const raw = this.readBoundedFile(join(lock, 'owner.json'), 4096);
+        if (raw !== undefined) {
+          const parsed = lockOwnerSchema.safeParse(JSON.parse(raw));
+          if (parsed.success && parsed.data.token && parsed.data.token !== token) return;
+        }
+      } catch { /* proceed with cleanup if owner file unreadable */ }
+      rmSync(lock, { recursive: true, force: true });
+    };
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      this.writeLockOwner(lock, token);
+      return release;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw managementError('pi_configuration_busy');
+    }
+    if (!this.inspectStaleLock(lock).stale) throw managementError('pi_configuration_busy');
+    const reclaimGuard = join(this.directory, '.outpost-configuration-lock.reclaim');
+    try {
+      mkdirSync(reclaimGuard, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        try {
+          if (Date.now() - statSync(reclaimGuard).mtimeMs >= this.lockStaleMs) {
+            const abandoned = join(this.directory, `.outpost-configuration-lock.reclaim-stale-${randomUUID()}`);
+            renameSync(reclaimGuard, abandoned);
+            rmSync(abandoned, { recursive: true, force: true });
+            mkdirSync(reclaimGuard, { mode: 0o700 });
+          } else {
+            throw managementError('pi_configuration_busy');
+          }
+        } catch {
+          throw managementError('pi_configuration_busy');
+        }
+      } else {
+        throw managementError('pi_configuration_busy');
+      }
+    }
+    try {
+      const stale = this.inspectStaleLock(lock);
+      if (!stale.stale) throw managementError('pi_configuration_busy');
+      const quarantined = join(this.directory, `.outpost-configuration-lock.stale-${randomUUID()}`);
+      try {
+        renameSync(lock, quarantined);
+      } catch {
+        throw managementError('pi_configuration_busy');
+      }
+      rmSync(quarantined, { recursive: true, force: true });
+      console.warn(JSON.stringify({
+        level: 'warn',
+        event: 'pi_profile_stale_lock_reclaimed',
+        directory: this.directory,
+        stalePid: stale.pid,
+        startedAt: stale.startedAt,
+      }));
+      try {
+        mkdirSync(lock, { mode: 0o700 });
+        this.writeLockOwner(lock, token);
+        return release;
+      } catch {
+        throw managementError('pi_configuration_busy');
+      }
+    } finally {
+      rmSync(reclaimGuard, { recursive: true, force: true });
+    }
+  }
   private async mutate<T>(expected: string, operation: () => Promise<T>): Promise<T> {
     const result = this.writes.catch(() => {}).then(async () => {
-      const lock = join(this.directory, '.outpost-configuration-lock');
-      try { mkdirSync(lock, { mode: 0o700 }); }
-      catch { throw managementError('pi_configuration_busy'); }
+      const release = this.acquireConfigLock();
       try {
         if (this.generation() !== expected) throw managementError('pi_configuration_changed');
         return await operation();
-      } finally { rmSync(lock, { recursive: true }); }
+      } finally { release(); }
     });
     this.writes = result;
     return result;
@@ -213,13 +394,41 @@ export class PiProfile {
       if (source) providers[providerId] = { baseUrl: source.baseUrl, api: source.api, models: source.models };
       else if (providers[providerId]) throw managementError('transfer_endpoint_conflict');
       const staging = join(this.directory, `.models-${randomUUID()}.json`);
+      const store = await credentialStore(this.directory);
+      let previousCredential: Credential | undefined;
       try {
-        if (source) writeFileSync(staging, JSON.stringify({ ...config, providers }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
-        await (await credentialStore(this.directory)).modify(providerId, async current => {
-          if (!unchanged(current) || this.generation() !== expected || this.read('models.json') !== original) throw managementError('transfer_destination_changed');
-          if (source) renameSync(staging, join(this.directory, 'models.json'));
+        if (source) {
+          this.writeStagingSync(staging, JSON.stringify({ ...config, providers }, null, 2) + '\n');
+        }
+        // Commit auth.json first under AuthStorage's cross-process lock, then flush to disk.
+        await store.modify(providerId, async current => {
+          if (!unchanged(current) || this.generation() !== expected || this.read('models.json') !== original) {
+            throw managementError('transfer_destination_changed');
+          }
+          previousCredential = current ? structuredClone(current) : undefined;
           return { type: 'api_key', key };
         }, { signal: AbortSignal.timeout(8000) });
+        this.fsyncPath(join(this.directory, 'auth.json'));
+        if (source) {
+          try {
+            if (this.generation() !== expected || this.read('models.json') !== original) {
+              throw managementError('transfer_destination_changed');
+            }
+            renameSync(staging, join(this.directory, 'models.json'));
+          } catch (modelsError) {
+            try {
+              if (previousCredential !== undefined) {
+                await store.modify(providerId, async () => previousCredential, { signal: AbortSignal.timeout(8000) });
+              } else {
+                await store.delete(providerId, { signal: AbortSignal.timeout(8000) });
+              }
+              this.fsyncPath(join(this.directory, 'auth.json'));
+            } catch {
+              // Best-effort rollback if auth.json cannot be reverted.
+            }
+            throw modelsError;
+          }
+        }
       } finally { rmSync(staging, { force: true }); }
       return this.generation();
     });

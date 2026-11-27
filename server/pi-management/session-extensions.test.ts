@@ -182,3 +182,25 @@ test('declared extension startup errors fail the session instead of silently ski
   assert.throws(extensions.check, /session_extension_failed/, 'Execution failure survives independently of successful cleanup');
   assert.equal(new SessionWorkJournal(options.agentDir).needsAttention, false, 'Confirmed startup cleanup does not leave a permanent orphan receipt');
 });
+
+test('P-04: sessionExtensions.dispose always calls background.release and session.dispose when drain times out or throws', async t => {
+  const { options } = fixture();
+  for (const mode of ['timeout', 'throw'] as const) {
+    const extensions = await sessionExtensions(options);
+    const runtime = await ModelRuntime.create({ authPath: join(options.agentDir, `auth-${mode}.json`), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+    const { session } = await createAgentSession({ cwd: options.cwd, agentDir: options.agentDir, resourceLoader: extensions.loader,
+      modelRuntime: runtime, noTools: 'builtin', sessionManager: SessionManager.inMemory(options.cwd), settingsManager: SettingsManager.inMemory() });
+    const released = t.mock.method(extensions.background, 'release');
+    const disposed = t.mock.method(session, 'dispose');
+    if (mode === 'timeout') {
+      t.mock.method(extensions.background, 'drain', async () => ({ drained: false, remaining: ['hung-run'] }));
+      const outcome = await extensions.dispose(session);
+      assert.equal(outcome.drained, false);
+    } else {
+      t.mock.method(extensions.background, 'drain', async () => { throw new Error('drain exploded'); });
+      await assert.rejects(extensions.dispose(session), /drain exploded/);
+    }
+    assert.equal(released.mock.callCount(), 1, `background.release must run on ${mode}`);
+    assert.equal(disposed.mock.callCount(), 1, `session.dispose must run on ${mode}`);
+  }
+});

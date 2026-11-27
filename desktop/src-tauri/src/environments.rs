@@ -35,6 +35,17 @@ pub struct SavedEnvironment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh: Option<SshBinding>,
 }
+impl SavedEnvironment {
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+    pub(crate) fn active_route(&self) -> &str {
+        &self.active_route
+    }
+    pub(crate) fn ssh_binding(&self) -> Option<&SshBinding> {
+        self.ssh.as_ref()
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SshBinding {
@@ -96,18 +107,20 @@ fn ensure_no_legacy_pending(directory: &std::path::Path) -> Result<(), String> {
     }
 }
 pub(super) fn has_saved_environments(directory: &std::path::Path) -> Result<bool, String> {
-    match fs::read(directory.join("environments/registry.json")) {
+    let root = directory.join("environments");
+    match fs::read(root.join("registry.json")) {
         Ok(bytes) => {
             let metadata: Metadata =
                 serde_json::from_slice(&bytes).map_err(|_| "Corrupt registry")?;
             metadata.validate()?;
             Ok(!metadata.environments.is_empty())
         }
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && !directory.join("environments").exists() =>
-        {
-            Ok(false)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !root.exists() || (root.is_dir() && recover_uninitialized_dir(&root)?) {
+                Ok(false)
+            } else {
+                Err(e.to_string())
+            }
         }
         Err(e) => Err(e.to_string()),
     }
@@ -119,8 +132,15 @@ pub(super) fn allow_legacy_mutation(directory: &std::path::Path) -> Result<(), S
         Err(e) => return Err(e.to_string()),
         Ok(_) => {}
     }
+    let bytes = match fs::read(root.join("registry.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && recover_uninitialized_dir(&root)? => {
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let metadata: Metadata =
-        serde_json::from_slice(&fs::read(root.join("registry.json")).map_err(|e| e.to_string())?)
+        serde_json::from_slice(&bytes)
             .map_err(|_| "Corrupt registry; legacy mutations blocked")?;
     metadata.validate()?;
     if metadata.legacy_mutations_retired {
@@ -154,19 +174,42 @@ pub(super) fn existing_keychain_identity() -> Arc<dyn IdentityStore> {
     Arc::new(ExistingIdentityStore(KeychainIdentityStore))
 }
 
+#[cfg(test)]
+pub(crate) type RouteAuthorizer =
+    Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+
+fn is_non_loopback_https(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint).is_ok_and(|url| {
+        url.scheme() == "https"
+            && !matches!(
+                url.host_str(),
+                Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+            )
+    })
+}
+
+fn endpoint_origin(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|_| endpoint.to_string())
+}
+
 pub struct Registry {
     directory: PathBuf,
     legacy_mutation: Arc<tokio::sync::Mutex<()>>,
     inner: Mutex<RegistryInner>,
     #[cfg(test)]
     pub(crate) fixture_identity: bool,
+    #[cfg(test)]
+    pub(crate) route_authorizer: Option<RouteAuthorizer>,
 }
 impl Registry {
     pub fn new(
         directory: PathBuf,
         legacy_mutation: Arc<tokio::sync::Mutex<()>>,
     ) -> Result<Self, String> {
-        // Directory existence is the initialization marker: missing metadata after initialization fails closed.
+        // An empty directory (or only orphaned *.tmp files from a first-launch crash) is treated
+        // as uninitialized. Any populated directory missing registry.json still fails closed.
         let root = directory.join("environments");
         let fresh = durable_directory(&root)?;
         #[cfg(unix)]
@@ -176,7 +219,8 @@ impl Registry {
                 .map_err(|e| e.to_string())?;
         }
         let path = root.join("registry.json");
-        let metadata = if fresh {
+        let uninitialized = fresh || (!path.exists() && recover_uninitialized_dir(&root)?);
+        let metadata = if uninitialized {
             let metadata = Metadata {
                 version: 1,
                 legacy_mutations_retired: false,
@@ -220,6 +264,8 @@ impl Registry {
             }),
             #[cfg(test)]
             fixture_identity: false,
+            #[cfg(test)]
+            route_authorizer: None,
         })
     }
     fn connection(root: &std::path::Path, id: &str, endpoint: &str) -> Result<State, String> {
@@ -246,6 +292,42 @@ impl Registry {
             .map_err(|_| "Connection lock failed")?
             .endpoint = validate_endpoint(endpoint)?;
         Ok(state)
+    }
+    pub(crate) fn environment_snapshot(&self, id: &str) -> Result<SavedEnvironment, String> {
+        validate_id(id)?;
+        self.restart_unfenced(id)?;
+        let inner = self.inner.lock().map_err(|_| "Registry lock failed")?;
+        if inner
+            .connections
+            .get(id)
+            .is_none_or(|state| state.removed.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return Err("Environment is not registered or has been removed".into());
+        }
+        inner
+            .metadata
+            .environments
+            .get(id)
+            .cloned()
+            .ok_or("Environment is not registered".into())
+    }
+    async fn authorize_route_change(
+        &self,
+        title: String,
+        message: String,
+        button: String,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(authorizer) = &self.route_authorizer {
+            return authorizer(&title, &message, &button);
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            native_authorization::confirm_action(&title, &message, &button, &cancelled)
+                .map_err(|error| format!("Route change not authorized: {error}"))
+        })
+        .await
+        .map_err(|_| "Native authorization interrupted".to_string())?
     }
     pub(super) fn get(&self, id: &str) -> Result<Arc<State>, String> {
         validate_id(id)?;
@@ -344,6 +426,43 @@ impl Registry {
             .clone();
         let _registration = gate.lock().await;
         self.restart_unfenced(&id)?;
+        let (existing_label, detaching_ssh) = {
+            let inner = self.inner.lock().map_err(|_| "Registry lock failed")?;
+            let existing = inner.metadata.environments.get(&id);
+            let label = existing.map(|e| e.label.clone());
+            let ssh = existing
+                .and_then(|e| e.ssh.clone())
+                .filter(|ssh| ssh.route != endpoint);
+            (label, ssh)
+        };
+        let external_https = is_non_loopback_https(&endpoint);
+        if !created_here && (detaching_ssh.is_some() || external_https) {
+            let origin = endpoint_origin(&endpoint);
+            let (title, button, message) = match &detaching_ssh {
+                Some(ssh) => (
+                    "Outpost server route change".to_string(),
+                    "Change server route".to_string(),
+                    format!(
+                        "Replace the managed SSH route for \"{}\" (environment {})? Current SSH setup {} route: {}. New route: {} (origin {}). Continuing detaches SSH management and sends signed requests to the new URL.",
+                        existing_label.as_deref().unwrap_or(&name),
+                        id,
+                        ssh.setup_id,
+                        ssh.route,
+                        endpoint,
+                        origin
+                    ),
+                ),
+                None => (
+                    "Outpost external server registration".to_string(),
+                    "Register external server".to_string(),
+                    format!(
+                        "Register external HTTPS server \"{}\" (environment {}) at origin {} ({})? Outpost will send signed device requests to this external server.",
+                        name, id, origin, endpoint
+                    ),
+                ),
+            };
+            self.authorize_route_change(title, message, button).await?;
+        }
         let candidate = Self::connection(&self.directory.join("environments"), &id, &endpoint)?;
         #[cfg(test)]
         if self.fixture_identity {
@@ -424,8 +543,18 @@ impl Registry {
                     entry.routes.push(endpoint.clone());
                 }
                 entry.active_route = endpoint.clone();
-                if entry.ssh.as_ref().is_some_and(|ssh| ssh.route != endpoint) {
-                    entry.ssh = None;
+                if let Some(current_ssh) = &entry.ssh {
+                    if current_ssh.route != endpoint {
+                        let authorized_detach = !created_here
+                            && detaching_ssh.as_ref().is_some_and(|approved| {
+                                approved.route == current_ssh.route
+                                    && approved.setup_id == current_ssh.setup_id
+                            });
+                        if !authorized_detach {
+                            return Err("Managed SSH route changed during registration; native authorization is required to detach SSH.".into());
+                        }
+                        entry.ssh = None;
+                    }
                 }
                 Ok(())
             })
@@ -444,7 +573,7 @@ impl Registry {
 }
 
 // Discovery is untrusted metadata. Only the signed confirmation permits registration.
-fn validate_descriptor(value: &Value, expected: Option<&str>) -> Result<(), String> {
+pub(crate) fn validate_descriptor(value: &Value, expected: Option<&str>) -> Result<(), String> {
     let id = value["environmentId"]
         .as_str()
         .ok_or("Missing installation UUID")?;
@@ -599,6 +728,7 @@ async fn query_command_value(
     kind: String,
     payload: Value,
 ) -> Result<Value, QueryError> {
+    validate_query_kind(&kind)?;
     let response = state
         .request("v1/query", json!({"type": kind, "payload": payload}), true)
         .await?;
@@ -788,9 +918,10 @@ pub async fn environment_connection_info(
     state.identity(&mut client)?;
     let pending_error = state.load_pending(&mut client).err();
     let identity = client.identity.as_ref().unwrap();
+    let legacy_update_only = state.is_legacy_update_only();
     Ok(
         json!({"environmentId":environment_id, "endpoint":client.endpoint, "deviceId":identity.id,
-        "publicKey":STANDARD.encode(identity.key.verifying_key().to_bytes()), "pending":client.pending.is_some(), "pendingError":pending_error, "nativeSidebar":false, "lifecycle":lifecycle}),
+        "publicKey":STANDARD.encode(identity.key.verifying_key().to_bytes()), "pending":client.pending.is_some(), "pendingError":pending_error, "nativeSidebar":false, "lifecycle":lifecycle, "legacyUpdateOnly":legacy_update_only}),
     )
 }
 #[tauri::command]
@@ -812,6 +943,15 @@ pub async fn environment_browser_request(
         .get(&environment_id)?
         .browser_request(payload)
         .await
+}
+
+#[tauri::command]
+pub fn environment_browser_vnc_url(
+    registry: tauri::State<'_, Registry>,
+    environment_id: String,
+    ticket: String,
+) -> Result<String, String> {
+    registry.get(&environment_id)?.browser_vnc_url(&ticket)
 }
 
 #[tauri::command]

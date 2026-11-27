@@ -104,8 +104,12 @@ export class AuthFlows {
         : await provider.auth.apiKey!.login!(bounded);
       abort.signal.throwIfAborted();
       if (flow.generation !== this.persistence.generation()) throw managementError('pi_configuration_changed');
+      if (flow.pending || flow.answers.size >= 32) throw managementError('unsupported_login_prompt_sequence');
       const confirmation = interaction.prompt({ type: 'select', message: 'Save this credential to the shared server Pi profile?', options: [{ id: 'save', label: 'Save server credential' }] });
-      flow.commitPrompt = state.prompt!.id;
+      void confirmation.catch(() => {});
+      const promptId = state.prompt?.id;
+      if (!promptId) throw managementError('login_prompt_unavailable');
+      flow.commitPrompt = promptId;
       await confirmation;
       await this.persistence.save(providerId, credential, flow.generation, AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]));
       if (!abort.signal.aborted) { state.state = 'succeeded'; state.prompt = null; state.events = []; }

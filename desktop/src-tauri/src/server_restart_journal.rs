@@ -48,6 +48,10 @@ impl Pending {
     }
 }
 impl Journal {
+    pub(in super::super) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn recovery_pending(
         &self,

@@ -30,13 +30,41 @@ export class Tasks {
     this.db.put('message',id(),0,{ taskId,author: 'owner',text,sequence, ...(modelRef ? { modelRef } : {}) },'instruction.accepted');
     this.db.enqueue('task.steer',{ taskId,sequence,text, ...(modelRef ? { modelRef } : {}) }); return updated;
   }
-  control(taskId: string, expected: number, intent: 'pause' | 'cancel' | 'resume') {
-    const task = this.db.need<Task>('task',taskId);
-    requireThat(!terminal.has(task.data.state),'terminal_task');
-    if (intent === 'resume') requireThat(['paused','interrupted','failed','waiting_for_capacity'].includes(task.data.state),'invalid_transition');
-    const state = intent === 'pause' ? 'paused' : intent === 'cancel' ? 'cancelled' : 'queued';
-    const updated = this.db.put('task',taskId,expected,{ ...task.data,state,runId: intent === 'resume' ? id() : task.data.runId,blocker: null },`task.${intent}`);
-    this.db.enqueue(`task.${intent}`,{ taskId,runId: task.data.runId }); return updated;
+  control(taskId: string, expected: number, intent: 'pause' | 'cancel' | 'resume', selection?: ModelRef, options?: { force?: boolean }) {
+    return this.db.transaction(() => {
+      const task = this.db.need<Task>('task',taskId);
+      requireThat(!terminal.has(task.data.state),'terminal_task');
+      if (intent === 'resume') {
+        const resumableStates = options?.force
+          ? ['paused','interrupted','failed','waiting_for_capacity','running','queued','reconciling']
+          : ['paused','interrupted','failed','waiting_for_capacity'];
+        requireThat(resumableStates.includes(task.data.state),'invalid_transition');
+      }
+      const modelRef = intent === 'resume'
+        ? (selection ? ModelRef.parse(selection) : task.data.provider && task.data.model ? { providerId: task.data.provider, modelId: task.data.model } : undefined)
+        : undefined;
+      const state = intent === 'pause' ? 'paused' : intent === 'cancel' ? 'cancelled' : 'queued';
+      const updated = this.db.put('task',taskId,expected,{
+        ...task.data,
+        state,
+        runId: intent === 'resume' ? id() : task.data.runId,
+        blocker: null,
+        ...(modelRef ? { provider: modelRef.providerId, model: modelRef.modelId } : {}),
+      },`task.${intent}`);
+      if (intent === 'cancel') {
+        for (const item of this.db.list('queue_item')) {
+          if (item.data.taskId === taskId) this.db.delete('queue_item', item.id, item.revision, 'queue_item.cancelled');
+        }
+        this.db.db.prepare("UPDATE outbox SET state='done' WHERE topic='queue.steer' AND state='pending' AND json_extract(payload,'$.taskId')=?").run(taskId);
+      }
+      this.db.enqueue(`task.${intent}`,{
+        taskId,
+        runId: updated.data.runId,
+        ...(modelRef ? { modelRef } : {}),
+        ...(intent === 'resume' && options?.force ? { force: true } : {}),
+      });
+      return updated;
+    });
   }
   claim(taskId: string, workerId: string) {
     return this.db.transaction(() => {
@@ -44,6 +72,14 @@ export class Tasks {
       this.db.put('run',task.data.runId,0,{ taskId,workerId,state: 'running',startedAt: Date.now() });
       return this.db.put('task',taskId,task.revision,{ ...task.data,state: 'running' },'run.started');
     });
+  }
+  latestInstruction(taskId: string): string | undefined {
+    const row = this.db.db.prepare(`
+      SELECT json_extract(data,'$.text') AS text FROM records
+      WHERE kind='message' AND json_extract(data,'$.taskId')=? AND json_extract(data,'$.author')='owner'
+      ORDER BY json_extract(data,'$.sequence') DESC, updated_at DESC LIMIT 1
+    `).get(taskId);
+    return typeof row?.text === 'string' ? row.text.trim() || undefined : undefined;
   }
   checkpoint(taskId: string, expected: number, plan: Task['plan'], evidence: string[]) {
     const task = this.db.need<Task>('task',taskId); requireThat(!terminal.has(task.data.state),'terminal_task');
@@ -57,7 +93,7 @@ export class Tasks {
       requireThat(!['message','tool_stream'].some(kind => this.db.list(kind).some(row => row.data.streaming)), 'maintenance_stream_active');
       requireThat(!this.db.db.prepare("SELECT 1 FROM outbox WHERE state IN ('pending','claimed','unknown') AND topic!='notice' LIMIT 1").get(), 'maintenance_work_unsettled');
       const previous = this.db.get('maintenance_checkpoint','server');
-      requireThat(!previous || previous.data.state === 'completed', 'maintenance_already_prepared');
+      requireThat(!previous || ['completed', 'expired'].includes(String(previous.data.state)), 'maintenance_already_prepared');
       const recovery = this.db.get('recovery','server');
       const checkpoint = this.db.put('maintenance_checkpoint','server',previous?.revision ?? 0,{
         state: 'prepared', expiresAt: Date.now() + 30 * 60 * 1000,
@@ -83,14 +119,41 @@ export class Tasks {
       const checkpoint = this.db.get('maintenance_checkpoint','server');
       const preserved = new Set<string>();
       if (checkpoint && ['prepared','restored'].includes(String(checkpoint.data.state))) {
-        requireThat(this.db.get('recovery','server')?.data.dispatchEnabled === false && Number(checkpoint.data.expiresAt) > Date.now(), 'maintenance_checkpoint_invalid');
-        const saved = z.array(z.object({ id: z.string(), revision: z.number() })).parse(checkpoint.data.tasks);
-        for (const reference of saved) {
-          const task = this.db.need<Task>('task',reference.id);
-          requireThat(task.revision === reference.revision && task.data.state === 'verifying', 'maintenance_checkpoint_changed');
-          preserved.add(task.id);
+        const expiresAt = Number(checkpoint.data.expiresAt);
+        if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+          // Treat an expired checkpoint as a recoverable fail-safe degraded state instead of crash-looping on startup.
+          this.db.put('maintenance_checkpoint', 'server', checkpoint.revision, {
+            ...checkpoint.data,
+            state: 'expired',
+            expiredAt: Date.now(),
+          }, 'maintenance_checkpoint.expired');
+          const recovery = this.db.get('recovery', 'server');
+          if (recovery?.data.dispatchEnabled !== false) {
+            this.db.put('recovery', 'server', recovery?.revision ?? 0, {
+              ...recovery?.data,
+              dispatchEnabled: false,
+              reason: 'Maintenance checkpoint expired before restart completed. Inspect tasks and explicitly resume dispatch.',
+            });
+          }
+          const existingNotice = this.db.get('inbox', 'maintenance_checkpoint_expired');
+          if (!existingNotice || existingNotice.data.state !== 'pending') {
+            this.db.put('inbox', 'maintenance_checkpoint_expired', existingNotice?.revision ?? 0, {
+              category: 'recovery',
+              state: 'pending',
+              title: 'Maintenance checkpoint expired',
+              body: 'A planned maintenance window expired before the server restarted. Dispatch remains paused until you inspect tasks and resume recovery.',
+            });
+          }
+        } else {
+          requireThat(this.db.get('recovery','server')?.data.dispatchEnabled === false, 'maintenance_checkpoint_invalid');
+          const saved = z.array(z.object({ id: z.string(), revision: z.number() })).parse(checkpoint.data.tasks);
+          for (const reference of saved) {
+            const task = this.db.need<Task>('task',reference.id);
+            requireThat(task.revision === reference.revision && task.data.state === 'verifying', 'maintenance_checkpoint_changed');
+            preserved.add(task.id);
+          }
+          if (checkpoint.data.state === 'prepared') this.db.put('maintenance_checkpoint','server',checkpoint.revision,{ ...checkpoint.data,state: 'restored' });
         }
-        if (checkpoint.data.state === 'prepared') this.db.put('maintenance_checkpoint','server',checkpoint.revision,{ ...checkpoint.data,state: 'restored' });
       }
       const paused = retireLegacyApprovals(this.db);
       if (checkpoint && [...preserved].some(taskId => paused.has(taskId))) {

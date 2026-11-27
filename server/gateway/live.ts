@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import type { ServerResponse } from 'node:http';
 import { z } from 'zod';
-import type { Data, RecordValue } from '../core/contracts.js';
+import { Fault, formatErrorForLog, type Data, type RecordValue } from '../core/contracts.js';
 import { Ledger } from '../core/ledger.js';
 import { interruptedSubagent } from '../pi-adapter/subagent-contract.js';
 
@@ -18,7 +18,19 @@ export class LiveFeed {
   private events = new EventEmitter();
   private connections = new Map<string,number>();
   private responses = new Set<ServerResponse>();
-  close() { for (const response of this.responses) response.end(); }
+  private cleanups = new Set<() => void>();
+  close() {
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    for (const cleanup of [...this.cleanups]) {
+      try { cleanup(); } catch { /* ignore */ }
+    }
+    for (const response of [...this.responses]) {
+      try { response.end(); } catch { try { response.destroy(); } catch { /* ignore */ } }
+    }
+    this.responses.clear();
+    this.connections.clear();
+  }
   constructor(private db: Ledger, private options: LiveFeedOptions = {}) { this.events.setMaxListeners(32); }
   snapshot() { return [...this.records.values()]; }
   subscribe(listener: (frame: unknown) => void) { this.events.on('frame',listener); return () => this.events.off('frame',listener); }
@@ -34,8 +46,12 @@ export class LiveFeed {
     if (!previous) this.events.emit('frame',{ type: 'live',record });
     else if (!this.timers.has(key)) this.timers.set(key,setTimeout(() => {
       this.timers.delete(key);
-      const current = this.records.get(key);
-      if (current) this.events.emit('frame',{ type: 'live',record: current });
+      try {
+        const current = this.records.get(key);
+        if (current) this.events.emit('frame',{ type: 'live',record: current });
+      } catch (error) {
+        console.error('Live feed publish timer failed:', formatErrorForLog(error));
+      }
     },50));
   }
   finish(kind: string, id: string, data: Data) {
@@ -54,36 +70,90 @@ export class LiveFeed {
   serve(response: ServerResponse, deviceId: string, kinds: string[]) {
     const count = this.connections.get(deviceId) ?? 0;
     if (count >= 4) { response.writeHead(429); response.end(JSON.stringify({ message: 'Too many live connections' })); return; }
+    // Fetch and serialize initial snapshot BEFORE writing 200 headers so errors return a normal HTTP error status.
+    const snapshot = this.db.snapshot(kinds);
+    let cursor = snapshot.cursor;
+    const initialFrame = `data: ${JSON.stringify({ type: 'snapshot', ...snapshot, live: this.snapshot() })}\n\n`;
     this.connections.set(deviceId,count+1); this.responses.add(response);
     response.writeHead(200,{ 'content-type': 'text/event-stream; charset=utf-8','cache-control': 'no-store','x-accel-buffering': 'no' });
     response.flushHeaders();
     let closed = false;
+    let consecutivePollErrors = 0;
+    const closeConnection = (destroy = false) => {
+      cleanup();
+      if (!response.writableEnded && !response.destroyed) {
+        try { if (destroy) response.destroy(); else response.end(); } catch { try { response.destroy(); } catch { /* ignore */ } }
+      }
+    };
     const write = (chunk: string) => {
       if (closed || response.writableEnded || response.destroyed) return;
-      if (response.writableLength > 2*1024*1024) { response.destroy(); return; }
-      response.write(chunk);
+      try {
+        if (response.writableLength > 2*1024*1024) { closeConnection(true); return; }
+        response.write(chunk);
+      } catch {
+        closeConnection(true);
+      }
     };
-    const send = (frame: unknown) => write(`data: ${JSON.stringify(frame)}\n\n`);
-    const snapshot = this.db.snapshot(kinds); let cursor = snapshot.cursor;
-    send({ type: 'snapshot',...snapshot,live: this.snapshot() });
+    const send = (frame: unknown) => {
+      if (closed || response.writableEnded || response.destroyed) return;
+      try {
+        write(`data: ${JSON.stringify(frame)}\n\n`);
+      } catch {
+        closeConnection(true);
+      }
+    };
     const unsubscribe = this.subscribe(send);
     const tick = setInterval(() => {
-      if (response.writableEnded || response.destroyed) return;
-      if (this.db.get('device',deviceId)?.data.revoked !== false) { response.end(); return; }
-      const events = this.db.events(cursor,200);
-      if (events.length) {
-        cursor = events.at(-1)!.feedCursor;
-        const records = events.map(event => z.object({ kind: z.string() }).passthrough().parse(event.payload)).filter(record => kinds.includes(record.kind));
-        if (records.length) send({ type: 'records',records,cursor });
+      if (closed || response.writableEnded || response.destroyed) { closeConnection(); return; }
+      try {
+        if (!this.db.db.isOpen) { closeConnection(); return; }
+        if (this.db.get('device',deviceId)?.data.revoked !== false) { closeConnection(); return; }
+        const events = this.db.events(cursor,200);
+        consecutivePollErrors = 0;
+        if (events.length) {
+          cursor = events.at(-1)!.feedCursor;
+          const records = events.map(event => z.object({ kind: z.string() }).passthrough().parse(event.payload)).filter(record => kinds.includes(record.kind));
+          if (records.length) send({ type: 'records',records,cursor });
+        }
+      } catch (error) {
+        if (error instanceof Fault && error.code === 'cursor_compacted') {
+          try {
+            const resync = this.db.snapshot(kinds);
+            cursor = resync.cursor;
+            consecutivePollErrors = 0;
+            send({ type: 'snapshot', ...resync, live: this.snapshot(), resync: true });
+            return;
+          } catch {
+            closeConnection(true);
+            return;
+          }
+        }
+        consecutivePollErrors++;
+        console.error('Live feed poll error:', formatErrorForLog(error));
+        if (!this.db.db.isOpen || consecutivePollErrors >= 10) closeConnection(true);
       }
     },50);
-    const heartbeat = setInterval(() => send({ type: 'heartbeat' }),this.options.heartbeatMs ?? 10000);
-    const keepalive = setInterval(() => write(': keepalive\n\n'),this.options.keepaliveMs ?? 25000);
-    response.once('error',() => response.destroy());
-    response.once('close',() => {
-      closed = true; this.responses.delete(response); clearInterval(tick); clearInterval(heartbeat); clearInterval(keepalive); unsubscribe();
+    const heartbeat = setInterval(() => {
+      try { send({ type: 'heartbeat' }); } catch { closeConnection(true); }
+    },this.options.heartbeatMs ?? 10000);
+    const keepalive = setInterval(() => {
+      try { write(': keepalive\n\n'); } catch { closeConnection(true); }
+    },this.options.keepaliveMs ?? 25000);
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      this.cleanups.delete(cleanup);
+      this.responses.delete(response);
+      clearInterval(tick);
+      clearInterval(heartbeat);
+      clearInterval(keepalive);
+      unsubscribe();
       const remaining = (this.connections.get(deviceId) ?? 1)-1;
-      if (remaining) this.connections.set(deviceId,remaining); else this.connections.delete(deviceId);
-    });
+      if (remaining > 0) this.connections.set(deviceId,remaining); else this.connections.delete(deviceId);
+    };
+    this.cleanups.add(cleanup);
+    response.once('error',() => closeConnection(true));
+    response.once('close', cleanup);
+    write(initialFrame);
   }
 }

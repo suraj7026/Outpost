@@ -220,9 +220,9 @@ fn affirmative_native_envelope_reaches_review_with_password_only_on_helper_stdin
         let serialized = serde_json::to_string(&calls).unwrap();
         assert!(!serialized.contains("fixture-secret"));
         assert!(serialized.contains(if password {
-            "sudo -k -S -p '' --"
+            "/usr/bin/sudo -k -S -p '' --"
         } else {
-            "sudo -n --"
+            "/usr/bin/sudo -n --"
         }));
         assert!(!fs::read_to_string(f.setup.directory.join("entries.json"))
             .unwrap()

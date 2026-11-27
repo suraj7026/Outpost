@@ -2,13 +2,13 @@
 
 A server-owned agent workspace. The new macOS client uses **Tauri, TypeScript/React and Rust**, with a genuine AppKit sidebar and Ink-styled conversation/evidence views. Tauri is the application client. The Swift clients, design prototypes and historical specification/documentation directories have been removed.
 
-**Start here:** [Tauri desktop](desktop/README.md) · [Private two-server agent deployment](deploy/agent/README.md). The current source uses the Pi SDK and direct Camoufox browser tools. Existing deployments need a qualified engine migration before enabling the new browser engine. Root executors remain separately and explicitly enabled.
+**Start here:** [Tauri desktop](desktop/README.md) · [Private two-server agent deployment](deploy/agent/README.md). The current source uses the Pi SDK and a real headed **Google Chrome** virtual display (`Xvfb` + `openbox` + `xdotool` + passive zero-JS Chrome CDP + live `x11vnc`/`noVNC`). Root executors remain separately and explicitly enabled.
 
 **Status: development implementation, not all specifications complete.** The server has durable tasks, signed device commands, exact-action approvals, verified artifacts and domain-level tool libraries. The desktop talks to the real coordinator. Many libraries still need end-to-end wiring and live qualification; do not treat the development implementation as production-ready.
 
 ## Run locally
 
-Requirements: Node 24+, npm, and Rust/macOS/Xcode command-line tools for the desktop app. Tests that use Chromium need the Playwright browser installation; Camoufox integration tests also require the pinned engine and browser build under `server/browser-engine/`. No Cloud credentials are required to run deterministic fixtures or explicitly propose a machine inspection.
+Requirements: Node 24+, npm, and Rust/macOS/Xcode command-line tools for the desktop app. On Ubuntu 24.04 servers, the native installer and server updater provision `xvfb`, `openbox`, `xdotool`, `xclip`, `x11vnc`, `google-chrome-stable`, and the locked lightweight Python helper (`mss`, `pillow`, `websockets`) under `server/browser-engine/`. No Cloud credentials are required to run deterministic fixtures or explicitly propose a machine inspection.
 
 ```sh
 npm ci
@@ -47,11 +47,9 @@ Developer builds now require a publisher signing key: run `node scripts/sign-rel
 
 ### Manual server Pi and bundled-extension updates
 
-This source pins **Pi 1.5.2**, **pi-ollama-cloud 0.13.1**, and **pi-subagents 0.88.1**. Build the Mac app with `npm --prefix desktop run desktop:build` to include the signed main sequence-8 and legacy-compatible sequence-7 server releases. In the app, select the saved server, open **Server updates**, choose **Check for server updates**, review the release IDs and sequences, and **Authorize server update**. Coordinator features can update even when Pi's version is unchanged. An exact compatible match is shown as **Up to date with this app**; incompatible runtimes, missing verified SSH routes and conflicting sequences are shown as blocked, not up to date. The check compares against the app's bundled release, not npm's latest versions; future upgrades require a new reviewed app bundle.
+This source pins **Pi 1.5.2**, **pi-ollama-cloud 0.13.1**, and **pi-subagents 0.88.1**, plus the unified **sequence-9** `chrome-x11-v1` server release. Build the Mac app with `npm --prefix desktop run desktop:build` to bundle the signed server release. In the app, select the saved server, open **Server updates**, choose **Check for server updates**, review the release ID and sequence, and **Authorize server update**. Server updates automatically install `xvfb`, `openbox`, `xdotool`, `xclip`, `x11vnc`, `google-chrome-stable`, and the locked Python X11/CDP helper, update `coordinator.env`, and purge legacy Camoufox binaries/caches after 8 seconds of verified health.
 
-Both release families include the authenticated file-review APIs. Unsupported workspace queries link to the owning server's update settings rather than leaving only Retry; a verified automatic completion refreshes the open workspace. Legacy unbound connections link to connection settings and still require separately qualified setup.
-
-The app checks the installed release's public runtime-pin digest over pinned SSH before offering an update. Outpost 1's legacy runtime family uses a separate [complete compatible-server bundle](deploy/pi-update/README.md), preserving its browser source and runtime pins while updating the reviewed coordinator/tool overlays. This avoids introducing the main bundle's Camoufox migration. Other mismatched browser/runtime releases require separate qualification; that safety gate is not bypassed.
+Both existing native servers (legacy sequence-7 and sequence-8) migrate cleanly onto the single unified sequence-9 release as long as the core Node runtime pin matches; credentials, sessions, and task history are preserved.
 
 For compatible native installations, dependencies stage before work drains; activation restarts the server with health checks and a retained rollback release. Credentials, sessions, task history and the existing browser installation are preserved. Legacy/container or unqualified installations require a separately reviewed migration; this flow does not reinstall them. A successful local build/test is not evidence that a live server was upgraded.
 
@@ -112,10 +110,10 @@ Use disposable fixtures for tests, not live accounts or server data. The recover
 | `OUTPOST_FULL_CONTROL` | `true` permits arbitrary workspace executables; task policy still controls dispatch |
 | `OUTPOST_HOST_ENDPOINTS`, `OUTPOST_HOST_TOKEN_FILE` | Named root executors and a protected token file; native full-control setup enrolls `{"local":"http://127.0.0.1:4519"}`. No public executor listener |
 | `OUTPOST_HOST_TOKEN`, `OUTPOST_HOST_MAIN`, `OUTPOST_HOST_WORKER` | Legacy two-server root executor configuration; still supported. Keep the token private |
-| `OUTPOST_BROWSER_ENABLED` | `true` enables task-owned Chromium, direct Pi tools, live desktop viewing and explicit human takeover |
-| `OUTPOST_CAMOUFOX_PYTHON` | Optional absolute interpreter for the pinned `server/browser-engine` launcher; enable browsing separately with `OUTPOST_BROWSER_ENABLED=true` |
-| `XDG_CACHE_HOME` | On Linux, the private cache containing the verified, pinned Camoufox installation |
-| `OUTPOST_BROWSER_VISION` | `true` (default) or `false`; must match the delegated model's actual image support |
+| `OUTPOST_BROWSER_ENABLED` | `true` enables Playwright-controlled desktop Chrome on a Linux virtual display, live noVNC viewing, and owner takeover |
+| `OUTPOST_SEARXNG_URL` | Optional SearXNG instance base URL with JSON results enabled. Exposes `web.search` in either task mode. `web.fetch` is available without search configuration |
+| `OUTPOST_CHROME_PROFILE_DIR` | Chrome profile directory. Owner-started sessions can use a persistent profile. Agent-started sessions use temporary task profiles by default |
+| `OUTPOST_BROWSER_VISION` | `true` (default) or `false`; attaches ephemeral viewport screenshots alongside clickable element refs for vision-capable models |
 | `OUTPOST_EXECUTABLES` | Colon-separated absolute executables eligible for the gated command tool; **not a sandbox** |
 | `OLLAMA_API_KEY` | Actual owner-authorized Ollama Cloud account key; never commit it |
 | `OUTPOST_ROLES_FILE` | JSON role configuration loaded by `server/main.ts`; must reference real conformance evidence before enabling |
@@ -123,7 +121,7 @@ Use disposable fixtures for tests, not live accounts or server data. The recover
 
 Do not flip `qualified` to `true` merely to bypass the model gate. The flag is an operator declaration, not a benchmark. The operator/reviewer must be distinct; actual reviewer size, licences, reliability and acceptable false-allow thresholds still need evidence. The legacy vision role is reserved. Browser reasoning uses Pi's selected model; vision support still depends on that exact model.
 
-The shared direct/delegated browser session provides desktop **Take control / Return control**. Returning control never automatically resumes Pi. Browser viewing uses screenshot polling, not video or a Linux desktop.
+The bundled `browse-web` skill uses public web tools for source lookups and starts Chrome when site interaction is needed. Chrome runs quietly by default. Asking Outpost to show the browser reveals the same task session in the desktop pane. You can also open it with **Show live browser**. If Outpost needs you to sign in or complete another required step, its handoff opens the pane for **Take control**. The viewer uses an authenticated, lease-gated noVNC connection over your SSH tunnel.
 
 ## Repository map
 

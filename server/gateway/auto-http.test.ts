@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { id } from '../core/contracts.js';
+import { httpRequestSigningPayload } from '../environment/contracts.js';
 import { Ledger } from '../core/ledger.js';
 import { Coordinator } from './coordinator.js';
 import { httpServer } from './http.js';
@@ -21,7 +22,7 @@ for (const version of [1, 2]) test(`signed v${version} approval responds with ex
   const binding = version === 2 ? { protocolVersion: 2, environmentId: coordinator.environment.environmentId } : {};
   const post = (route: string, body: object, valid = true) => {
     const bytes = Buffer.from(JSON.stringify(body));
-    return fetch(base + route, { method: 'POST', headers: { 'x-outpost-signature': sign(null, valid ? bytes : Buffer.from('different bytes'), keys.privateKey).toString('base64') }, body: bytes });
+    return fetch(base + route, { method: 'POST', headers: { 'x-outpost-signature': sign(null, httpRequestSigningPayload('POST', `/v${version}${route}`, valid ? bytes : Buffer.from('different bytes')), keys.privateKey).toString('base64') }, body: bytes });
   };
   const command = (type: string, aggregateId: string, expectedRevision: number, payload: object) => ({ protocolVersion: 1, ...binding, commandId: id(), idempotencyKey: id(), deviceId, issuedAt: Date.now(), type, aggregateId, expectedRevision, payload });
   try {

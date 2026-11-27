@@ -20,7 +20,7 @@ export function workerServer(management: ProviderManagement, runs: WorkerRuns, t
       const chunks: Buffer[] = []; let length = 0;
       for await (const chunk of request) {
         const bytes = Buffer.from(chunk); length += bytes.length;
-        if (length > 1024 * 1024) { response.writeHead(413).end(); return; }
+        if (length > 4 * 1024 * 1024) { response.writeHead(413).end(); return; }
         chunks.push(bytes);
       }
       const input = WorkerRequest.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
@@ -29,9 +29,10 @@ export function workerServer(management: ProviderManagement, runs: WorkerRuns, t
         case 'management': result = await management.request(input.owner, input.request); break;
         case 'run.start': result = runs.start(input); break;
         case 'run.poll': result = runs.poll(input.runId, input.after); break;
+        case 'run.status': result = runs.status(input.taskId); break;
         case 'run.abort': result = await runs.abort(input.runId); break;
         case 'run.steer': result = await runs.steer(input.runId, input.text); break;
-        case 'run.action-result': result = runs.answer(input.runId, input.callId, input.result, input.failed); break;
+        case 'run.action-result': result = runs.answer(input.runId, input.callId, input.result, input.failed, input.images); break;
       }
       response.end(JSON.stringify(result));
     } catch (error) {

@@ -120,9 +120,19 @@ test('Ledger.compact() trims oldest events while preserving cursor monotonicity 
 
     const first = db.compact({ retainEventsCount: 5 });
     assert.equal(first.deletedEvents, 20);
+    assert.equal(db.compactedThrough(), 20);
     assert.equal(db.cursor(), 25);
     assert.deepEqual(db.events(25), []);
     assert.deepEqual(db.events(20).map(e => e.feedCursor), [21, 22, 23, 24, 25]);
+    // Stale cursors behind the compacted watermark fail closed with 410 cursor_compacted instead of silently skipping events.
+    assert.throws(
+      () => db.events(19),
+      (err: unknown) => err instanceof Fault && err.code === 'cursor_compacted' && err.status === 410,
+    );
+    assert.throws(
+      () => db.events(1),
+      (err: unknown) => err instanceof Fault && err.code === 'cursor_compacted' && err.status === 410,
+    );
 
     // Next write still advances monotonically past 25
     db.put('task', 't-26', 0, { i: 26 });

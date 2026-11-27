@@ -7,7 +7,8 @@ import { id } from '../core/contracts.js';
 import { Ledger } from '../core/ledger.js';
 import { Coordinator } from '../gateway/coordinator.js';
 import { InferenceConfiguration } from '../models/inference.js';
-import { PiRuntime } from '../pi-adapter/runtime.js';
+import { RemotePiRuntime } from '../pi-adapter/remote-runtime.js';
+import { WorkerClient } from '../pi-worker/client.js';
 import { Tasks, type Task } from '../tasks/tasks.js';
 import { Gate, type Action } from './trust.js';
 import type { Schedule } from '../scheduler/scheduler.js';
@@ -19,8 +20,8 @@ function fixture() {
   let effects = 0;
   const tool = { version: 1, effects: ['workspace.read'], parse: () => ({}), target: () => 'fixture', execute: async () => { effects++; return 'observed'; } };
   gate.register('fixture.effect', tool);
-  const create = (state: Task['state'] = 'waiting_for_approval') => {
-    const task = tasks.create(id(), { goal: 'Inspect evidence before continuing', profile: 'operations' });
+  const create = (state: Task['state'] = 'waiting_for_approval', mode: 'full_control' | 'auto' = 'full_control') => {
+    const task = tasks.create(id(), { goal: 'Inspect evidence before continuing', profile: 'operations', mode });
     return db.put<Task>('task', task.id, task.revision, { ...task.data, state });
   };
   const pending = async (taskId: string) => {
@@ -90,7 +91,8 @@ test('startup retires approvals and stale unclaimed work; explicit resume replan
     const claimed = f.db.enqueue('action.dispatch', { taskId: task.id, actionId: dispatching.id });
     f.db.db.prepare("UPDATE outbox SET state='claimed' WHERE id=?").run(claimed);
     const inference = InferenceConfiguration.parse({ baseUrl: 'http://127.0.0.1:1/v1', model: 'fixture' });
-    coordinator = new Coordinator(f.db, f.root, { inference });
+    const worker = new WorkerClient('http://127.0.0.1:1', 'fixture'.repeat(8));
+    coordinator = new Coordinator(f.db, f.root, { inference, worker });
     assert.equal(f.db.need('policy', task.id).data.mode, 'auto');
     assert.equal(f.db.need('task', task.id).data.state, 'paused');
     assert.match(String(f.db.need('task', task.id).data.blocker), /Explicitly resume.*reconcile/);
@@ -105,20 +107,17 @@ test('startup retires approvals and stale unclaimed work; explicit resume replan
     for (const key of [uncertain, claimed]) assert.equal(f.db.db.prepare('SELECT state FROM outbox WHERE id=?').get(key)?.state, 'unknown');
     const cursor = f.db.cursor();
     coordinator.live.close();
-    coordinator = new Coordinator(f.db, f.root, { inference });
+    coordinator = new Coordinator(f.db, f.root, { inference, worker });
     assert.equal(f.db.cursor(), cursor, 'Migration must be idempotent across restarts');
     const current = coordinator;
-    const gate = current.gate(task.id); gate.register('fixture.effect', f.tool);
-    const finished = Promise.withResolvers<void>();
     let runs = 0;
-    t.mock.method(PiRuntime.prototype, 'run', async (taskId: string) => {
+    let freshApproval: Promise<RecordValue<Action>> | undefined;
+    t.mock.method(RemotePiRuntime.prototype, 'run', async (taskId: string) => {
       runs++;
-      try {
-        const fresh = await gate.propose(taskId, 'fixture.effect', {});
-        assert.equal(fresh.data.state, 'pending');
-                assert.equal(f.effects(), 0);
-        finished.resolve();
-      } catch (error) { finished.reject(error); throw error; }
+      const gate = current.gate(taskId);
+      gate.register('fixture.effect', f.tool);
+      freshApproval = gate.propose(taskId, 'fixture.effect', {});
+      await freshApproval;
     });
     await current.drain();
     assert.equal(runs, 0); assert.equal(f.effects(), 0);
@@ -126,12 +125,15 @@ test('startup retires approvals and stale unclaimed work; explicit resume replan
       { nonce: pending.data.nonce, actionDigest: pending.data.actionDigest, decision: 'approve' })), { code: 'stale_revision' });
     const paused = f.db.need('task', task.id);
     current.command(command('task.resume', task.id, paused.revision));
-    await current.drain(); await finished.promise;
+    await current.drain();
     assert.equal(runs, 1); assert.equal(f.effects(), 0);
+    assert.ok(freshApproval);
+    assert.equal((await freshApproval).data.state, 'pending');
+    const gate = current.gate(task.id);
     for (const record of [pending, missingNotice, ...preserved, dispatching]) await assert.rejects(gate.dispatch(record.id), /not_authorized/);
     for (const record of preserved) assert.deepEqual(f.db.need('action', record.id), record);
     assert.equal(f.db.list('inbox').filter(row => row.data.state === 'pending').length, 1, 'Fresh Auto work is reviewed, not escalated on resume');
-  } finally { coordinator?.live.close(); f.close(); }
+  } finally { await coordinator?.close(); f.close(); }
 });
 
 test('migration normalizes stored policies/schedules, clears orphan approval notices and preserves terminal/manual holds', async () => {
@@ -190,6 +192,19 @@ for (const recovery of [false, 'malformed']) test(`approval migration and explic
     assert.equal(f.db.need('task', task.id).data.state, 'queued');
     assert.equal(f.effects(), 0);
   } finally { coordinator?.live.close(); f.close(); }
+});
+
+test('tasks without an explicit mode default to auto and produce valid auto approvals that survive recovery', async () => {
+  const f = fixture();
+  try {
+    const task = f.tasks.create(id(), { goal: 'Default auto mode task', profile: 'operations' });
+    assert.equal(f.db.need('policy', task.id).data.mode, 'auto');
+    const action = await f.gate.propose(task.id, 'fixture.effect', {});
+    assert.equal(action.data.state, 'pending');
+    assert.equal(f.db.need('inbox', action.id).data.state, 'pending');
+    f.tasks.recover();
+    assert.equal(f.db.need('action', action.id).data.state, 'pending');
+  } finally { f.close(); }
 });
 
 test('approval retirement keeps a prepared maintenance checkpoint valid across repeated startups', async () => {

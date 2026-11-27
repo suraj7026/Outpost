@@ -13,6 +13,7 @@ import { workerServer } from '../pi-worker/http.js';
 import { WorkerClient } from '../pi-worker/client.js';
 import { Coordinator } from '../gateway/coordinator.js';
 import { httpServer } from '../gateway/http.js';
+import { httpRequestSigningPayload } from '../environment/contracts.js';
 import { Ledger } from '../core/ledger.js';
 
 async function listen(server: Server) {
@@ -33,7 +34,7 @@ test('signed provider operations bypass task history/outbox and reject revoked d
   const send = (payload: object, signed = true) => {
     const body = Buffer.from(JSON.stringify({ deviceId, issuedAt: Date.now(), type: 'agent', payload }));
     return fetch(`${url}/v1/agent`, { method: 'POST', body,
-      headers: signed ? { 'x-outpost-signature': sign(null, body, keys.privateKey).toString('base64') } : {} });
+      headers: signed ? { 'x-outpost-signature': sign(null, httpRequestSigningPayload('POST', '/v1/agent', body), keys.privateKey).toString('base64') } : {} });
   };
   try {
     await profile.configure({ providerId: 'fixture', baseUrl: 'https://example.test/v1', api: 'openai-completions',

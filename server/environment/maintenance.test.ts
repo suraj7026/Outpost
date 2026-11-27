@@ -8,7 +8,7 @@ import { Installation } from './installation.js';
 import { updateCheckpoint } from './update-checkpoint.js';
 import { Ledger } from '../core/ledger.js';
 import { Tasks } from '../tasks/tasks.js';
-import { Maintenance } from './maintenance.js';
+import { Maintenance, MAX_SOFT_DRAIN_TTL_MS } from './maintenance.js';
 import type { WorkerClient } from '../pi-worker/client.js';
 import { ReleaseManifest, compatibleUpdate } from '../pi-management/update-contracts.js';
 const source = { schema: 2, id: 'host-' + 'a'.repeat(20), protocolVersion: 2, layoutVersion: 1, compatibility: 'native-v1', sequence: 1, piVersion: '1.4.0', extensions: [{ name: 'pi-ollama-cloud', version: '0.13.1' }], rollback: true };
@@ -176,5 +176,44 @@ test('worker not idle restores original paused dispatch policy and retains drain
     assert.equal((await maintenance.request('owner', request())).state, 'draining');
     assert.deepEqual(db.need('recovery', 'server').data, { dispatchEnabled: false, reason: 'Administrator hold' });
     assert.equal(db.need('maintenance_checkpoint', 'server').data.state, 'completed');
+  } finally { db.close(); }
+});
+
+test('soft drain skips advance() without ZodError, honors bounded TTL, and clears on cancelSoftDrain()', async () => {
+  const db = new Ledger(), tasks = new Tasks(db);
+  let active = true;
+  let workerCalls = 0;
+  let clock = 1_000_000;
+  const worker = { request: async () => { workerCalls++; return { ready: true }; } } as unknown as WorkerClient;
+  try {
+    const maintenance = new Maintenance(db, tasks, worker, () => active, () => clock);
+    assert.equal(maintenance.holding, false);
+    assert.equal(maintenance.isSoftDraining, false);
+
+    assert.deepEqual(maintenance.startSoftDrain(5_000), { draining: true, idle: false });
+    assert.equal(maintenance.holding, true);
+    assert.equal(maintenance.isSoftDraining, true);
+    assert.deepEqual(maintenance.status(), { state: 'draining' });
+
+    // Must not throw ZodError or contact worker during soft drain.
+    await maintenance.advance();
+    assert.equal(workerCalls, 0);
+    assert.equal(db.get('runtime_update', 'server'), undefined);
+
+    // Explicit cancel releases soft drain immediately.
+    active = false;
+    assert.deepEqual(maintenance.cancelSoftDrain(), { draining: false, idle: true });
+    assert.equal(maintenance.holding, false);
+    assert.equal(maintenance.isSoftDraining, false);
+    assert.deepEqual(maintenance.status(), { state: 'idle' });
+
+    // TTL expires automatically and is capped at MAX_SOFT_DRAIN_TTL_MS.
+    maintenance.startSoftDrain(999_999_999);
+    clock += MAX_SOFT_DRAIN_TTL_MS - 1;
+    assert.equal(maintenance.holding, true);
+    clock += 1;
+    assert.equal(maintenance.holding, false);
+    assert.equal(maintenance.isSoftDraining, false);
+    assert.deepEqual(maintenance.status(), { state: 'idle' });
   } finally { db.close(); }
 });

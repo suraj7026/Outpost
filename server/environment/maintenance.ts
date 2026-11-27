@@ -4,18 +4,52 @@ import type { Tasks } from '../tasks/tasks.js';
 import type { WorkerClient } from '../pi-worker/client.js';
 import { UpdateRequest, ReleaseManifest, compatibleUpdate } from '../pi-management/update-contracts.js';
 
+export const DEFAULT_SOFT_DRAIN_TTL_MS = 120_000;
+export const MAX_SOFT_DRAIN_TTL_MS = 300_000;
+
 /** Coordinator-owned admission gate. Active work drains; new work/sign-ins cannot enter. */
 export class Maintenance {
   private advancing = false;
-  constructor(private db: Ledger, private tasks: Tasks, private worker: WorkerClient | undefined, private active: () => boolean) {}
-  get holding() { return ['draining', 'holding', 'prepared'].includes(String(this.db.get('runtime_update', 'server')?.data.state)); }
-  status() { return this.db.get('runtime_update', 'server')?.data ?? { state: 'idle' }; }
+  private softDrainUntil = 0;
+  constructor(
+    private db: Ledger,
+    private tasks: Tasks,
+    private worker: WorkerClient | undefined,
+    private active: () => boolean,
+    private now: () => number = () => Date.now(),
+  ) {}
+  get isSoftDraining() {
+    if (this.softDrainUntil === 0) return false;
+    if (this.now() >= this.softDrainUntil) {
+      this.softDrainUntil = 0;
+      return false;
+    }
+    return true;
+  }
+  get holding() { return this.isSoftDraining || ['draining', 'holding', 'prepared'].includes(String(this.db.get('runtime_update', 'server')?.data.state)); }
+  /** In-memory soft drain for v2 updates with automatic TTL. Never persists a sticky lock into SQLite. */
+  startSoftDrain(ttlMs = DEFAULT_SOFT_DRAIN_TTL_MS) {
+    const bounded = Math.max(1, Math.min(Number.isFinite(ttlMs) ? ttlMs : DEFAULT_SOFT_DRAIN_TTL_MS, MAX_SOFT_DRAIN_TTL_MS));
+    this.softDrainUntil = this.now() + bounded;
+    return { draining: true, idle: !this.active() };
+  }
+  /** Immediately clear an in-memory soft drain when a pre-switch update aborts. */
+  cancelSoftDrain() {
+    this.softDrainUntil = 0;
+    return { draining: false, idle: !this.active() };
+  }
+  status() {
+    if (this.isSoftDraining) return { state: 'draining' };
+    return this.db.get('runtime_update', 'server')?.data ?? { state: 'idle' };
+  }
   async advance() {
-    if (this.advancing || !['draining', 'holding'].includes(String(this.status().state))) return;
+    if (this.advancing || this.isSoftDraining) return;
+    const value = this.status();
+    if (!['draining', 'holding'].includes(String(value.state))) return;
+    if (typeof value.owner !== 'string' || typeof value.operationId !== 'string') return;
     this.advancing = true;
     try {
-      const value = this.status();
-      await this.request(String(value.owner), { type: 'maintenance.prepare', operationId: value.operationId,
+      await this.request(value.owner, { type: 'maintenance.prepare', operationId: value.operationId,
         expectedRelease: value.expectedRelease, target: value.target, sha256: value.sha256 });
     } finally { this.advancing = false; }
   }

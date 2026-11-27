@@ -1,4 +1,22 @@
 use super::*;
+use ed25519_dalek::{Signer, SigningKey};
+
+fn signed_metadata(plan: &InstallPlan, key: &SigningKey) -> Value {
+    let payload = json!({
+        "schema": 1, "manifest": { "id": plan.release_id }, "sha256": plan.sha256,
+        "size": plan.size, "runtimePinsSha256": "a".repeat(64), "requiredTools": [],
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    let mut metadata = payload;
+    metadata["id"] = json!(plan.release_id);
+    metadata["nodeVersion"] = json!(plan.node_version);
+    metadata["authorization"] = json!({
+        "payload": STANDARD.encode(&bytes),
+        "signature": STANDARD.encode(key.sign(&bytes).to_bytes()),
+        "publisherPublicKey": STANDARD.encode(key.verifying_key().to_bytes()),
+    });
+    metadata
+}
 
 pub(super) fn fixture() -> (PathBuf, Setup, Entry, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
@@ -36,6 +54,8 @@ pub(super) fn fixture() -> (PathBuf, Setup, Entry, PathBuf) {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
+    let signer = SigningKey::from_bytes(&[42; 32]);
+    let publisher = STANDARD.encode(signer.verifying_key().to_bytes());
     entry.plan = Some(InstallPlan {
         plan_id: Uuid::new_v4().to_string(),
         operation_id: Uuid::new_v4().to_string(),
@@ -50,7 +70,11 @@ pub(super) fn fixture() -> (PathBuf, Setup, Entry, PathBuf) {
         device_id: Uuid::new_v4().to_string(),
         public_key: STANDARD.encode([7; 32]),
         node_version: "24.22.1".into(),
+        publisher_public_key: Some(publisher.clone()),
+        publisher_fingerprint: update::publisher_fingerprint(&publisher),
     });
+    setup.trusted_publisher_keys = Some(vec![publisher]);
+    fs::write(root.join("host-release.json"), serde_json::to_vec(&signed_metadata(entry.plan.as_ref().unwrap(), &signer)).unwrap()).unwrap();
     setup
         .inner
         .lock()
@@ -65,8 +89,9 @@ if sys.argv[-1].endswith('--bootstrap'):
     packet = json.loads(sys.stdin.buffer.readline())
     payload = sys.stdin.buffer.read()
     assert hashlib.sha256(payload).hexdigest() == packet['sha256']
-    assert 'sudo -n -- ' in sys.argv[-1]
+    assert sys.argv[-1].startswith('/usr/bin/sudo -n -- /usr/bin/python3 -I -B -S -c ')
     assert packet['fullControl'] is True
+    assert packet['publisherPublicKey'] == json.loads(receipt.with_name('host-release.json').read_text())['authorization']['publisherPublicKey']
     value = dict(operationId=packet['operationId'], environmentId=packet['environmentId'], releaseId=packet['releaseId'], state='ready', completedSteps=10, totalSteps=12, stage='Private connection', startedAt=1, updatedAt=2, log=['Fixture ready'], error=None)
     receipt.write_text(json.dumps(value))
 print(receipt.read_text())
@@ -184,6 +209,8 @@ fn old_plans_never_silently_gain_full_server_control() {
     let mut value = serde_json::to_value(entry.plan.unwrap()).unwrap();
     assert_eq!(value["fullControl"], true);
     value.as_object_mut().unwrap().remove("fullControl");
+    value.as_object_mut().unwrap().remove("publisherPublicKey");
+    value.as_object_mut().unwrap().remove("publisherFingerprint");
     let old: InstallPlan = serde_json::from_value(value).unwrap();
     assert!(!old.full_control);
     old.validate().unwrap();
@@ -882,7 +909,8 @@ fn injected_launch_gets_exact_source_password_free_frame_and_durable_authorizati
             let request: Value = serde_json::from_slice(&frame[..newline]).unwrap();
             assert_eq!(request, json!({"operationId":plan.operation_id,"environmentId":plan.environment_id,
                 "deviceId":plan.device_id,"publicKey":plan.public_key,"label":entry.label,"releaseId":plan.release_id,
-                "sha256":plan.sha256,"size":plan.size,"browser":false,"fullControl":true,"coexistence":true}));
+                "sha256":plan.sha256,"size":plan.size,"browser":false,"fullControl":true,"coexistence":true,
+                "publisherPublicKey":plan.publisher_public_key}));
             assert_eq!(&frame[newline+1..], b"synthetic-release");
             let saved: Value = serde_json::from_slice(&fs::read(setup.directory.join("entries.json")).unwrap()).unwrap();
             assert_eq!(saved[&entry.id]["installation"]["state"], "authorizing");
@@ -944,6 +972,45 @@ fn injected_launch_preserves_all_native_approval_identity_expiry_and_digest_guar
         assert!(result.is_err(), "case {case}");
         assert!(setup.entry(&entry.id).unwrap().installation.is_none());
         drop(guard);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn publisher_and_release_must_still_match_the_review_before_dispatch() {
+    let original = SigningKey::from_bytes(&[42; 32]);
+    let other = SigningKey::from_bytes(&[41; 32]);
+    for case in ["missing", "bad signature", "changed metadata", "different publisher", "legacy plan"] {
+        let (root, mut setup, mut entry, archive) = fixture();
+        let plan = entry.plan.as_mut().unwrap();
+        let metadata_path = root.join("host-release.json");
+        let mut metadata = signed_metadata(plan, &original);
+        match case {
+            "missing" => { metadata.as_object_mut().unwrap().remove("authorization"); }
+            "bad signature" => { metadata["authorization"]["signature"] = json!(STANDARD.encode([0; 64])); }
+            "changed metadata" => { metadata["manifest"]["sequence"] = json!(2); }
+            "different publisher" => {
+                metadata = signed_metadata(plan, &other);
+                assert!(update::verify_signed_metadata(&metadata, &setup.trusted_publisher_keys()).is_err());
+                setup.trusted_publisher_keys.as_mut().unwrap().push(STANDARD.encode(other.verifying_key().to_bytes()));
+                assert!(update::verify_signed_metadata(&metadata, &setup.trusted_publisher_keys()).is_ok());
+            }
+            "legacy plan" => {
+                plan.publisher_public_key = None;
+                plan.publisher_fingerprint = None;
+                setup.inner.lock().unwrap().entries.insert(entry.id.clone(), entry.clone());
+            }
+            _ => unreachable!(),
+        }
+        fs::write(metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let plan = entry.plan.as_ref().unwrap();
+        let result = setup.start_install_with(
+            &entry.id, &plan.plan_id, true, true, archive,
+            (plan.device_id.clone(), plan.public_key.clone()),
+            |_, _, _, _| panic!("{case} reached installation transport"),
+        );
+        assert!(result.is_err(), "{case}");
+        assert!(setup.entry(&entry.id).unwrap().installation.is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }

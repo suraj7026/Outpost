@@ -4,8 +4,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { DefaultResourceLoader } from '@earendil-works/pi-coding-agent';
 import { VerifiedFixtureProfile as PiProfile } from '../testing/verified-profile.js';
-import { ollamaCloudConfiguration } from './ollama-cloud.js';
+import { ollamaCloudConfiguration, resetOllamaCloudConfigurationCache } from './ollama-cloud.js';
 import { ProviderManagement } from './providers.js';
 
 function fixture() {
@@ -82,4 +83,20 @@ test('retiring the old proxy preserves credentials and unrelated settings, witho
     assert.equal((await (await f.profile.runtime()).getAvailable('ollama-cloud')).length, 0);
     await assert.rejects(f.profile.configure({ providerId: 'ollama-cloud', baseUrl: 'https://example.test/v1', api: 'openai-completions', models: [{ id: 'test', name: 'test' }] }, f.profile.generation()));
   } finally { f.close(); }
+});
+
+test('ollamaCloudConfiguration clears cached rejection so subsequent calls retry after transient failures', async t => {
+  resetOllamaCloudConfigurationCache();
+  let calls = 0;
+  const originalReload = DefaultResourceLoader.prototype.reload;
+  t.mock.method(DefaultResourceLoader.prototype, 'reload', async function(this: DefaultResourceLoader) {
+    calls++;
+    if (calls === 1) throw new Error('transient reload failure');
+    return originalReload.call(this);
+  });
+  await assert.rejects(ollamaCloudConfiguration(), /transient reload failure/);
+  const config = await ollamaCloudConfiguration();
+  assert.equal(config.name, 'Ollama');
+  assert.equal(config.baseUrl, 'https://ollama.com/v1');
+  assert.equal(calls, 2);
 });

@@ -49,6 +49,7 @@ try {
           if (command.startsWith('plugin:') || command === 'set_sidebar_window_controls') return;
           if (command === 'sidebar_pointer_inside') return false;
           if (command === 'automatic_updates_status' || command === 'automatic_updates_tick') return { enabled: false, targets: [], activeEnvironmentId: null, servers: [] };
+if (command === 'server_update_status' || command === 'server_update_check') return { environmentId: args?.environmentId ?? null, bundled: { id: "host-aaaaaaaaaaaaaaaaaaaa", size: 1024, sha256: "a".repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: "host-aaaaaaaaaaaaaaaaaaaa", previousRelease: null, state: "idle", stage: "Ready", operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
           if (command === 'connections_wake') return;
           window.__requests.push({ command, args: structuredClone(args) });
           if (command === 'environment_list') return { registry: structuredClone(registry), legacy: { endpoint: null, pending: false } };
@@ -162,6 +163,10 @@ try {
           if (command === 'automatic_updates_status' || command === 'automatic_updates_tick') {
             if (window.__recordingBackoff) return new Promise(() => {});
             return { enabled: false, targets: [], activeEnvironmentId: null, servers: [] };
+          }
+          if (command === 'server_update_status' || command === 'server_update_check') {
+            if (window.__recordingBackoff) return new Promise(() => {});
+            return { environmentId: args?.environmentId ?? null, bundled: { id: "host-aaaaaaaaaaaaaaaaaaaa", size: 1024, sha256: "a".repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: "host-aaaaaaaaaaaaaaaaaaaa", previousRelease: null, state: "idle", stage: "Ready", operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
           }
           if (command === 'connections_wake') return;
           if (command === 'environment_list') return { registry: structuredClone(registry), legacy: { endpoint: null, pending: false } };

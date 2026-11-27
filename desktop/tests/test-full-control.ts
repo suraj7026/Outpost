@@ -96,7 +96,7 @@ const engine = process.env.OUTPOST_TEST_BROWSER === 'webkit' ? webkit : chromium
 test(`App control modes and fail-closed capability handling (${engine.name()})`, { timeout: 60000 }, async t => {
   // Real App and model pickers, synthetic Connection props; no app server, dist, remote requests or task execution.
   const bundle = await build({ stdin: { contents: entry, resolveDir: import.meta.dirname, sourcefile: 'full-control-fixture.tsx', loader: 'tsx' },
-    bundle: true, write: false, outdir: 'memory', format: 'iife', platform: 'browser',
+    bundle: true, write: false, outdir: 'memory', format: 'esm', platform: 'browser',
     plugins: [{ name: 'skip-font-assets', setup(build) { build.onLoad({ filter: /\/fonts\.css$/ }, () => ({ contents: '', loader: 'css' })); } }] });
   const js = bundle.outputFiles.find(file => file.path.endsWith('.js'))!.text;
   const css = bundle.outputFiles.find(file => file.path.endsWith('.css'))!.text;
@@ -122,7 +122,7 @@ test(`App control modes and fail-closed capability handling (${engine.name()})`,
           if (file === '/fixture.js') return route.fulfill({ contentType: 'text/javascript', body: js });
           if (file === '/fixture.css') return route.fulfill({ contentType: 'text/css', body: css });
           if (file !== '/') return route.fulfill({ status: 404, body: '' });
-          return route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script src="/fixture.js"></script></body></html>' });
+          return route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><head><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script type="module" src="/fixture.js"></script></body></html>' });
         });
         await page.goto(`https://full-control.test/?models=${models}&capability=${capability}`);
         const goal = page.getByRole('textbox', { name: 'Task goal', exact: true });

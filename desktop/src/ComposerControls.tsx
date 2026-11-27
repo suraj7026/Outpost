@@ -1,6 +1,7 @@
 import { Children, isValidElement, useId, useRef, useState, type ReactNode, type SelectHTMLAttributes } from 'react';
 import { Shield, ShieldCheck } from 'lucide-react';
 import { AnchorMenu, AnchorMenuTrigger, type AnchorMenuItem } from './anchor-menu/AnchorMenu';
+import { modelDisplayName } from './agent/types';
 import { autoUnavailable, modeHelp, supportsAuto, type ControlCapabilities, type ControlMode as Mode } from './control-mode';
 
 const modes: { key: Mode; label: string; description: string }[] = [
@@ -63,7 +64,7 @@ export function ComposerModelSelect(props: SelectHTMLAttributes<HTMLSelectElemen
   collect(props.children);
   const value = String(props.value ?? uncontrolledValue ?? options.find(option => !option.disabled)?.value ?? '');
   const items: AnchorMenuItem[] = options.map((option, index) => ({
-    key: String(index), label: option.label, disabled: option.disabled, selected: option.value === value,
+    key: String(index), label: modelDisplayName(option.label), disabled: option.disabled, selected: option.value === value,
   }));
   return <>
     <select {...props} ref={select} hidden aria-hidden="true" tabIndex={-1} />
@@ -71,7 +72,7 @@ export function ComposerModelSelect(props: SelectHTMLAttributes<HTMLSelectElemen
       aria-label={props['aria-label'] ?? 'Model'} aria-describedby={props['aria-describedby']}
       aria-haspopup="dialog" aria-expanded={open} title={props.title}
       disabled={props.disabled || !options.length} onClick={() => setOpen(previous => !previous)}>
-      <span>{options.find(option => option.value === value)?.label ?? 'Choose model'}</span>
+      <span>{modelDisplayName(options.find(option => option.value === value)?.label ?? 'Choose model')}</span>
     </AnchorMenuTrigger>
     {open && <AnchorMenu heading="Model" items={items} alignment="end" searchPlaceholder="Search models…" dismiss="select"
       onSelect={key => {

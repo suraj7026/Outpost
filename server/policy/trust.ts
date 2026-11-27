@@ -58,6 +58,9 @@ export class Gate {
   finishRuntime(taskId: string) { this.runtimeTasks.delete(taskId); }
   constructor(readonly db: Ledger, private allowHostAdministration = false, private assertDispatch: () => void = () => {}, private runtimeActive: (taskId: string) => boolean = () => false) {}
   private notify(actionId: string, error?: Error) { this.waiters.get(actionId)?.(error); }
+  hasInFlight() {
+    return this.running.size > 0 || this.runtimeTasks.size > 0;
+  }
   isActive(taskId: string) {
     return this.runtimeTasks.has(taskId) || [...this.running.keys(), ...this.waiters.keys()].some(key => this.db.need<Action>('action', key).data.taskId === taskId);
   }

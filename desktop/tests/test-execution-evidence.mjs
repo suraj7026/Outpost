@@ -41,6 +41,7 @@ try {
         if (command === 'environment_list') return { registry: { version: 1, legacyMutationsRetired: false, selectedEnvironmentId: null, environments: {} }, legacy: { endpoint: null, pending: false } };
         if (command === 'disconnect') return;
         if (command === 'automatic_updates_status' || command === 'automatic_updates_tick') return { enabled: false, targets: [], activeEnvironmentId: null, servers: [] };
+if (command === 'server_update_status' || command === 'server_update_check') return { environmentId: args?.environmentId ?? null, bundled: { id: "host-aaaaaaaaaaaaaaaaaaaa", size: 1024, sha256: "a".repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: "host-aaaaaaaaaaaaaaaaaaaa", previousRelease: null, state: "idle", stage: "Ready", operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
         if (command === 'set_sidebar_window_controls') return;
         if (command === 'sidebar_pointer_inside') return false;
         if (command === 'connection_info') return { endpoint: 'Synthetic transport', deviceId: 'fixture', pending: false, nativeSidebar: false };

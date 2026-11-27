@@ -94,8 +94,16 @@ impl Setup {
             && registry.route_available(environment)
         {
             match registry.check_ssh(environment).await {
-                Ok(()) => {
+                Ok(true) => {
                     registry.set_lifecycle(environment, "connected", None)?;
+                    return Ok(false);
+                }
+                Ok(false) => {
+                    registry.set_lifecycle(
+                        environment,
+                        "update_required",
+                        Some(crate::transport::LEGACY_UPDATE_ONLY_ERROR.into()),
+                    )?;
                     return Ok(false);
                 }
                 Err(error) if error.starts_with("Cannot reach your server.") => {
@@ -185,7 +193,19 @@ async fn supervise(app: tauri::AppHandle, environment: String, setup_id: String)
             match setup.recover_saved(&registry, &environment, &binding).await {
                 Ok(_) => {
                     attempts = 0;
-                    next = Instant::now() + Duration::from_secs(10);
+                    let recheck_secs = if registry
+                        .lifecycle(&environment)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v["state"].as_str().map(str::to_owned))
+                        .as_deref()
+                        == Some("update_required")
+                    {
+                        3
+                    } else {
+                        10
+                    };
+                    next = Instant::now() + Duration::from_secs(recheck_secs);
                 }
                 Err(error) => {
                     attempts += 1;

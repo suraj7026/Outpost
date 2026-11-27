@@ -2,8 +2,8 @@
 .task-unified .activity-group > .activity-group-summary { display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 0 0 8px; font-size: 13px; color: var(--muted); list-style: none; cursor: pointer; }
 .task-unified .activity-group > .activity-group-summary[aria-disabled=true] { cursor: default; }
 .task-unified .activity-group[data-single=true] > .activity-group-summary { display: none; }
-.activity-group-title { color: var(--text); font-weight: 500; }
-.activity-group-progress { font-size: 12px; }
+.activity-group-title { color: var(--text); font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-group-progress { font-size: 12px; margin-left: auto; color: var(--subtle); white-space: nowrap; flex: none; }
 .activity-group .activity-complete { color: var(--positive); }
 .activity-group .activity-attention { color: var(--warning); }
 .task-unified .activity-stack { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; min-width: 0; }

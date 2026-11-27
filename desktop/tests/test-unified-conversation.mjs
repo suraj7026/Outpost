@@ -90,6 +90,7 @@ function installTransport({ records, options, environmentId, taskId }) {
       if (wireCommand === 'automatic_updates_status' || wireCommand === 'automatic_updates_tick') return {
         enabled: false, targets: [], activeEnvironmentId: null, servers: [],
       };
+      if (wireCommand === 'server_update_status' || wireCommand === 'server_update_check') return { environmentId: args?.environmentId ?? null, bundled: { id: "host-aaaaaaaaaaaaaaaaaaaa", size: 1024, sha256: "a".repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: "host-aaaaaaaaaaaaaaaaaaaa", previousRelease: null, state: "idle", stage: "Ready", operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
       if (wireCommand === 'environment_list') return {
         registry: { version: 1, legacyMutationsRetired: legacy, selectedEnvironmentId: legacy ? null : environmentId,
           environments: legacy ? {} : { [environmentId]: { environmentId, label: 'Unified fixture', activeRoute: 'https://fixture.invalid', routes: ['https://fixture.invalid'] } } },

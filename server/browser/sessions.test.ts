@@ -1,127 +1,276 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Ledger } from '../core/ledger.js';
 import { id } from '../core/contracts.js';
-import { BrowserSessions } from './sessions.js';
+import type { Json } from '../core/contracts.js';
+import { httpRequestSigningPayload } from '../environment/contracts.js';
 import { Coordinator } from '../gateway/coordinator.js';
 import { httpServer } from '../gateway/http.js';
-import type { Json } from '../core/contracts.js';
+import { BrowserAction, BrowserSessions } from './sessions.js';
+import { createMockDriverFactory, MockBrowserDriver } from './mock-driver.js';
+import type { BrowserLaunchOptions } from './engine.js';
 
 const signal = () => new AbortController().signal;
-test('Pi tools and signed viewer use real Camoufox with fresh isolated profiles', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'outpost-camoufox-')), db = new Ledger();
-  const coordinator = new Coordinator(db, root, { browser: {} });
-  const fixture = createServer((_, response) => response.end('<title>Browser fixture</title><input aria-label="Name"><button onclick="this.textContent=\'Clicked\'">Continue</button>'));
+
+test('direct tools, model-agnostic coordinates/refs, ephemeral vision, and signed viewer work on chrome-x11', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-chrome-x11-')), db = new Ledger();
+  const mock = createMockDriverFactory();
+  const coordinator = new Coordinator(db, root, { browser: { createDriver: mock.createDriver } });
   const server = httpServer(coordinator, 'fixture-token'.repeat(4));
-  await Promise.all([new Promise<void>(resolve => fixture.listen(0, '127.0.0.1', resolve)), new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))]);
-  const fixtureAddress = fixture.address(), address = server.address();
-  assert.ok(fixtureAddress && typeof fixtureAddress !== 'string' && address && typeof address !== 'string');
-  const task = coordinator.tasks.create(id(), { goal: 'Exercise direct browser', profile: 'browser', mode: 'full_control' });
-  const old = join(root, 'workspaces', task.id, 'browser-profile'); mkdirSync(old, { recursive: true });
-  writeFileSync(join(old, 'Cookies'), 'not a Firefox profile');
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const task = coordinator.tasks.create(id(), { goal: 'Exercise Chrome X11 browser', profile: 'browser', mode: 'full_control' });
   const gate = coordinator.gate(task.id);
   const dispatch = async (tool: string, args: Record<string, Json> = {}): Promise<Record<string, Json>> => {
-    const proposed = await gate.propose(task.id, tool, args), observed = await gate.dispatch(proposed.id);
+    const proposed = await gate.propose(task.id, tool, args);
+    const observed = await gate.dispatch(proposed.id);
     assert.equal(observed.data.state, 'succeeded', JSON.stringify(observed.data.result));
-    const value = observed.data.result; assert.ok(value && typeof value === 'object' && !Array.isArray(value)); return value;
+    const value = observed.data.result;
+    assert.ok(value && typeof value === 'object' && !Array.isArray(value));
+    return value;
   };
   try {
-    assert.deepEqual(gate.catalogue().map(tool => tool.name).filter(name => name.startsWith('browser.')).sort(), ['browser.act', 'browser.capture', 'browser.close', 'browser.observe', 'browser.open']);
-    assert.equal(coordinator.runtimeStatus().browserEngine, 'camoufox');
-    const opened = await dispatch('browser.open', { url: `http://127.0.0.1:${fixtureAddress.port}` });
+    assert.deepEqual(
+      gate.catalogue().map(tool => tool.name).filter(name => name.startsWith('browser.')).sort(),
+      ['browser.act', 'browser.capture', 'browser.close', 'browser.observe', 'browser.open', 'browser.request_human'],
+    );
+    assert.equal(coordinator.runtimeStatus().browserEngine, 'chrome-x11');
+    assert.equal(coordinator.runtimeStatus().browserVnc, true);
+
+    const opened = await dispatch('browser.open', { url: 'https://example.com' });
+    assert.equal(db.need('browser', task.id).data.visible, false);
+    assert.equal(db.need('browser', task.id).data.showNonce, 0);
     assert.equal(opened.title, 'Browser fixture');
-    await coordinator.browsers!.execute(task.id, 'direct', 'Engine identity', signal(), async session => {
-      assert.match(await session.page.evaluate(() => navigator.userAgent), /Firefox\//);
-      assert.equal((await session.context.cookies()).length, 0);
-    });
-    assert.equal(readFileSync(join(old, 'Cookies'), 'utf8'), 'not a Firefox profile');
-    const button = (opened.elements as { ref: string; tag: string }[]).find(element => element.tag === 'button'); assert.ok(button);
-    assert.equal((await dispatch('browser.act', { observation: opened.observation!, input: { action: 'click', ref: button.ref } })).text, 'Clicked');
-    const stale = await gate.propose(task.id, 'browser.act', { observation: opened.observation!, input: { action: 'click', ref: button.ref } });
+    assert.equal(opened.hasScreenshot, true);
+    // Vision bytes are held ephemerally, never stored in ledger JSON
+    assert.equal('imageBase64' in opened, false);
+    const vision = coordinator.browsers!.consumeVision(task.id, Number(opened.observation));
+    assert.ok(vision && vision.data.length > 10);
+    assert.equal(coordinator.browsers!.consumeVision(task.id, Number(opened.observation)), null);
+
+    // Click via clickable ref
+    const clicked = await dispatch('browser.act', { observation: opened.observation!, input: { action: 'click', ref: '2' } });
+    assert.equal(clicked.text, 'Clicked');
+
+    // Click via 0..1000 normalized coordinates (model-agnostic fallback for canvas/unindexed elements)
+    const coordClick = await dispatch('browser.act', { observation: clicked.observation!, input: { action: 'click', x: 500, y: 320 } });
+    assert.equal(coordClick.text, 'Clicked');
+
+    // Reusing an expired observation fails closed
+    const stale = await gate.propose(task.id, 'browser.act', { observation: opened.observation!, input: { action: 'click', ref: '2' } });
     assert.equal((await gate.dispatch(stale.id)).data.state, 'unknown');
-    const capture = await dispatch('browser.capture'); assert.ok(Array.isArray(capture.artifactIds) && capture.artifactIds.length === 1);
+
+    const capture = await dispatch('browser.capture');
+    assert.ok(Array.isArray(capture.artifactIds) && capture.artifactIds.length === 1);
+
+    const revealed = await dispatch('browser.observe', { show: true });
+    assert.equal(revealed.url, coordClick.url);
+    assert.equal(db.need('browser', task.id).data.visible, true);
+    assert.equal(db.need('browser', task.id).data.showNonce, 1);
+    await dispatch('browser.observe');
+    assert.equal(db.need('browser', task.id).data.showNonce, 1);
+
+    // browser.request_human pauses the task and writes an inbox notice
+    const humanReq = await dispatch('browser.request_human', { reason: 'Complete Google 2FA sign-in' });
+    assert.equal(humanReq.pausedForHuman, true);
+    assert.equal(db.need('task', task.id).data.state, 'paused');
+    assert.ok(db.list('inbox').some(item => item.data.category === 'browser_human_needed'));
+
+    // Signed frame endpoint still works while paused and never writes frames to ledger
     const keys = generateKeyPairSync('ed25519'), deviceId = id();
     coordinator.devices.pair(deviceId, 'Viewer', keys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64'));
     const bytes = Buffer.from(JSON.stringify({ deviceId, issuedAt: Date.now(), type: 'browser.frame', payload: { taskId: task.id } }));
-    const query = (signature: string) => fetch(`http://127.0.0.1:${address.port}/v1/query`, { method: 'POST', body: bytes, headers: { 'x-outpost-signature': signature } });
-    assert.notEqual((await query('unsigned')).status, 200);
-    const signature = sign(null, bytes, keys.privateKey).toString('base64'), before = db.cursor();
-    const response = await query(signature); assert.equal(response.status, 200);
-    const frame = await response.json() as { frame: string; frameId: string; capturedAt: string; session: { engine: string } };
-    assert.equal(frame.session.engine, 'camoufox'); assert.ok(Buffer.from(frame.frame, 'base64').length > 1000);
-    const repeatBytes = Buffer.from(JSON.stringify({ deviceId, issuedAt: Date.now(), type: 'browser.frame', payload: { taskId: task.id, lastFrameId: frame.frameId } }));
-    const repeatResponse = await fetch(`http://127.0.0.1:${address.port}/v1/query`, { method: 'POST', body: repeatBytes, headers: { 'x-outpost-signature': sign(null, repeatBytes, keys.privateKey).toString('base64') } });
-    assert.equal(repeatResponse.status, 200);
-    const unchanged = await repeatResponse.json() as { unchanged?: boolean; frame?: string; frameId?: string; capturedAt?: string };
-    assert.equal(unchanged.unchanged, true); assert.equal('frame' in unchanged, false); assert.equal(unchanged.frameId, frame.frameId);
-    assert.equal(db.cursor(), before, 'Live frames are not durable records');
-    coordinator.devices.revoke(deviceId, 1); assert.notEqual((await query(signature)).status, 200);
-    await assert.rejects(async () => coordinator.query('browser.frame', { taskId: id() }), /task not found/);
-    await dispatch('browser.close'); assert.equal((await coordinator.browsers!.frame(task.id)).frame, null);
+    const sig = sign(null, httpRequestSigningPayload('POST', '/v1/query', bytes), keys.privateKey).toString('base64');
+    const before = db.cursor();
+    const res = await fetch(`http://127.0.0.1:${address.port}/v1/query`, { method: 'POST', body: bytes, headers: { 'x-outpost-signature': sig } });
+    assert.equal(res.status, 200);
+    const frame = await res.json() as { frame: string; frameId: string; vncAvailable: boolean; session: { engine: string } };
+    assert.equal(frame.session.engine, 'chrome-x11');
+    assert.equal(frame.vncAvailable, true);
+    assert.equal(db.cursor(), before);
+
+    // Agent browser.close is rejected while a human takeover lease is held (Tier 1 §7)
+    coordinator.browsers!.reserve(task.id);
+    const pausedTask = db.need('task', task.id);
+    db.put('task', task.id, pausedTask.revision, { ...pausedTask.data, state: 'running', blocker: null });
+    const blockedClose = await gate.propose(task.id, 'browser.close', {});
+    const closeOutcome = await gate.dispatch(blockedClose.id);
+    assert.notEqual(closeOutcome.data.state, 'succeeded');
+    assert.match(JSON.stringify(closeOutcome.data.result), /browser_human_control_active|Cannot close/);
+    assert.equal(coordinator.browsers!.isOpen(task.id), true);
+
+    // After release, browser.close succeeds cleanly
+    coordinator.browsers!.release(task.id);
+    await dispatch('browser.close');
+    assert.equal((await coordinator.browsers!.frame(task.id)).frame, null);
+    assert.equal(db.need('browser', task.id).data.visible, false);
+
+    const blank = await dispatch('browser.observe', { show: true });
+    assert.equal(blank.url, 'about:blank');
+    assert.equal(db.need('browser', task.id).data.showNonce, 2);
+    const visiblePage = await dispatch('browser.open', { url: 'https://example.org/', show: true });
+    assert.equal(visiblePage.url, 'https://example.org/');
+    assert.equal(db.need('browser', task.id).data.showNonce, 3);
   } finally {
-    await coordinator.closeBrowsers(); coordinator.live.close();
-    await Promise.all([new Promise<void>(resolve => server.close(() => resolve())), new Promise<void>(resolve => fixture.close(() => resolve()))]);
-    db.close(); rmSync(root, { recursive: true, force: true });
+    await coordinator.closeBrowsers();
+    coordinator.live.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('Camoufox tabs, history, profile persistence and fresh-frame input remain owner-bound', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'outpost-camoufox-tabs-')), db = new Ledger(), sessions = new BrowserSessions(db, root);
-  const taskId = id(), fixture = createServer((request, response) => response.end(`<title>${request.url}</title><p>${request.url}</p><input aria-label="Name">`));
-  await new Promise<void>(resolve => fixture.listen(0, '127.0.0.1', resolve));
-  const address = fixture.address(); assert.ok(address && typeof address !== 'string');
-  const url = `http://127.0.0.1:${address.port}`;
+test('Chrome profiles are isolated under profileRoot/ephemeral/<taskId> (mode 0700), cleaned on stop() and startup, and never placed in workspaces', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-chrome-profiles-')), db = new Ledger();
+  const profileRoot = join(root, 'chrome-profiles');
+  const primaryDir = join(profileRoot, 'primary');
+  mkdirSync(join(primaryDir, 'Default'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(primaryDir, 'Default', 'Login Data'), 'owner-secret-password');
+  // Seed a stale ephemeral directory to confirm startup sweep cleans it
+  const staleDir = join(profileRoot, 'ephemeral', 'stale-crashed-task');
+  mkdirSync(staleDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(staleDir, 'Cookies'), 'leftover');
+
+  const mock = createMockDriverFactory();
+  const sessions = new BrowserSessions(db, root, { createDriver: mock.createDriver, profileRoot, maxSessions: 4 });
+  const agentTask = id(), ownerTask1 = id(), ownerTask2 = id();
   try {
-    const first = await sessions.open(taskId, `${url}/first`, signal());
-    const second = await sessions.execute(taskId, 'direct', 'Navigate', signal(), session => sessions.act(session, first.observation, { action: 'navigate', url: `${url}/second` }));
-    const back = await sessions.execute(taskId, 'direct', 'Back', signal(), session => sessions.act(session, second.observation, { action: 'back' }));
-    assert.equal(back.title, '/first');
-    const tab = await sessions.execute(taskId, 'direct', 'New tab', signal(), session => sessions.act(session, back.observation, { action: 'new_tab', url: `${url}/new` }));
-    assert.equal(tab.tabs.length, 2);
-    const before = await sessions.frame(taskId); assert.ok(before.frameId);
-    const closed = await sessions.execute(taskId, 'direct', 'Close tab', signal(), session => sessions.act(session, tab.observation, { action: 'close_tab' }));
-    assert.equal(closed.title, '/first');
-    sessions.reserve(taskId);
-    await assert.rejects(sessions.humanInput(taskId, before.frameId, { action: 'key', key: 'Enter' }), { code: 'stale_browser_frame' });
-    sessions.release(taskId);
-    await sessions.execute(taskId, 'direct', 'Save profile', signal(), async session => {
-      await session.context.addCookies([{ name: 'fixture', value: 'retained', url, expires: Date.now() / 1000 + 3600 }]);
-    });
-    await sessions.stop(taskId);
-    await sessions.open(taskId, `${url}/reopened`, signal());
-    await sessions.execute(taskId, 'direct', 'Check profile', signal(), async session => {
-      assert.equal((await session.context.cookies()).find(cookie => cookie.name === 'fixture')?.value, 'retained');
-      await assert.rejects(sessions.act(session, first.observation, { action: 'press', key: 'Enter' }), { code: 'stale_observation' });
-    });
-  } finally { await sessions.close(); await new Promise<void>(resolve => fixture.close(() => resolve())); db.close(); rmSync(root, { recursive: true, force: true }); }
+    // Startup sweep removed leftover ephemeral directories
+    assert.equal(existsSync(staleDir), false);
+
+    // 1. Default agent task gets a clean ephemeral profile outside workspaces/ and does NOT inherit owner Login Data
+    await sessions.open(agentTask, 'https://example.com/agent', signal());
+    const agentProfile = mock.launched[0]!.options.profileDir;
+    assert.equal(agentProfile, join(profileRoot, 'ephemeral', agentTask));
+    assert.equal(agentProfile.includes('workspaces'), false);
+    assert.equal(statSync(agentProfile).mode & 0o777, 0o700);
+    assert.equal(existsSync(join(agentProfile, 'Default', 'Login Data')), false);
+
+    // 2. Explicit owner open uses primary profile for first owner task, and clones into profileRoot/ephemeral/<taskId> for second concurrent owner task
+    await sessions.openForHuman(ownerTask1, 'https://example.com/owner1');
+    assert.equal(mock.launched[1]!.options.profileDir, primaryDir);
+
+    await sessions.openForHuman(ownerTask2, 'https://example.com/owner2');
+    const clonedProfile = mock.launched[2]!.options.profileDir;
+    assert.equal(clonedProfile, join(profileRoot, 'ephemeral', ownerTask2));
+    assert.equal(clonedProfile.includes('workspaces'), false);
+    assert.equal(statSync(clonedProfile).mode & 0o777, 0o700);
+    assert.equal(existsSync(join(clonedProfile, 'Default', 'Login Data')), true);
+
+    // 3. stop() deletes ephemeral & cloned profiles while preserving primary
+    await sessions.stop(agentTask);
+    assert.equal(existsSync(agentProfile), false);
+
+    await sessions.stop(ownerTask2);
+    assert.equal(existsSync(clonedProfile), false);
+
+    await sessions.stop(ownerTask1);
+    assert.equal(existsSync(primaryDir), true);
+  } finally {
+    await sessions.close();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
-test('one active action excludes competing input, permits viewing and cancels cleanly', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'outpost-camoufox-lock-')), db = new Ledger(), sessions = new BrowserSessions(db, root, { maxSessions: 1 });
-  const taskId = id(), abort = new AbortController();
+test('parallel browser actions are blocked, concurrent openForHuman respects maxSessions with no double-spawn, and mutations serialize', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-chrome-concurrency-')), db = new Ledger();
+  let launches = 0;
+  let concurrentRpcOps = 0;
+  let maxConcurrentRpcOps = 0;
+
+  const createSlowDriver = async (options: BrowserLaunchOptions) => {
+    launches++;
+    await delay(40);
+    const driver = new MockBrowserDriver(options, 5910 + launches);
+    const origResize = driver.resize.bind(driver);
+    driver.resize = async (w, h) => {
+      concurrentRpcOps++;
+      maxConcurrentRpcOps = Math.max(maxConcurrentRpcOps, concurrentRpcOps);
+      await delay(20);
+      concurrentRpcOps--;
+      return origResize(w, h);
+    };
+    const origExport = driver.exportCookies.bind(driver);
+    driver.exportCookies = async () => {
+      concurrentRpcOps++;
+      maxConcurrentRpcOps = Math.max(maxConcurrentRpcOps, concurrentRpcOps);
+      await delay(20);
+      concurrentRpcOps--;
+      return origExport();
+    };
+    const origImport = driver.importCookies.bind(driver);
+    driver.importCookies = async cookies => {
+      concurrentRpcOps++;
+      maxConcurrentRpcOps = Math.max(maxConcurrentRpcOps, concurrentRpcOps);
+      await delay(20);
+      concurrentRpcOps--;
+      return origImport(cookies);
+    };
+    return driver;
+  };
+
+  const sessions = new BrowserSessions(db, root, { createDriver: createSlowDriver, maxSessions: 2 });
+  const task1 = id(), task2 = id(), task3 = id(), abort = new AbortController();
   try {
-    await sessions.execute(taskId, 'direct', 'Fixture setup', signal(), async session => { await session.page.setContent('<p>Ready</p>'); });
+    // Two simultaneous openForHuman calls on the SAME task must NOT double-spawn
+    await Promise.all([
+      sessions.openForHuman(task1, 'https://example.com/one'),
+      sessions.openForHuman(task1, 'https://example.com/one'),
+    ]);
+    assert.equal(launches, 1, 'Simultaneous openForHuman on same task must only spawn one driver');
+
+    // Concurrent openForHuman for task2 & task3 with maxSessions=2 must allow task2 and reject task3 with browser_capacity
+    const results = await Promise.allSettled([
+      sessions.openForHuman(task2, 'https://example.com/two'),
+      sessions.openForHuman(task3, 'https://example.com/three'),
+    ]);
+    assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+    assert.equal(results.filter(r => r.status === 'rejected').length, 1);
+    assert.equal(launches, 2, 'maxSessions must not be exceeded during concurrent in-flight launches');
+
+    // Concurrent resize + cookiesExport + cookiesImport on the same session must serialize via per-session mutex
+    await Promise.all([
+      sessions.resize(task1, 1000, 700),
+      sessions.exportCookies(task1),
+      sessions.importCookies(task1, [{ name: 'a', value: 'b' }]),
+    ]);
+    assert.equal(maxConcurrentRpcOps, 1, 'Session mutations must serialize cleanly without overlapping');
+
+    // Parallel action while one is already executing fails with parallel_browser_action_blocked
     let attached!: () => void;
     const ready = new Promise<void>(resolve => { attached = resolve; });
-    const running = sessions.execute(taskId, 'direct', 'Bounded action', abort.signal, async (_, ownedSignal) => {
-      attached(); await new Promise<void>(resolve => ownedSignal.addEventListener('abort', () => resolve(), { once: true }));
+    const running = sessions.execute(task1, 'direct', 'Slow click', abort.signal, async (_, ownedSignal) => {
+      attached();
+      await new Promise<void>(resolve => ownedSignal.addEventListener('abort', () => resolve(), { once: true }));
     });
-    const outcome = assert.rejects(running); await ready;
-    await assert.rejects(sessions.execute(taskId, 'direct', 'Competing action', signal(), session => sessions.observe(session)), /Another browser action owns/);
-    assert.ok((await sessions.frame(taskId)).frame);
-    await assert.rejects(sessions.open(id(), 'https://example.com', signal()), /browser_capacity/);
-    abort.abort(); await outcome;
-    assert.equal((await sessions.frame(taskId)).frame, null);
-  } finally { await sessions.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
+    const outcome = assert.rejects(running);
+    await ready;
+    await assert.rejects(
+      sessions.execute(task1, 'direct', 'Parallel click', signal(), session => sessions.observe(session)),
+      { code: 'parallel_browser_action_blocked' },
+    );
+    abort.abort();
+    await outcome;
+  } finally {
+    await sessions.close();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
-test('missing engine fails closed without falling back to another browser', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'outpost-camoufox-missing-')), db = new Ledger(), sessions = new BrowserSessions(db, root, { python: '/missing/outpost-python' });
-  try { await assert.rejects(sessions.open(id(), 'https://example.com', signal()), /Camoufox is unavailable/); }
-  finally { await sessions.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
+test('BrowserAction enforces strict safe key allowlist and URL length / SSRF caps', () => {
+  assert.equal(BrowserAction.safeParse({ action: 'press', key: 'Enter' }).success, true);
+  assert.equal(BrowserAction.safeParse({ action: 'press', key: 'ControlOrMeta+A' }).success, true);
+  for (const disallowed of ['ControlOrMeta+L', 'F12', 'Control+Shift+I', 'Control+Shift+J', 'Control+Shift+C', 'Control+O', 'Control+S', 'Alt+F4', '-flag']) {
+    assert.equal(BrowserAction.safeParse({ action: 'press', key: disallowed }).success, false, `Key ${disallowed} must be rejected`);
+  }
+  assert.equal(BrowserAction.safeParse({ action: 'navigate', url: 'https://example.com/' + 'x'.repeat(4100) }).success, false);
+  assert.equal(BrowserAction.safeParse({ action: 'new_tab', url: 'https://example.com/' + 'x'.repeat(4100) }).success, false);
 });

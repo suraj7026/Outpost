@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronRight, Copy, Download, FileText, Folder, Globe, PanelRight, RefreshCw, Search, Shield } from 'lucide-react';
 import { call, recordedPreview } from '../api';
 import { useAutomaticUpdates } from '../AutomaticUpdates';
@@ -6,6 +6,7 @@ import type { Connection } from '../useConnection';
 import { text, type ServerRecord } from '../types';
 import { chatAttention } from '../chat-attention';
 import BrowserViewer from '../BrowserViewer';
+import ErrorBoundary from '../ErrorBoundary';
 import Artifact from '../image-viewer/Artifact';
 import { imageMime } from '../image-viewer/artifact-image';
 import DocumentContent, { type DocumentViewMode } from './DocumentContent';
@@ -14,12 +15,20 @@ import './workspace-panel.css';
 
 interface Props {
   taskId: string;
+  taskState?: string;
   connection: Connection;
   records: ServerRecord[];
   open: boolean;
   request: WorkspaceOpenRequest | null;
   onClose: () => void;
   onReviewAction: (record: ServerRecord) => void;
+  browserFullWindow?: boolean;
+  onBrowserFullWindowChange?: (full: boolean) => void;
+  browserTabRequest?: number;
+  onTabChange?: (tab: 'document' | 'browser') => void;
+  canResumeAfterRelease?: boolean;
+  onResumeTask?: () => Promise<void> | void;
+  fullWindowCycleButton?: ReactNode;
 }
 interface TreeNode { folders: Map<string, TreeNode>; files: WorkspaceFile[] }
 function fileTree(files: WorkspaceFile[]) {
@@ -50,26 +59,65 @@ function WorkspaceUpdateNotice({ environmentId }: { environmentId: Connection['e
   </>;
 }
 
-export default function WorkspacePanel({ taskId, connection, records, open, request, onClose, onReviewAction }: Props) {
+export default function WorkspacePanel({
+  taskId,
+  taskState = '',
+  connection,
+  records,
+  open,
+  request,
+  onClose,
+  onReviewAction,
+  browserFullWindow = false,
+  onBrowserFullWindowChange,
+  browserTabRequest = 0,
+  onTabChange,
+  canResumeAfterRelease = false,
+  onResumeTask,
+  fullWindowCycleButton,
+}: Props) {
   const { api, connected } = connection;
   const scope = `${api.environmentId ?? 'legacy'}:${taskId}`;
   const previewOnly = recordedPreview();
   const updates = useAutomaticUpdates();
-  const serverUpdate = updates?.available && !updates.uncertain ? updates.status?.servers.find(server => server.environmentId === api.environmentId) : undefined;
-  const completedRelease = serverUpdate?.state === 'complete' ? serverUpdate.releaseId : undefined;
+  const serverUpdate = updates?.available && api.environmentId ? updates.servers[api.environmentId] : undefined;
+  const completedRelease = serverUpdate?.server?.state === 'succeeded' ? serverUpdate.server.currentRelease ?? undefined : undefined;
   const lastCompletion = useRef(completedRelease);
   const changes = useMemo(() => recordedWorkspaceChanges(records), [records]);
   const artifacts = records.filter(record => record.kind === 'artifact');
   const pending = chatAttention(records, taskId).records;
   const browserSession = records.find(record => record.kind === 'browser');
+  const browserControlRecord = records.find(record => record.kind === 'browser_control');
+  const otherOpenBrowsers = useMemo(
+    () => connection.records.filter(record => record.kind === 'browser' && text(record, 'taskId') !== taskId && ['starting', 'running', 'idle'].includes(text(record, 'state'))).length,
+    [connection.records, taskId],
+  );
   const browserAvailable = Boolean(connection.runtime?.browserDirect || browserSession);
-  const [tab, setTab] = useState<'document' | 'browser'>(() => browserAvailable && !changes.size && !artifacts.length ? 'browser' : 'document');
+  const [tab, setTab] = useState<'document' | 'browser'>(() => browserAvailable && !changes.size && (Boolean(browserSession) || !artifacts.length) ? 'browser' : 'document');
+  useEffect(() => {
+    onTabChange?.(tab);
+  }, [tab, onTabChange]);
   const [mode, setMode] = useState<DocumentViewMode>('preview');
   const [selected, setSelected] = useState<WorkspaceSelection | null>(null);
   const [filesPreference, setFilesPreference] = useState<boolean | null>(null);
   const [panelWidth, setPanelWidth] = useState(0);
   const panel = useRef<HTMLElement>(null);
-  const filesOpen = filesPreference ?? panelWidth >= 540;
+  // Keep Files hidden by default on the Browser tab so Chrome always gets full comfortable width.
+  const filesOpen = filesPreference ?? (tab === 'document' && panelWidth >= 540);
+  const lastBrowserTabRequest = useRef(browserTabRequest);
+  useEffect(() => {
+    if (browserTabRequest > lastBrowserTabRequest.current) {
+      lastBrowserTabRequest.current = browserTabRequest;
+      setTab('browser');
+      setFilesPreference(false);
+    }
+  }, [browserTabRequest]);
+  useEffect(() => {
+    if (browserFullWindow) {
+      setTab('browser');
+      setFilesPreference(false);
+    }
+  }, [browserFullWindow]);
   useEffect(() => {
     const element = panel.current;
     if (!element) return;
@@ -179,20 +227,62 @@ export default function WorkspacePanel({ taskId, connection, records, open, requ
   };
   const openLink = (url: string) => { void call('open_url', { url }).catch(error => setNotice(String(error))); };
 
-  return <aside ref={panel} className="task-resources workspace-panel" id="task-resources" aria-label="Files, changes and browser" hidden={!open} data-files-open={filesOpen} onKeyDown={event => {
-    if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('dialog[open]'))) { event.preventDefault(); event.stopPropagation(); onClose(); }
+  const totalFileCount = files.length + artifacts.length;
+  const fullWindowFilesButton = (
+    <button
+      type="button"
+      className="workspace-files-toggle workspace-full-files"
+      aria-label="Toggle file list"
+      title={filesOpen ? 'Hide file list' : 'Show file list'}
+      aria-expanded={filesOpen}
+      aria-controls="workspace-files"
+      onClick={() => setFilesPreference(!filesOpen)}
+    >
+      <PanelRight size={15} />
+      <span>Files</span>
+      {totalFileCount > 0 && <small className="workspace-files-count">{totalFileCount}</small>}
+    </button>
+  );
+
+  const browserFilesButton = browserFullWindow ? fullWindowFilesButton : (
+    <button
+      type="button"
+      id="workspace-document-button"
+      className="workspace-files-toggle workspace-full-files"
+      aria-label="Switch to files"
+      title="Switch to files"
+      onClick={() => setTab('document')}
+    >
+      <FileText size={14} aria-hidden="true" />
+      <span>Files</span>
+      {totalFileCount > 0 && <small className="workspace-files-count">{totalFileCount}</small>}
+    </button>
+  );
+
+  return <aside ref={panel} className={`task-resources workspace-panel${browserFullWindow ? ' workspace-panel-full' : ''}`} id="task-resources" aria-label="Files, changes and browser" hidden={!open} data-files-open={filesOpen} data-active-tab={tab} data-full-window={browserFullWindow} onKeyDown={event => {
+    if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('dialog[open], [popover]:popover-open'))) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (filesOpen && tab === 'browser') {
+        setFilesPreference(false);
+      } else if (browserFullWindow && onBrowserFullWindowChange) {
+        onBrowserFullWindowChange(false);
+      } else {
+        onClose();
+      }
+    }
   }}>
     <div className="workspace-main">
-      <div className="workspace-tabs" role="tablist" aria-label="Workspace views" onKeyDown={event => {
+      <div className="workspace-tabs" role="tablist" aria-label="Workspace views" hidden={tab === 'browser'} onKeyDown={event => {
         if (!(event.target instanceof HTMLElement) || event.target.getAttribute('role') !== 'tab' || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
         const next = event.key === 'Home' ? 'document' : event.key === 'End' ? 'browser' : tab === 'document' ? 'browser' : 'document';
         setTab(next);
         event.currentTarget.querySelector<HTMLButtonElement>(`#workspace-${next}-button`)?.focus();
       }}>
-        <button type="button" role="tab" tabIndex={tab === 'document' ? 0 : -1} aria-selected={tab === 'document'} aria-controls="workspace-document-tab" id="workspace-document-button" onClick={() => setTab('document')}><FileText size={16} /><span>{name}</span>{change && <i className="workspace-added-dot" />}</button>
+        <button type="button" role="tab" tabIndex={tab === 'document' ? 0 : -1} aria-selected={tab === 'document'} aria-controls="workspace-document-tab" id={tab === 'document' ? 'workspace-document-button' : undefined} onClick={() => setTab('document')}><FileText size={16} /><span>{name}</span>{change && <i className="workspace-added-dot" />}</button>
         <button type="button" role="tab" tabIndex={tab === 'browser' ? 0 : -1} aria-selected={tab === 'browser'} aria-controls="workspace-browser-tab" id="workspace-browser-button" onClick={() => setTab('browser')}><Globe size={16} />Browser</button>
-        <button type="button" className="workspace-files-toggle" aria-label="Toggle file list" title={filesOpen ? 'Hide file list' : 'Show file list'} aria-expanded={filesOpen} aria-controls="workspace-files" onClick={() => setFilesPreference(!filesOpen)}><PanelRight size={16} /><span>Files</span></button>
+        <button type="button" className="workspace-files-toggle" aria-label="Toggle file list" title={filesOpen ? 'Hide file list' : 'Show file list'} aria-expanded={filesOpen} aria-controls="workspace-files" onClick={() => setFilesPreference(!filesOpen)}><PanelRight size={16} /><span>Files</span>{totalFileCount > 0 && <small className="workspace-files-count">{totalFileCount}</small>}</button>
       </div>
       <div className="workspace-document-tab" role="tabpanel" id="workspace-document-tab" aria-labelledby="workspace-document-button" hidden={tab !== 'document'}>
         <div className="workspace-document-toolbar"><div className="workspace-breadcrumb" title={documentPath}><span>{selected ? selected.kind === 'workspace' ? selected.path.split('/').slice(0, -1).join('/') || 'Workspace' : 'Attachments' : 'Workspace'}</span><ChevronRight size={13} /><strong>{selected ? name : 'Choose a file'}</strong></div><div className="workspace-modes" role="group" aria-label="Document view">{(['preview', 'source', 'changes'] as const).map(value => <button key={value} type="button" aria-pressed={mode === value} disabled={isImage && value !== 'preview'} onClick={() => setMode(value)}>{value[0].toUpperCase() + value.slice(1)}</button>)}</div></div>
@@ -210,7 +300,28 @@ export default function WorkspacePanel({ taskId, connection, records, open, requ
         </div>
       </div>
       <div className="workspace-browser-tab" role="tabpanel" id="workspace-browser-tab" aria-labelledby="workspace-browser-button" hidden={tab !== 'browser'}>
-        <BrowserViewer taskId={taskId} api={api} connected={connected} session={browserSession} engine={connection.runtime?.browserEngine} takeover={!!connection.runtime?.browserTakeover} deviceId={connection.info?.deviceId ?? ''} active={open && tab === 'browser'} embedded />
+        <ErrorBoundary scope="pane" paneName="Browser" resetKey={scope}>
+          <BrowserViewer
+            taskId={taskId}
+            taskState={taskState}
+            api={api}
+            connected={connected}
+            session={browserSession}
+            controlRecord={browserControlRecord}
+            otherOpenBrowserCount={otherOpenBrowsers}
+            engine={connection.runtime?.browserEngine}
+            takeover={!!connection.runtime?.browserTakeover}
+            deviceId={connection.info?.deviceId ?? ''}
+            active={open && tab === 'browser'}
+            embedded
+            fullWindow={browserFullWindow}
+            onFullWindowChange={onBrowserFullWindowChange}
+            canResumeAfterRelease={canResumeAfterRelease}
+            onResumeTask={onResumeTask}
+            filesButton={browserFilesButton}
+            fullWindowCycleButton={fullWindowCycleButton}
+          />
+        </ErrorBoundary>
       </div>
     </div>
     <div className="workspace-files" id="workspace-files" hidden={!filesOpen} aria-label="Project files">

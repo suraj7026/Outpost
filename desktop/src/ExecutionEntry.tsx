@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ChevronRight, FileText, Globe, Image, Shield, SquareTerminal as Terminal } from 'lucide-react';
 import { actionLabel } from './conversation-model';
+import { friendlyErrorCopy, plainStepLabel } from './layman-copy';
 import { useConversationDisclosure, type ExecutionViewState } from './conversation-detail';
 import { EvidenceTime } from './LiveContent';
 import OutcomeDot from './OutcomeDot';
@@ -42,8 +43,10 @@ export default function ExecutionEntry({ record, streams = [], onReview, viewSta
   const detail = typeof result.detail === 'string' ? result.detail : '';
   const target = typeof args.path === 'string' ? args.path : typeof args.url === 'string' ? args.url : text(record, 'target');
   const Icon = name === 'browser.capture' ? Image : name.startsWith('browser.') ? Globe : name.startsWith('file.') ? FileText : name === 'host.execute' ? Shield : Terminal;
-  const label = actionLabel(record);
-  const labelParts = /^(Run|Read|Write|Open) (.+)$/.exec(label);
+  const rawLabel = actionLabel(record);
+  const label = detailPreference === 'compact' ? plainStepLabel(record) : rawLabel;
+  const labelParts = detailPreference === 'extended' ? /^(Run|Read|Write|Open) (.+)$/.exec(label) : null;
+  const friendlyError = error && detailPreference === 'compact' ? friendlyErrorCopy(error) : null;
   const outcome = failed ? stream ? 'Failed attempt' : 'Needs review' : succeeded ? 'Succeeded' : labelState(state);
   const rawPayload = useMemo(() => rawOpen ? JSON.stringify({
     arguments: args, ...(Object.keys(result).length ? { result } : {}), ...(stream ? { output: text(record, 'output') } : {}),
@@ -55,7 +58,7 @@ export default function ExecutionEntry({ record, streams = [], onReview, viewSta
     <summary>
       <ChevronRight size={13} className="disclosure" aria-hidden="true" />
       <Icon size={15} aria-hidden="true" />
-      <span className="execution-label" title={label}>{labelParts ? <><span className="execution-verb">{labelParts[1]} </span>{labelParts[2]}</> : label}</span>
+      <span className="execution-label" title={rawLabel}>{labelParts ? <><span className="execution-verb">{labelParts[1]} </span>{labelParts[2]}</> : label}</span>
       <span className="action-state">{failed || succeeded ? <OutcomeDot failed={failed} label={outcome} /> : !stream && state === 'authorized' ? 'Queued' : labelState(state === 'dispatching' ? 'running' : state)}</span>
       {review && <button type="button" className="execution-review" onClick={event => {
         event.preventDefault(); event.stopPropagation(); onReview(record);
@@ -73,17 +76,17 @@ export default function ExecutionEntry({ record, streams = [], onReview, viewSta
       {stdout && <><div className="execution-section-title"><span>Output</span><span>Latest 5 lines</span></div><pre className="execution-output" tabIndex={0} aria-label="Latest command output">{stdout.split('\n').slice(-5).join('\n')}</pre></>}
       {stderr && <pre className="execution-output error-text" tabIndex={0} aria-label="Latest error output">{stderr.split('\n').slice(-5).join('\n')}</pre>}
       {typeof result.exitCode === 'number' && <p className={`small ${result.exitCode !== 0 ? 'error-text' : ''}`}>Exit code {result.exitCode}</p>}
-      {error && <p className="error-text">{error}</p>}
+      {error && <p className="error-text">{friendlyError ? friendlyError.title : error}</p>}
       {detail && <pre className="execution-output" tabIndex={0}>{detail.split('\n').slice(-5).join('\n')}</pre>}
       {typeof result.result === 'string' && <p>{result.result}</p>}
-      {failed && !stdout && !stderr && !error && !detail && <p className="small">This attempt did not complete successfully. No additional error detail was recorded.</p>}
+      {failed && !stdout && !stderr && !error && !detail && <p className="small">This step didn’t finish cleanly. Expand Technical details below if you need the raw log.</p>}
       {review && <><ActionReviewReason record={record} /><p className="small">Review the exact arguments before approving. Approval runs this action and continues the agent automatically.</p></>}
       {!stream && state === 'authorized' && !failed && <p className="small">Queued for automatic execution.</p>}
       <details className="execution-raw" open={rawOpen} onToggle={event => {
               if (event.target !== event.currentTarget || event.currentTarget.open === rawOpen) return;
               if (viewState) viewState.rawOpen = event.currentTarget.open;
               setRawOpen(event.currentTarget.open);
-            }}><summary><ChevronRight size={13} className="disclosure" aria-hidden="true" />Input &amp; full output</summary>
+            }}><summary><ChevronRight size={13} className="disclosure" aria-hidden="true" />Technical details (input &amp; full output)</summary>
         {rawOpen && <><pre tabIndex={0}>{rawPayload}</pre>
           {streams.map(item => <div key={item.id}><p className="small">Tool stream · {labelState(text(item, 'state'))}{item.data.interrupted ? ' · interrupted' : ''}</p><pre tabIndex={0}>{text(item, 'output') || '(no output)'}</pre></div>)}
         </>}

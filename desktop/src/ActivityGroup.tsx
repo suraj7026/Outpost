@@ -2,6 +2,7 @@ import { useContext, useState, type ReactNode } from 'react';
 import { Check, ChevronRight, CircleAlert } from 'lucide-react';
 import { ConversationDetailContext, ThinkingIndicator, type ConversationDetail, type ExecutionViewState } from './conversation-detail';
 import { activitySummary } from './activity-model';
+import { plainGroupHeadline } from './layman-copy';
 import type { ServerRecord } from './types';
 import './activity-group.css';
 
@@ -22,6 +23,7 @@ export default function ActivityGroup({ records, children, memory, rowStates }: 
   };
   if (choice.detail !== detail) choose();
   const summary = activitySummary(records);
+  const headline = detail === 'compact' ? plainGroupHeadline(records, summary) : null;
   const single = records.length === 1;
   const forced = single || summary.active || summary.attention;
   const preferred = choice.detail === detail ? choice.open : undefined;
@@ -40,8 +42,10 @@ export default function ActivityGroup({ records, children, memory, rowStates }: 
       {summary.attention ? <CircleAlert size={15} className="activity-attention" aria-hidden="true" />
         : summary.active ? <ThinkingIndicator active />
           : summary.complete ? <Check size={15} className="activity-complete" aria-hidden="true" /> : null}
-      <span className="activity-group-title">{summary.label}</span>
-      {!summary.complete && <span className="activity-group-progress">{summary.completed} of {records.length} actions complete</span>}
+      <span className="activity-group-title">{headline ? headline.title : summary.label}</span>
+      {headline
+        ? headline.meta && <span className="activity-group-progress">{headline.meta}</span>
+        : !summary.complete && <span className="activity-group-progress">{summary.completed} of {records.length} actions complete</span>}
     </summary>
     <div className="activity-stack" onPointerDownCapture={keepInspectedContent} onFocusCapture={keepInspectedContent}>
       {children}

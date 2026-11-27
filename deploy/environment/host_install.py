@@ -188,12 +188,22 @@ except ImportError:
             os.close(descriptor)
 
     def extract_source(archive: Path, destination: Path) -> None:
+        import posixpath
         with tarfile.open(archive) as source:
             members = source.getmembers()
-            if len(members) > 4096 or sum(item.size for item in members) > 32 * 1024 * 1024:
+            if len(members) > 100_000 or sum(item.size for item in members if item.isfile()) > 512 * 1024 * 1024:
                 raise ValueError('Release exceeds extraction limits')
             for item in members:
-                if not (item.isfile() or item.isdir()) or item.name.startswith('/') or '..' in Path(item.name).parts:
+                norm = posixpath.normpath(item.name.lstrip('./') or '.')
+                if item.name.startswith('/') or '..' in Path(item.name).parts or item.issparse():
+                    raise ValueError('Unsafe release member')
+                if item.issym():
+                    if not norm.startswith('node_modules/') or item.linkname.startswith('/'):
+                        raise ValueError('Unsafe release symlink')
+                    target = posixpath.normpath(posixpath.join(posixpath.dirname(norm), item.linkname))
+                    if target.startswith('..') or not target.startswith('node_modules/'):
+                        raise ValueError('Unsafe release symlink target')
+                elif not (item.isfile() or item.isdir()):
                     raise ValueError('Unsafe release member')
             source.extractall(destination, members=members, filter='data')
 
@@ -203,6 +213,36 @@ except ImportError:
 
 UNITS = ('outpost-native-worker.service', 'outpost-native-coordinator.service')
 HOST_UNIT = 'outpost-native-host.service'
+UPDATER_UNITS = (
+    'outpost-updater.socket',
+    'outpost-updater@.service',
+    'outpost-update.service',
+    'outpost-rollback.service',
+    'outpost-reconcile.service',
+)
+CTL_BIN = Path('/usr/local/bin/outpost-ctl')
+UPDATER_RUN_DIR = Path('/run/outpost-updater')
+CHROME_POLICY_DIR = Path('/etc/opt/chrome/policies/managed')
+CHROME_MANAGED_POLICY = {
+    'URLBlocklist': [
+        'file://*',
+        'chrome://*',
+        'chrome-extension://*',
+        'devtools://*',
+        'view-source:*',
+        'javascript:*',
+    ],
+    'URLAllowlist': [
+        'chrome://new-tab-page',
+        'chrome://newtab',
+        'chrome://new-tab-page-third-party',
+        'chrome://theme',
+        'chrome://favicon2',
+        'chrome://image',
+    ],
+    'BrowserSignin': 0,
+    'PasswordManagerEnabled': False,
+}
 STAGES = ('Preflight', 'Service accounts', 'Private Node runtime', 'Locked server dependencies',
           'Browser runtime', 'Protected configuration', 'Device enrollment', 'Persistent services',
           'Health verification', 'Server ready', 'Private connection', 'Authenticated registration')
@@ -224,6 +264,8 @@ COMMAND_STAGES = {
     'browser.system-dependencies': 'browser-runtime',
     'browser.python-sync': 'browser-runtime',
     'browser.validate-launcher': 'browser-runtime',
+    'browser.runtime-ownership': 'browser-runtime',
+    'browser.runtime-permissions': 'browser-runtime',
     'configuration.release-ownership': 'protected-configuration',
     'configuration.release-permissions': 'protected-configuration',
     'enrollment.initialize': 'device-enrollment',
@@ -237,14 +279,15 @@ COMMAND_STAGES = {
 def validate_request(value: dict) -> dict:
     """Accept only this installation protocol; no arbitrary paths, ports or commands."""
     required = {'operationId', 'environmentId', 'deviceId', 'publicKey', 'label', 'releaseId', 'sha256', 'size', 'browser', 'coexistence', 'fullControl'}
-    if set(value) != required:
+    optional = {'publisherPublicKey'}
+    if not required.issubset(value) or not set(value).issubset(required | optional):
         raise ValueError('Invalid installation request fields')
     for key in ('operationId', 'environmentId', 'deviceId'):
         if str(uuid.UUID(value[key])) != value[key]:
             raise ValueError('Invalid installation identity')
     if not re.fullmatch(r'host-[a-f0-9]{20}', value['releaseId']) or not re.fullmatch(r'[a-f0-9]{64}', value['sha256']):
         raise ValueError('Invalid release digest')
-    if type(value['size']) is not int or not 0 < value['size'] <= 16 * 1024 * 1024:
+    if type(value['size']) is not int or not 0 < value['size'] <= 256 * 1024 * 1024:
         raise ValueError('Release size exceeds limit')
     if any(type(value[key]) is not bool for key in ('browser', 'coexistence', 'fullControl')):
         raise ValueError('Explicit installation choices required')
@@ -252,6 +295,9 @@ def validate_request(value: dict) -> dict:
         raise ValueError('Invalid environment label')
     if len(base64.b64decode(value['publicKey'], validate=True)) != 32:
         raise ValueError('Invalid device public key')
+    if 'publisherPublicKey' in value and value['publisherPublicKey'] is not None:
+        if not isinstance(value['publisherPublicKey'], str) or len(base64.b64decode(value['publisherPublicKey'], validate=True)) != 32:
+            raise ValueError('Invalid publisher public key')
     return value
 
 
@@ -454,6 +500,7 @@ class Installer:
                             'HOME': str(operation / 'build-home'), 'LANG': 'C.UTF-8', 'DEBIAN_FRONTEND': 'noninteractive',
                             'NEEDRESTART_MODE': 'l'}
         self.activated = False
+        self.updater_enabled = False
         self.units = (*UNITS, HOST_UNIT) if self.request['fullControl'] else UNITS
         self.diagnostics = {
             'schema': 1, **{key: self.request[key] for key in ('operationId', 'environmentId', 'releaseId')},
@@ -564,7 +611,7 @@ class Installer:
         memory = next(int(line.split()[1]) * 1024 for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemTotal:'))
         if memory < (3 if self.request['browser'] else 2) * 1024 ** 3:
             raise ValueError('Insufficient usable RAM: 2 GiB required, or 3 GiB with the browser runtime')
-        for path in (PREFIX, DATA, CONFIG, *(UNIT_DIRECTORY / name for name in (*UNITS, HOST_UNIT))):
+        for path in (PREFIX, DATA, CONFIG, *(UNIT_DIRECTORY / name for name in (*UNITS, HOST_UNIT, *UPDATER_UNITS))):
             if path.exists() or path.is_symlink():
                 raise ValueError('Native installation paths already exist; reuse or recovery review is required')
         signals = ('/etc/rancher/k3s', '/var/lib/kubelet', '/etc/kubernetes', '/var/lib/docker', '/var/lib/containerd', '/srv/remotejobs/pi-workspace', '/opt/outpost', '/var/lib/outpost')
@@ -607,75 +654,154 @@ class Installer:
         home = self.operation / 'build-home'
         home.mkdir(mode=0o700)
         shutil.chown(home, user='outpost-build', group='outpost-build')
-        shutil.copytree(self.operation / 'source', self.release, dirs_exist_ok=True)
+        source_dir = self.operation / 'source'
+        source_root = source_dir.resolve()
+        for entry in source_dir.rglob('*'):
+            if entry.is_symlink():
+                rel = entry.relative_to(source_dir)
+                target = os.readlink(entry)
+                if os.path.isabs(target) or not rel.parts or rel.parts[0] != 'node_modules':
+                    raise ValueError('Unsafe symlink in staged source tree')
+                resolved = (entry.parent / target).resolve()
+                if not resolved.is_relative_to(source_root / 'node_modules'):
+                    raise ValueError('Symlink escapes staged node_modules root')
+        shutil.copytree(source_dir, self.release, symlinks=True, dirs_exist_ok=True)
 
     def runtime(self) -> None:
-        """Install pinned private Node without changing host Node or package sources."""
+        """Install pinned private Node under shared runtimes/ without changing host Node."""
         pins = json.loads((self.release / 'deploy/environment/runtime-pins.json').read_text())
-        archive = self.operation / 'node.tar.xz'
-        self.download(pins['nodeUrl'], pins['nodeSha256'], archive)
-        with tarfile.open(archive) as source:
-            source.extractall(self.release, filter='data')
-        (self.release / f"node-v{pins['nodeVersion']}-linux-x64").rename(self.release / 'node')
+        runtimes = PREFIX / 'runtimes'
+        runtimes.mkdir(mode=0o755, exist_ok=True)
+        shared = runtimes / f"node-{pins['nodeVersion']}"
+        if not (shared / 'bin/node').is_file():
+            archive = self.operation / 'node.tar.xz'
+            self.download(pins['nodeUrl'], pins['nodeSha256'], archive)
+            with tarfile.open(archive) as source:
+                source.extractall(runtimes, filter='data')
+            (runtimes / f"node-v{pins['nodeVersion']}-linux-x64").rename(shared)
+        node_link = runtimes / 'node'
+        if not node_link.exists() and not node_link.is_symlink():
+            node_link.symlink_to(shared)
+        if not (self.release / 'node').exists() and not (self.release / 'node').is_symlink():
+            (self.release / 'node').symlink_to(node_link)
 
     def dependencies(self) -> None:
-        """Install lockfile-integrity checked dependencies as an unprivileged build user."""
+        """Use prebuilt prod node_modules when bundled; fall back to npm ci for source-only archives."""
+        if (self.release / 'node_modules').is_dir() and (self.release / 'server/main.js').is_file():
+            return
         self.run(['/bin/chown', '-R', 'outpost-build:outpost-build', str(self.release)], command_id='dependencies.build-ownership')
         self.run([str(self.node), str(self.release / 'node/lib/node_modules/npm/bin/npm-cli.js'), 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], command_id='dependencies.npm-ci', user='outpost-build', timeout=1200)
         self.run([str(self.node), str(self.release / 'node_modules/typescript/bin/tsc'), '--version'], command_id='dependencies.typescript-version', user='outpost-build')
 
     def browsers(self) -> None:
-        """Provision the pinned Camoufox engine without a separate inference worker."""
+        """Provision Xvnc/Xvfb + openbox + Google Chrome for the TypeScript Playwright X11 engine."""
         if not self.request['browser']:
             return
-        # The release is sealed root-owned later; it must not share inodes with the build cache.
-        env = {**self.environment, 'XDG_CACHE_HOME': str(self.release / 'browsers'),
-               'UV_PYTHON_INSTALL_DIR': str(self.release / 'python'), 'UV_CACHE_DIR': str(self.operation / 'build-home/cache'),
-               'UV_LINK_MODE': 'copy'}
-        self.run([str(self.node), str(self.release / 'node_modules/playwright-camoufox/cli.js'), 'install-deps', 'firefox'], command_id='browser.system-dependencies', timeout=900)
-        pins = json.loads((self.release / 'deploy/environment/runtime-pins.json').read_text())
-        wheel = self.operation / 'uv.whl'
-        self.download(pins['uvUrl'], pins['uvSha256'], wheel)
-        with zipfile.ZipFile(wheel) as source:
-            name = next(name for name in source.namelist() if name.endswith('.data/scripts/uv'))
-            uv = self.release / 'node/bin/uv'
-            uv.write_bytes(source.read(name))
-            uv.chmod(0o755)
-        self.run([str(uv), 'sync', '--frozen', '--no-dev', '--project', str(self.release / 'server/browser-engine'), '--python', pins['pythonVersion']], command_id='browser.python-sync', user='outpost-build', env=env, timeout=1200)
-        archive = self.operation / 'camoufox.zip'
-        self.download(pins['camoufoxUrl'], pins['camoufoxSha256'], archive, max_bytes=2 * 1024 * 1024 * 1024)
-        browser = self.release / 'browsers/camoufox/browsers/official' / (pins['camoufoxVersion'] + '-' + pins['camoufoxBuild'])
-        browser.mkdir(parents=True, mode=0o755)
-        with zipfile.ZipFile(archive) as source:
-            if sum(item.file_size for item in source.infolist()) > 6 * 1024 * 1024 * 1024:
-                raise ValueError('Browser archive exceeds extraction bound')
-            for item in source.infolist():
-                target = browser / item.filename
-                if not target.resolve().is_relative_to(browser.resolve()):
-                    raise ValueError('Browser archive path escapes its installation')
-                source.extract(item, browser)
-                if target.is_file():
-                    target.chmod(0o755 if (item.external_attr >> 16) & 0o111 else 0o644)
-        atomic_json(browser / 'version.json', {'version': pins['camoufoxVersion'], 'build': pins['camoufoxBuild'],
-                    'interface': pins['camoufoxInterface'], 'sha256': pins['camoufoxSha256']}, 0o644)
-        # Camoufox generates its pinned font configuration during the unprivileged check.
-        # Only this cache directory is writable by the build user; configuration() seals it.
-        fontconfig = self.release / 'browsers/camoufox/fontconfig'
-        fontconfig.mkdir(mode=0o755)
-        shutil.chown(fontconfig, user='outpost-build', group='outpost-build')
-        # mkdir(parents=True) and ZIP extraction inherit the root job's 0077 umask.
-        # Publish traversal only for downloaded browser artifacts before dropping privileges.
-        for directory, _, _ in os.walk(self.release / 'browsers'):
-            Path(directory).chmod(0o755)
-        self.run([str(self.release / 'server/browser-engine/.venv/bin/python'), str(self.release / 'server/browser-engine/launch.py')], command_id='browser.validate-launcher', user='outpost-build', env=env)
+        apt_env = {**self.environment, 'DEBIAN_FRONTEND': 'noninteractive'}
+        self.run(
+            ['/usr/bin/apt-get', 'update'],
+            command_id='browser.system-dependencies',
+            env=apt_env,
+            timeout=300,
+        )
+        self.run(
+            ['/usr/bin/apt-get', 'install', '-y', '--no-install-recommends',
+             'tigervnc-standalone-server', 'x11-xserver-utils', 'xauth',
+             'xvfb', 'openbox', 'x11vnc',
+             'fonts-liberation', 'libnss3', 'libgbm1', 'libasound2t64',
+             'ca-certificates', 'curl', 'gnupg', 'wget'],
+            command_id='browser.system-dependencies',
+            env=apt_env,
+            timeout=900,
+        )
+        arch = os.uname().machine
+        if arch in ('x86_64', 'amd64'):
+            if not any(Path(p).is_file() for p in ('/usr/bin/google-chrome-stable', '/usr/bin/google-chrome')):
+                deb = self.operation / 'google-chrome-stable.deb'
+                self.run(
+                    ['/usr/bin/wget', '-q', '-O', str(deb),
+                     'https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb'],
+                    command_id='browser.system-dependencies',
+                    env=apt_env,
+                    timeout=600,
+                )
+                try:
+                    self.run(
+                        ['/usr/bin/apt-get', 'install', '-y', str(deb)],
+                        command_id='browser.system-dependencies',
+                        env=apt_env,
+                        timeout=600,
+                    )
+                finally:
+                    deb.unlink(missing_ok=True)
+        elif not any(Path(p).is_file() for p in ('/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser')):
+            self.run(
+                ['/usr/bin/apt-get', 'install', '-y', '--no-install-recommends', 'chromium-browser'],
+                command_id='browser.system-dependencies',
+                env=apt_env,
+                timeout=600,
+            )
+        CHROME_POLICY_DIR.mkdir(parents=True, mode=0o755, exist_ok=True)
+        CHROME_POLICY_DIR.chmod(0o755)
+        atomic_json(CHROME_POLICY_DIR / 'outpost.json', CHROME_MANAGED_POLICY, 0o644)
+        profiles_root = DATA / 'coordinator/chrome-profiles'
+        profiles = profiles_root / 'primary'
+        ephemeral = profiles_root / 'ephemeral'
+        for pdir in (profiles_root, profiles, ephemeral):
+            pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            pdir.chmod(0o700)
+            shutil.chown(pdir, user='outpost-coord', group='outpost-coord')
+        engine_entry = 'server/browser/engine.js' if (self.release / 'server/browser/engine.js').is_file() else 'server/browser/engine.ts'
+        node_args = [str(self.node)]
+        if engine_entry.endswith('.ts'):
+            node_args.extend(['--import', 'tsx'])
+        node_args.extend([
+            '--input-type=module', '-e',
+            (
+                'import { pathToFileURL } from "node:url"; '
+                'import { mkdtemp, rm } from "node:fs/promises"; '
+                'import { tmpdir } from "node:os"; '
+                'import { join } from "node:path"; '
+                'const { launchTaskBrowser } = await import(pathToFileURL(process.argv[1]).href); '
+                'const profileDir = await mkdtemp(join(tmpdir(), "outpost-browser-check-")); '
+                'let driver; '
+                'try { '
+                'driver = await launchTaskBrowser({ profileDir, enableVnc: true }); '
+                'const page = await driver.observe({ includeImage: true }); '
+                'if (page.url !== "about:blank" || page.text || !page.imageBase64 || '
+                '(!driver.info.vncSocketPath && !driver.info.vncPort)) '
+                'throw new Error("Could not observe Chrome on the virtual display"); '
+                '} finally { await driver?.close(); await rm(profileDir, { recursive: true, force: true }); }'
+            ),
+            str(self.release / engine_entry),
+        ])
+        self.run(
+            node_args,
+            command_id='browser.validate-launcher',
+            user='outpost-build',
+            env=self.environment,
+            timeout=90,
+        )
 
     def configuration(self) -> None:
-        """Write separate runtime credentials; only the coordinator can call the root executor."""
+        """Write separate runtime credentials and static current-symlink config."""
         self.run(['/bin/chown', '-R', 'root:root', str(self.release)], command_id='configuration.release-ownership')
         self.run(['/bin/chmod', '-R', 'a+rX,go-w', str(self.release)], command_id='configuration.release-permissions')
         profile = DATA / 'worker/profile'
         atomic_json(self.release / 'pi-release.json', {'id': self.request['releaseId'], 'piVersion': json.loads((self.release / 'package.json').read_text())['dependencies']['@earendil-works/pi-coding-agent'],
                     'lockHash': hashlib.sha256((self.release / 'package-lock.json').read_bytes()).hexdigest(), 'profile': str(profile)}, 0o644)
+        update_dir = DATA / 'update'
+        update_dir.mkdir(mode=0o750, exist_ok=True)
+        update_dir.chmod(0o750)
+        shutil.chown(update_dir, user='root', group='outpost-coord')
+        incoming_dir = update_dir / 'incoming'
+        incoming_dir.mkdir(mode=0o750, exist_ok=True)
+        incoming_dir.chmod(0o750)
+        shutil.chown(incoming_dir, user='outpost-coord', group='outpost-coord')
+        if self.request.get('publisherPublicKey'):
+            pub = CONFIG / 'publisher.pub'
+            pub.write_text(str(self.request['publisherPublicKey']).strip() + '\n')
+            pub.chmod(0o644)
         token = secrets.token_hex(32)
         for user, name in (('outpost-coord', 'coordinator'), ('outpost-pi', 'worker')):
             path = CONFIG / name
@@ -685,12 +811,18 @@ class Installer:
             secret.write_text(token)
             secret.chmod(0o600)
             shutil.chown(secret, user=user, group=user)
-        worker = {'PI_CODING_AGENT_DIR': str(profile), 'OUTPOST_PI_RELEASE_FILE': str(self.release / 'pi-release.json'),
+        drain_secret = CONFIG / 'coordinator/drain-token'
+        drain_secret.write_text(secrets.token_hex(32))
+        drain_secret.chmod(0o600)
+        shutil.chown(drain_secret, user='outpost-coord', group='outpost-coord')
+        current_link = PREFIX / 'current'
+        worker = {'PI_CODING_AGENT_DIR': str(profile), 'OUTPOST_PI_RELEASE_FILE': str(current_link / 'pi-release.json'),
                   'OUTPOST_PI_WORKSPACES': str(DATA / 'workspaces'), 'OUTPOST_PI_SESSIONS': str(DATA / 'worker/sessions'),
                   'OUTPOST_PI_WORKER_TOKEN_FILE': str(CONFIG / 'worker/worker-token'), 'OUTPOST_PI_WORKER_PORT': '4520', 'OUTPOST_WORKSPACE_SHARED': 'true'}
         coordinator = {'OUTPOST_DATA': str(DATA / 'coordinator'), 'OUTPOST_WORKSPACE_ROOT': str(DATA / 'workspaces'),
                        'OUTPOST_PI_WORKER_URL': 'http://127.0.0.1:4520', 'OUTPOST_PI_WORKER_TOKEN_FILE': str(CONFIG / 'coordinator/worker-token'),
-                       'PORT': '4518', 'OUTPOST_ENVIRONMENT_LABEL': self.request['label'], 'OUTPOST_RUNTIME_RELEASE': self.request['releaseId'],
+                       'OUTPOST_DRAIN_TOKEN_FILE': str(drain_secret),
+                       'PORT': '4518', 'OUTPOST_ENVIRONMENT_LABEL': self.request['label'],
                        'OUTPOST_ALLOW_LEGACY_PROTOCOL': 'false', 'OUTPOST_EXECUTABLES': '/bin/ls:/usr/bin/id:/usr/bin/uname:/usr/bin/git'}
         if self.request['fullControl']:
             secret = CONFIG / 'coordinator/host-token'
@@ -700,8 +832,10 @@ class Installer:
             coordinator.update(OUTPOST_FULL_CONTROL='true', OUTPOST_HOST_TOKEN_FILE=str(secret),
                                OUTPOST_HOST_ENDPOINTS=json.dumps({'local': 'http://127.0.0.1:4519'}))
         if self.request['browser']:
-            coordinator.update(OUTPOST_BROWSER_ENABLED='true', OUTPOST_CAMOUFOX_PYTHON=str(self.release / 'server/browser-engine/.venv/bin/python'),
-                               XDG_CACHE_HOME=str(self.release / 'browsers'))
+            coordinator.update(
+                OUTPOST_BROWSER_ENABLED='true',
+                OUTPOST_CHROME_PROFILE_DIR=str(DATA / 'coordinator/chrome-profiles'),
+            )
         configurations = [('worker', worker), ('coordinator', coordinator)]
         if self.request['fullControl']:
             configurations.append(('host', {'OUTPOST_HOST_TOKEN_FILE': str(CONFIG / 'coordinator/host-token'),
@@ -712,29 +846,41 @@ class Installer:
             path = CONFIG / (name + '.env')
             path.write_text(text)
             path.chmod(0o600)  # systemd reads these as root, not as the service account.
-        (PREFIX / 'current').symlink_to(self.release)
+        current_link.symlink_to(self.release)
 
     def enroll(self) -> None:
         """Pre-enroll the installing device without exposing a reusable bootstrap token."""
         public = {key: self.request[key] for key in ('environmentId', 'deviceId', 'publicKey')}
         public['name'] = 'Outpost'
-        self.run([str(self.node), '--import', 'tsx', str(self.release / 'server/environment/initialize.ts')], command_id='enrollment.initialize', user='outpost-coord',
+        compiled_init = self.release / 'server/environment/initialize.js'
+        argv = ([str(self.node), str(compiled_init)] if compiled_init.is_file()
+                else [str(self.node), '--import', 'tsx', str(self.release / 'server/environment/initialize.ts')])
+        self.run(argv, command_id='enrollment.initialize', user='outpost-coord',
                  input_data=json.dumps(public).encode(), env={**self.environment, 'HOME': str(DATA / 'coordinator'), 'OUTPOST_DATA': str(DATA / 'coordinator')})
 
     def services(self) -> None:
-        """Enable non-root services and, only with reviewed consent, a root executor."""
-        for name, user, source, private in (('worker', 'outpost-pi', 'server/pi-worker/main.ts', 'worker'), ('coordinator', 'outpost-coord', 'server/main.ts', 'coordinator')):
+        """Enable non-root services, static current-symlink units, and the v2 socket updater."""
+        current_link = PREFIX / 'current'
+        shared_node_dir = PREFIX / 'runtimes/node'
+        node_bin = shared_node_dir / 'bin/node' if shared_node_dir.exists() or shared_node_dir.is_symlink() else current_link / 'node/bin/node'
+        node_path = node_bin.parent
+        compiled = (self.release / 'server/main.js').is_file()
+        for name, user, source, private in (('worker', 'outpost-pi', 'server/pi-worker/main', 'worker'), ('coordinator', 'outpost-coord', 'server/main', 'coordinator')):
             after = 'After=network-online.target\nWants=network-online.target\n'
             if name == 'coordinator':
                 dependencies = 'outpost-native-worker.service' + (' ' + HOST_UNIT if self.request['fullControl'] else '')
                 after += f'After={dependencies}\nRequires={dependencies}\n'
+            after += 'StartLimitIntervalSec=120\nStartLimitBurst=5\n'
+            exec_start = f'{node_bin} {current_link}/{source}.js' if compiled else f'{node_bin} --import tsx {current_link}/{source}.ts'
+            rw_paths = f'{DATA}/{private} {DATA}/workspaces' + (f' {DATA}/update/incoming {UPDATER_RUN_DIR}' if name == 'coordinator' else '')
+            no_new_privs = 'NoNewPrivileges=no' if (name == 'coordinator' and self.request['browser']) else 'NoNewPrivileges=yes'
             unit = '[Unit]\nDescription=Outpost native ' + name + '\n' + after + '[Service]\nType=simple\n'
             unit += f'User={user}\nGroup={user}\nSupplementaryGroups=outpost-workspaces\nUMask=0007\n'
-            unit += f'WorkingDirectory={self.release}\nEnvironmentFile={CONFIG}/{name}.env\n'
-            unit += f'Environment="PATH={self.release}/node/bin:/usr/bin:/bin" "HOME={DATA}/{private}"\n'
-            unit += f'ExecStart={self.node} --import tsx {self.release}/{source}\n'
-            unit += 'Restart=on-failure\nRestartSec=3\nTimeoutStopSec=30\nNoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\n'
-            unit += f'ReadWritePaths={DATA}/{private} {DATA}/workspaces\n'
+            unit += f'WorkingDirectory={current_link}\nEnvironmentFile={CONFIG}/{name}.env\n'
+            unit += f'Environment="PATH={node_path}:/usr/bin:/bin" "HOME={DATA}/{private}"\n'
+            unit += f'ExecStart={exec_start}\n'
+            unit += f'Restart=on-failure\nRestartSec=3\nTimeoutStopSec=30\n{no_new_privs}\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\n'
+            unit += f'ReadWritePaths={rw_paths}\n'
             unit += 'TasksMax=512\nLimitNOFILE=8192\nMemoryHigh=30%\nMemoryMax=40%\nCPUQuota=200%\n[Install]\nWantedBy=multi-user.target\n'
             path = UNIT_DIRECTORY / f'outpost-native-{name}.service'
             with path.open('x') as output:
@@ -742,19 +888,57 @@ class Installer:
             path.chmod(0o644)
         if self.request['fullControl']:
             unit = ('[Unit]\nDescription=Outpost full server control\nAfter=network-online.target\nWants=network-online.target\n'
+                    'StartLimitIntervalSec=120\nStartLimitBurst=5\n'
                     '[Service]\nType=simple\nUser=root\nGroup=root\nUMask=0077\nWorkingDirectory=/\n'
                     f'EnvironmentFile={CONFIG}/host.env\n'
-                    f'ExecStart={self.node} {self.release}/deploy/agent/host-executor.mjs\n'
+                    f'ExecStart={node_bin} {current_link}/deploy/agent/host-executor.mjs\n'
                     'Restart=on-failure\nRestartSec=3\nTimeoutStopSec=30\nKillMode=control-group\n'
                     '[Install]\nWantedBy=multi-user.target\n')
             path = UNIT_DIRECTORY / HOST_UNIT
             with path.open('x') as output:
                 output.write(unit)
             path.chmod(0o644)
-        self.run(['/usr/bin/systemd-analyze', 'verify', *(str(UNIT_DIRECTORY / name) for name in self.units)], command_id='services.verify-units')
+        ctl_src = self.release / 'deploy/environment/outpost-ctl.mjs'
+        updater_enabled = False
+        if ctl_src.is_file():
+            CTL_BIN.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            CTL_BIN.write_bytes(ctl_src.read_bytes())
+            CTL_BIN.chmod(0o755)
+            updater_units = {
+                'outpost-updater.socket': (
+                    '[Unit]\nDescription=Outpost server updater control socket\n[Socket]\n'
+                    f'ListenStream={UPDATER_RUN_DIR}/control.sock\nSocketUser=root\nSocketGroup=outpost-coord\n'
+                    'SocketMode=0660\nDirectoryMode=0755\nAccept=yes\n[Install]\nWantedBy=sockets.target\n'
+                ),
+                'outpost-updater@.service': (
+                    '[Unit]\nDescription=Outpost server updater trigger handler\n[Service]\nType=oneshot\n'
+                    f'User=root\nGroup=root\nStandardInput=socket\nStandardOutput=socket\nExecStart={CTL_BIN} trigger\nTimeoutStartSec=15\n'
+                ),
+                'outpost-update.service': (
+                    '[Unit]\nDescription=Outpost server release update\nAfter=network-online.target\n[Service]\n'
+                    f'Type=oneshot\nUser=root\nGroup=root\nExecStart={CTL_BIN} apply --from-incoming\nTimeoutStartSec=900\nKillMode=control-group\n'
+                ),
+                'outpost-rollback.service': (
+                    '[Unit]\nDescription=Outpost server release rollback\n[Service]\nType=oneshot\n'
+                    f'User=root\nGroup=root\nExecStart={CTL_BIN} rollback\nTimeoutStartSec=300\nKillMode=control-group\n'
+                ),
+                'outpost-reconcile.service': (
+                    '[Unit]\nDescription=Outpost server dependency verification and repair\nAfter=network-online.target\n[Service]\nType=oneshot\n'
+                    f'User=root\nGroup=root\nExecStart={CTL_BIN} reconcile\nTimeoutStartSec=900\nKillMode=control-group\n'
+                ),
+            }
+            for unit_name, content in updater_units.items():
+                unit_path = UNIT_DIRECTORY / unit_name
+                unit_path.write_text(content)
+                unit_path.chmod(0o644)
+            updater_enabled = True
+        self.updater_enabled = updater_enabled
+        verify_units = [*self.units, 'outpost-updater.socket', 'outpost-update.service', 'outpost-rollback.service', 'outpost-reconcile.service'] if updater_enabled else list(self.units)
+        self.run(['/usr/bin/systemd-analyze', 'verify', *(str(UNIT_DIRECTORY / name) for name in verify_units)], command_id='services.verify-units')
         self.run(['/usr/bin/systemctl', 'daemon-reload'], command_id='services.daemon-reload')
         self.activated = True
-        self.run(['/usr/bin/systemctl', 'enable', '--now', *self.units], command_id='services.enable', timeout=60)
+        enable_units = [*self.units, 'outpost-updater.socket'] if updater_enabled else list(self.units)
+        self.run(['/usr/bin/systemctl', 'enable', '--now', *enable_units], command_id='services.enable', timeout=60)
 
     def health(self) -> None:
         """Require the enrolled identity, runtime services and approved host authority."""
@@ -820,10 +1004,17 @@ class Installer:
         except (OSError, ValueError, RuntimeError, KeyError, StopIteration, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
             if self.activated:
                 # Only this fresh installation's units; no legacy service or data is touched.
+                disable_units = [*self.units, 'outpost-updater.socket'] if getattr(self, 'updater_enabled', False) else list(self.units)
                 try:
-                    subprocess.run(['/usr/bin/systemctl', 'disable', '--now', *self.units], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False)
+                    subprocess.run(['/usr/bin/systemctl', 'disable', '--now', *disable_units], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False)
                 except (OSError, subprocess.SubprocessError):
                     pass  # Cleanup must not suppress the original failed/cancelled receipt.
+                if getattr(self, 'updater_enabled', False):
+                    for unit_name in UPDATER_UNITS:
+                        try:
+                            (UNIT_DIRECTORY / unit_name).unlink(missing_ok=True)
+                        except OSError:
+                            pass
             self.publish(completed, 'Setup stopped. Partial native files are retained for review; existing deployments were not changed.',
                          'cancelled' if isinstance(error, InterruptedError) else 'failed', str(error)[:400])
 

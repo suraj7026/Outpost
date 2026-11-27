@@ -1,13 +1,26 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { controlCommandBlocker, modeChangeActive, savedControlMode, supportsAuto, taskModeBlocker } from '../src/control-mode.ts';
+import {
+  actionUnavailable,
+  autoUnavailable,
+  controlCommandBlocker,
+  modeChangeActive,
+  policyUnavailable,
+  queueItemUnavailable,
+  savedControlMode,
+  supportsAuto,
+  taskModeBlocker,
+  taskUnavailable,
+} from '../src/control-mode.ts';
 import type { ServerRecord } from '../src/types.ts';
 
 const supported = { controlModes: ['full_control', 'auto'], autoPolicyVersion: 1 };
 const row = (kind: string, id: string, data: ServerRecord['data']): ServerRecord => ({ kind, id, revision: 4, updatedAt: '', data });
 const task = row('task', 'task', { state: 'paused' });
 const policy = row('policy', 'task', { mode: 'ask_permission' });
+const fullControlPolicy = row('policy', 'task', { mode: 'full_control' });
 const action = row('action', 'action', { taskId: 'task', state: 'pending' });
+const queueItem = row('queue_item', 'q1', { taskId: 'task', state: 'queued' });
 
 test('only the exact known capability enables Auto; legacy display never mutates a policy', () => {
   for (const runtime of [undefined, null, {}, { controlModes: ['auto'], autoPolicyVersion: 1 }, { controlModes: ['full_control', 'auto', 'ask_permission'], autoPolicyVersion: 1 },
@@ -24,6 +37,16 @@ test('only the exact known capability enables Auto; legacy display never mutates
   assert.equal(policy.data.mode, 'ask_permission');
 });
 
+test('taskModeBlocker fails closed when taskId or policy record is missing', () => {
+  assert.equal(taskModeBlocker([], 'task', supported), policyUnavailable);
+  assert.equal(taskModeBlocker([], 'task', {}), policyUnavailable);
+  assert.equal(taskModeBlocker([], 'task', null), policyUnavailable);
+  assert.equal(taskModeBlocker([policy], '', supported), policyUnavailable);
+  assert.equal(taskModeBlocker([row('policy', 'other-task', { mode: 'full_control' })], 'task', supported), policyUnavailable);
+  assert.equal(taskModeBlocker([fullControlPolicy], 'task', {}), '');
+  assert.equal(taskModeBlocker([policy], 'task', supported), '');
+});
+
 test('every new Auto command is fail closed, while old-server Full control remains supported', () => {
   for (const kind of ['task.create', 'policy.change', 'automation.save', 'recovery.investigate']) {
     for (const mode of ['auto', 'full_control']) {
@@ -32,16 +55,53 @@ test('every new Auto command is fail closed, while old-server Full control remai
       assert.equal(controlCommandBlocker(supported, [task, policy], kind, 'task', payload), '');
     }
   }
-  assert.equal(controlCommandBlocker({}, [], 'recovery.investigate', 'new-task', { model: 'legacy' }), '');
+  // Omitted mode fails closed on Auto-incompatible servers, while explicit full_control succeeds.
+  assert.equal(controlCommandBlocker({}, [], 'task.create', 'new-task', { goal: 'hi' }), autoUnavailable);
+  assert.equal(controlCommandBlocker({}, [], 'recovery.investigate', 'new-task', { model: 'legacy' }), autoUnavailable);
+  assert.equal(controlCommandBlocker({}, [], 'automation.save', 'new-auto', { task: { goal: 'hi' } }), autoUnavailable);
+  assert.equal(controlCommandBlocker(null, [], 'task.create', 'new-task', { goal: 'hi' }), autoUnavailable);
+  assert.equal(controlCommandBlocker({}, [], 'recovery.investigate', 'new-task', { model: 'legacy', mode: 'full_control' }), '');
+  // On Auto-capable servers, omitted mode falls back to Auto which is supported.
+  assert.equal(controlCommandBlocker(supported, [], 'task.create', 'new-task', { goal: 'hi' }), '');
+  assert.equal(controlCommandBlocker(supported, [], 'recovery.investigate', 'new-task', { model: 'legacy' }), '');
+  assert.equal(controlCommandBlocker(supported, [], 'automation.save', 'new-auto', { task: { goal: 'hi' } }), '');
+  // policy.change always requires explicit mode and existing task record.
+  assert.equal(controlCommandBlocker(supported, [task], 'policy.change', 'task', {}), 'Choose Full control or Auto.');
+  assert.equal(controlCommandBlocker(supported, [], 'policy.change', 'task', { mode: 'full_control' }), taskUnavailable);
 });
 
-test('cached Auto cannot start or approve work on old servers, but Pause, Cancel and Deny remain available', () => {
-  const records = [task, policy, action];
-  for (const kind of ['task.resume', 'task.steer', 'action.propose']) assert.ok(controlCommandBlocker({}, records, kind, 'task', {}));
+test('controlCommandBlocker fails closed when policy, action, or queue_item record is missing', () => {
+  // Missing policy record blocks task mutations, dispatch, approval, and queue steer/enqueue.
+  for (const kind of ['task.resume', 'task.steer', 'action.propose', 'task.queue.enqueue']) {
+    assert.equal(controlCommandBlocker(supported, [task], kind, 'task', {}), policyUnavailable);
+    assert.equal(controlCommandBlocker({}, [task], kind, 'task', {}), policyUnavailable);
+  }
+  // Missing queue_item record blocks task.queue.steer; queue_item without policy or taskId also fails closed.
+  assert.equal(controlCommandBlocker(supported, [task, fullControlPolicy], 'task.queue.steer', 'q1', {}), queueItemUnavailable);
+  assert.equal(controlCommandBlocker(supported, [task, queueItem], 'task.queue.steer', 'q1', {}), policyUnavailable);
+  assert.equal(controlCommandBlocker(supported, [task, fullControlPolicy, row('queue_item', 'q-bad', { state: 'queued' })], 'task.queue.steer', 'q-bad', {}), policyUnavailable);
+  // Missing action record blocks action.dispatch and approval.decide(approve); action without policy or taskId also fails closed.
+  assert.equal(controlCommandBlocker(supported, [task, fullControlPolicy], 'action.dispatch', 'action', {}), actionUnavailable);
+  assert.equal(controlCommandBlocker(supported, [task, fullControlPolicy], 'approval.decide', 'action', { decision: 'approve' }), actionUnavailable);
+  assert.equal(controlCommandBlocker(supported, [task, action], 'action.dispatch', 'action', {}), policyUnavailable);
+  assert.equal(controlCommandBlocker(supported, [task, action], 'approval.decide', 'action', { decision: 'approve' }), policyUnavailable);
+  assert.equal(controlCommandBlocker(supported, [task, fullControlPolicy, row('action', 'a-bad', { state: 'pending' })], 'approval.decide', 'a-bad', { decision: 'approve' }), policyUnavailable);
+});
+
+test('cached Auto cannot start or approve work on old servers, but Pause, Cancel and Deny remain available even without policy', () => {
+  const records = [task, policy, action, queueItem];
+  for (const kind of ['task.resume', 'task.steer', 'action.propose', 'task.queue.enqueue']) assert.ok(controlCommandBlocker({}, records, kind, 'task', {}));
+  assert.ok(controlCommandBlocker({}, records, 'task.queue.steer', 'q1', {}));
+  assert.ok(controlCommandBlocker({}, records, 'action.dispatch', 'action', {}));
   assert.ok(controlCommandBlocker({}, records, 'approval.decide', 'action', { decision: 'approve' }));
-  for (const kind of ['task.pause', 'task.cancel']) assert.equal(controlCommandBlocker({}, records, kind, 'task', {}), '');
+  for (const kind of ['task.pause', 'task.cancel', 'task.queue.cancel', 'task.queue.clear']) {
+    assert.equal(controlCommandBlocker({}, records, kind, 'task', {}), '');
+    assert.equal(controlCommandBlocker(null, [], kind, 'task', {}), '');
+  }
   assert.equal(controlCommandBlocker({}, records, 'approval.decide', 'action', { decision: 'deny' }), '');
+  assert.equal(controlCommandBlocker(null, [], 'approval.decide', 'action', { decision: 'deny' }), '');
   assert.equal(controlCommandBlocker(supported, records, 'approval.decide', 'action', { decision: 'approve' }), '');
+  assert.equal(controlCommandBlocker(supported, records, 'action.dispatch', 'action', {}), '');
 });
 
 test('waiting runs require Pause and active effects must settle before policy changes', () => {

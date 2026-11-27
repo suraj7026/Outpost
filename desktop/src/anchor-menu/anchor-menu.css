@@ -1,4 +1,4 @@
-.anchor-menu { position: fixed; z-index: 40; overflow-y: auto; width: 340px; padding: 7px; background: var(--raised); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 12px 36px rgb(0 0 0 / 20%), 0 3px 8px rgb(2 2 2 / 13%); }
+.anchor-menu { position: fixed; inset: auto; margin: 0; z-index: 40; overflow-y: auto; width: 340px; padding: 7px; background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 12px 36px rgb(0 0 0 / 20%), 0 3px 8px rgb(2 2 2 / 13%); }
 .anchor-menu-heading { margin: 0; padding: 9px 10px 11px; font-size: 12px; font-weight: 450; color: var(--muted); }
 .anchor-menu-trigger { display: inline-flex; align-items: center; gap: 9px; max-width: 100%; min-height: 32px; padding: 4px 10px; background: transparent; border: 0; border-radius: 9px; color: var(--text); font-size: inherit; }
 .anchor-menu-trigger:hover, .anchor-menu-trigger[aria-expanded="true"] { background: var(--active); }

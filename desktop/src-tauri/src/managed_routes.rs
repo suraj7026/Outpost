@@ -45,6 +45,7 @@ impl Registry {
             .get(id)
             .ok_or("Environment is not registered")?;
         state.route_available.store(false, Ordering::SeqCst);
+        state.set_legacy_update_only(false);
         state.cancel_stream()?;
         inner.metadata = metadata;
         Ok(())
@@ -76,6 +77,7 @@ impl Registry {
             .get(id)
             .ok_or("Environment is not registered")?;
         state.route_available.store(false, Ordering::SeqCst);
+        state.set_legacy_update_only(false);
         state.cancel_stream()?;
         inner.metadata = metadata;
         inner.lifecycle.insert(
@@ -110,7 +112,58 @@ impl Registry {
             .get(id)
             .ok_or("Environment is not registered")?;
         state.route_available.store(false, Ordering::SeqCst);
+        state.set_legacy_update_only(false);
         state.cancel_stream()
+    }
+    pub(crate) fn mark_legacy_update_only(&self, id: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|_| "Registry lock failed")?;
+        let state = inner
+            .connections
+            .get(id)
+            .ok_or("Environment is not registered")?;
+        state.set_legacy_update_only(true);
+        state.cancel_stream()?;
+        if let Some(ssh) = inner
+            .metadata
+            .environments
+            .get(id)
+            .and_then(|saved| saved.ssh.as_ref())
+        {
+            if !ssh.paused {
+                inner.lifecycle.insert(
+                    id.into(),
+                    json!({"state": "update_required", "error": LEGACY_UPDATE_ONLY_ERROR}),
+                );
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn mark_v2_ready(&self, id: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|_| "Registry lock failed")?;
+        let state = inner
+            .connections
+            .get(id)
+            .ok_or("Environment is not registered")?;
+        state.set_legacy_update_only(false);
+        if let Some(ssh) = inner
+            .metadata
+            .environments
+            .get(id)
+            .and_then(|saved| saved.ssh.as_ref())
+        {
+            if !ssh.paused
+                && inner
+                    .lifecycle
+                    .get(id)
+                    .and_then(|v| v["state"].as_str())
+                    == Some("update_required")
+            {
+                inner
+                    .lifecycle
+                    .insert(id.into(), json!({"state": "connected", "error": null}));
+            }
+        }
+        Ok(())
     }
     pub(crate) fn route_available(&self, id: &str) -> bool {
         self.get(id)
@@ -155,9 +208,28 @@ impl Registry {
                 }
             }))
     }
-    pub(crate) async fn check_ssh(&self, id: &str) -> Result<(), String> {
-        let value = query_value(self.get(id)?.as_ref(), "environment".into(), json!({})).await?;
-        validate_descriptor(&value, Some(id))
+    /// Checks the active SSH route. Returns `Ok(true)` when full `outpost-http-v2` signing
+    /// succeeded, or `Ok(false)` when the server only accepts legacy raw-body signing and is
+    /// restricted to update-only mode.
+    pub(crate) async fn check_ssh(&self, id: &str) -> Result<bool, String> {
+        let state = self.get(id)?;
+        match state.v2_environment_probe().await {
+            Ok(value) => {
+                validate_descriptor(&value, Some(id))?;
+                state.set_legacy_update_only(false);
+                Ok(true)
+            }
+            Err(err) if err == "invalid_signature" => {
+                let value = state
+                    .legacy_update_query("environment")
+                    .await
+                    .map_err(|_| err)?;
+                validate_descriptor(&value, Some(id))?;
+                state.set_legacy_update_only(true);
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
     pub(crate) async fn replace_ssh(
         &self,
@@ -199,8 +271,21 @@ impl Registry {
         if self.fixture_identity {
             tests::identify(&candidate);
         }
-        let value = query_value(&candidate, "environment".into(), json!({})).await?;
-        validate_descriptor(&value, Some(id))?;
+        let legacy_only = match query_value(&candidate, "environment".into(), json!({})).await {
+            Ok(value) => {
+                validate_descriptor(&value, Some(id))?;
+                false
+            }
+            Err(err) if err == "invalid_signature" => {
+                let value = candidate
+                    .legacy_update_query("environment")
+                    .await
+                    .map_err(|_| err)?;
+                validate_descriptor(&value, Some(id))?;
+                true
+            }
+            Err(err) => return Err(err),
+        };
         let _mutation = state.mutation.lock().await;
         let mut inner = self.inner.lock().map_err(|_| "Registry lock failed")?;
         let mut metadata = inner.metadata.clone();
@@ -226,12 +311,20 @@ impl Registry {
             &self.directory.join("environments/registry.json"),
             &serde_json::to_vec(&metadata).map_err(|e| e.to_string())?,
         )?;
+        // Set update-only fence BEFORE activate_route flips route_available = true so no normal
+        // request can ever race onto a legacy-signing server.
+        state.set_legacy_update_only(legacy_only);
         state.activate_route(endpoint)?;
         state.route_available.store(true, Ordering::SeqCst);
         inner.metadata = metadata;
-        inner
-            .lifecycle
-            .insert(id.into(), json!({"state":"connected","error":null}));
+        inner.lifecycle.insert(
+            id.into(),
+            if legacy_only {
+                json!({"state": "update_required", "error": LEGACY_UPDATE_ONLY_ERROR})
+            } else {
+                json!({"state": "connected", "error": null})
+            },
+        );
         Ok(())
     }
 }

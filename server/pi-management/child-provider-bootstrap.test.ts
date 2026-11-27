@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -31,7 +31,9 @@ test('child bootstrap keeps literal credentials off disk and does not mandate lo
     const registry = Reflect.get(globalThis, Symbol.for('pi-subagents.required-child-extensions.v1')) as {
       bySession: Map<string, { path: string; requireForAllRunners?: boolean }[]>;
     };
-    assert.equal(registry.bySession.get(sessionId)?.[0]?.path, bootstrap.modulePath);
+    const registeredPath = registry.bySession.get(sessionId)?.[0]?.path;
+    assert.ok(registeredPath);
+    assert.equal(realpathSync(registeredPath), realpathSync(bootstrap.modulePath));
     assert.notEqual(registry.bySession.get(sessionId)?.[0]?.requireForAllRunners, true);
     const loader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager: SettingsManager.inMemory(),
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,

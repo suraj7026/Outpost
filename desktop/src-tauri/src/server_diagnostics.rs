@@ -528,9 +528,9 @@ impl Setup {
         let privilege = if !protected || root {
             ""
         } else if password {
-            "sudo -k -S -p '' -- "
+            "/usr/bin/sudo -k -S -p '' -- "
         } else {
-            "sudo -n -- "
+            "/usr/bin/sudo -n -- "
         };
         args.extend([
             "--".into(),

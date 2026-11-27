@@ -1,4 +1,3 @@
-import { chromium } from 'playwright';
 import { z } from 'zod';
 import { requireThat } from '../core/contracts.js';
 export const Report = z.strictObject({ title: z.string().min(1).max(300),sections: z.array(z.strictObject({ heading: z.string().max(300),body: z.string().max(100000) })).min(1).max(100),sources: z.array(z.strictObject({ title: z.string(),url: z.url() })).max(100) });
@@ -9,6 +8,7 @@ export function renderHTML(input: unknown) {
   return `<!doctype html><html lang="en"><meta charset="utf-8"><title>${escape(report.title)}</title><style>body{font:16px/1.6 system-ui;color:#171717;max-width:780px;margin:40px auto;padding:24px}h1{font-size:32px}h2{break-after:avoid}p{white-space:pre-wrap;overflow-wrap:anywhere}section{margin:28px 0}li{overflow-wrap:anywhere}@page{size:A4;margin:20mm}</style><h1>${escape(report.title)}</h1>${report.sections.map(section => `<section><h2>${escape(section.heading)}</h2><p>${escape(section.body)}</p></section>`).join('')}<h2>Sources</h2><ol>${report.sources.map(source => `<li>${escape(source.title)} — ${escape(source.url)}</li>`).join('')}</ol></html>`;
 }
 export async function renderPDF(report: unknown) {
+  const { chromium } = await import('playwright');
   const html = renderHTML(report), browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ javaScriptEnabled: false });

@@ -1,171 +1,416 @@
-export interface AutomaticUpdatesStatus {
-  enabled: boolean;
-  targets: string[];
-  activeEnvironmentId: string | null;
-  servers: { environmentId: string; state: string; message: string; releaseId?: string }[];
+export interface BundledReleaseSummary {
+  id: string;
+  commit?: string | null;
+  builtAt?: string | null;
+  size: number;
+  sha256: string;
+  sequence?: number | null;
+  piVersion?: string | null;
+  extensions?: { name: string; version: string }[];
+  signed?: boolean;
+}
+
+export interface ServerUpdateStatus {
+  schema: 2;
+  updaterReady: boolean;
+  currentRelease: string | null;
+  previousRelease: string | null;
+  state: 'idle' | 'running' | 'succeeded' | 'rolled_back' | 'failed' | string;
+  stage: string;
+  operationId: string | null;
+  targetRelease: string | null;
+  startedAt: number | null;
+  updatedAt: number | null;
+  finishedAt: number | null;
+  error: string | null;
+  logTail: string | null;
+  releases: string[];
+}
+
+export interface MigrationCapability {
+  available: boolean;
+  target: string | null;
+  needsPassword: boolean;
+}
+
+export interface ServerUpdateEntry {
+  environmentId: string;
+  bundled: BundledReleaseSummary | null;
+  server: ServerUpdateStatus | null;
+  migration: MigrationCapability | null;
+  updateAvailable: boolean;
+  legacySigning?: boolean;
+  busy: boolean;
+  migrating: boolean;
+  restarting: boolean;
+  error: string;
 }
 
 export interface AutomaticUpdatesInput {
   native: boolean;
   recordedPreview: boolean;
   environments: { environmentId: string; retired?: boolean }[];
-  connections: Record<string, { connected: boolean; retired?: boolean; info?: { pending?: boolean; pendingError?: string | null } | null }>;
+  connections: Record<string, {
+    connected: boolean;
+    updateRequired?: boolean;
+    error?: string;
+    retired?: boolean;
+    info?: { pending?: boolean; pendingError?: string | null } | null;
+  }>;
 }
 
 export interface AutomaticUpdatesSnapshot {
-  status: AutomaticUpdatesStatus | null;
-  busy: boolean;
-  error: string;
-  uncertain: boolean;
+  servers: Record<string, ServerUpdateEntry>;
+  autoUpdate: Record<string, boolean>;
 }
 
-export const automaticUpdatesInterval = 15_000;
+export type UpdateCommand =
+  | 'server_update_status'
+  | 'server_update_check'
+  | 'server_update_apply'
+  | 'server_update_migrate'
+  | 'server_update_rollback';
+
+const STORAGE_KEY = 'outpost.serverAutoUpdate.v2';
+export const activePollIntervalMs = 2000;
+
 export const automaticUpdatesAllowed = (input: AutomaticUpdatesInput) => input.native && !input.recordedPreview;
+
 export function automaticUpdateTargets(input: AutomaticUpdatesInput): string[] {
-  return [...new Set(input.environments.filter(environment => environment.environmentId && !environment.retired && !input.connections[environment.environmentId]?.retired).map(environment => environment.environmentId))].sort();
+  return [...new Set(
+    input.environments
+      .filter(env => env.environmentId && !env.retired && !input.connections[env.environmentId]?.retired)
+      .map(env => env.environmentId),
+  )].sort();
 }
+
 export function automaticUpdateConnections(input: AutomaticUpdatesInput): string[] {
   return automaticUpdateTargets(input).filter(id => {
-    const connection = input.connections[id];
-    return connection?.connected && connection.info && !connection.info.pending && !connection.info.pendingError;
+    const conn = input.connections[id];
+    const eligible = Boolean(conn?.connected || conn?.updateRequired || conn?.error === 'invalid_signature');
+    return Boolean(eligible && conn?.info && !conn.info.pending && !conn.info.pendingError);
   });
 }
 
-// Passive checks do not reserve work. An active journal owner overrides even a terminal phase.
-// Native status also maps Ready to idle and unenabled, unreserved rows to not_enabled.
-const unreservedStates = new Set(['ready', 'checked', 'blocked', 'complete', 'failed', 'rolled_back', 'idle', 'not_enabled']);
-export function automaticUpdatesPending(status: AutomaticUpdatesStatus | null): boolean {
-  return !!status && (!!status.activeEnvironmentId || status.servers.some(server => !unreservedStates.has(server.state)));
+function readAutoPrefs(storage?: Pick<Storage, 'getItem'> | null): Record<string, boolean> {
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    return Object.fromEntries(
+      Object.entries(parsed as Record<string, unknown>)
+        .filter(([, value]) => typeof value === 'boolean') as [string, boolean][],
+    );
+  } catch {
+    return {};
+  }
 }
 
-export function automaticUpdatePresentation(server: AutomaticUpdatesStatus['servers'][number] | undefined, connected: boolean) {
-  const uncertain = !!server && ['unknown', 'needs_attention', 'uncertain'].includes(server.state);
-  const label = !server ? 'Status unknown' : uncertain ? 'Needs attention' : !connected ? 'Status unavailable' : server.state.replaceAll('_', ' ');
-  const message = !server ? 'No supervisor status reported. No update outcome is confirmed.' :
-    `${!connected ? `Last reported (${server.state.replaceAll('_', ' ')}): ` : ''}${server.message}`;
-  return { label, message, uncertain };
+function writeAutoPrefs(prefs: Record<string, boolean>, storage?: Pick<Storage, 'setItem'> | null) {
+  if (!storage) return;
+  try { storage.setItem(STORAGE_KEY, JSON.stringify(prefs)); } catch { /* ignore storage quota errors */ }
 }
 
-function validStatus(value: AutomaticUpdatesStatus): boolean {
-  return !!value && typeof value.enabled === 'boolean' && Array.isArray(value.targets) && value.targets.every(id => typeof id === 'string') &&
-    (value.activeEnvironmentId === null || typeof value.activeEnvironmentId === 'string') && Array.isArray(value.servers) &&
-    value.servers.every(server => !!server && typeof server.environmentId === 'string' && typeof server.state === 'string' && typeof server.message === 'string' && (server.releaseId === undefined || typeof server.releaseId === 'string'));
-}
-
-const recoveryErrorMessages = new Set([
-  'Only a verified pre-activation failure can use this recovery',
-  'Only a verified pre-activation idle timeout can use this recovery',
-  'Another server owns the update queue',
-  'The coordinator has not confirmed a released maintenance hold on the previous release; nothing was cleared',
-  'Host inspection could not be verified; nothing was cleared',
-  'Recovery refused: the failed operation, released maintenance hold, stopped updater and previous release must all agree',
-]);
-
-type Command = 'automatic_updates_status' | 'automatic_updates_tick' | 'automatic_updates_enable' | 'automatic_updates_disable' | 'automatic_updates_recover';
 interface ControllerOptions {
   input: () => AutomaticUpdatesInput;
-  invoke: (command: Command, args?: Record<string, unknown>) => Promise<AutomaticUpdatesStatus>;
-  working?: { current: boolean };
+  invoke: <T = unknown>(command: UpdateCommand, args?: Record<string, unknown>) => Promise<T>;
+  onUpgraded?: (envId: string) => void;
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
   schedule?: (callback: () => void, delay: number) => ReturnType<typeof setTimeout>;
   cancel?: (timer: ReturnType<typeof setTimeout>) => void;
 }
 
-export function createAutomaticUpdatesController({ input, invoke, working = { current: false }, schedule = setTimeout, cancel = clearTimeout }: ControllerOptions) {
-  let snapshot: AutomaticUpdatesSnapshot = { status: null, busy: false, error: '', uncertain: false };
+interface StatusReply {
+  environmentId: string;
+  bundled: BundledReleaseSummary;
+  server: ServerUpdateStatus;
+  updateAvailable: boolean;
+  migration?: MigrationCapability | null;
+  legacySigning?: boolean;
+}
+
+export function createServerUpdatesController({
+  input,
+  invoke,
+  onUpgraded,
+  storage = typeof globalThis !== 'undefined' && 'localStorage' in globalThis ? globalThis.localStorage : null,
+  schedule = setTimeout,
+  cancel = clearTimeout,
+}: ControllerOptions) {
+  let snapshot: AutomaticUpdatesSnapshot = {
+    servers: {},
+    autoUpdate: readAutoPrefs(storage),
+  };
   const listeners = new Set<() => void>();
-  let running = false, generation = 0, needsStatus = true, requested = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const publish = (patch: Partial<AutomaticUpdatesSnapshot>) => {
-    snapshot = { ...snapshot, ...patch };
-    listeners.forEach(listener => listener());
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const inflight = new Set<string>();
+  const autoAttempted = new Map<string, string>(); // envId -> bundled.id already auto-pushed once
+  let running = false;
+
+  const notify = () => { listeners.forEach(fn => fn()); };
+
+  const setServer = (envId: string, patch: Partial<ServerUpdateEntry>) => {
+    const prev: ServerUpdateEntry = snapshot.servers[envId] ?? {
+      environmentId: envId,
+      bundled: null,
+      server: null,
+      migration: null,
+      updateAvailable: false,
+      busy: false,
+      migrating: false,
+      restarting: false,
+      error: '',
+    };
+    snapshot = {
+      ...snapshot,
+      servers: { ...snapshot.servers, [envId]: { ...prev, ...patch } },
+    };
+    notify();
   };
-  const clearTimer = () => { if (timer !== undefined) cancel(timer); timer = undefined; };
-  const arm = (delay = automaticUpdatesInterval) => {
-    clearTimer();
-    if (running && automaticUpdatesAllowed(input())) timer = schedule(() => { timer = undefined; void poll(); }, delay);
+
+  const clearTimer = (envId: string) => {
+    const timer = timers.get(envId);
+    if (timer !== undefined) cancel(timer);
+    timers.delete(envId);
   };
-  const shouldTick = () => automaticUpdateConnections(input()).length > 0 || !!snapshot.status?.enabled || automaticUpdatesPending(snapshot.status);
-  const request = async (command: Command, args?: Record<string, unknown>): Promise<boolean> => {
-    if (!running || !automaticUpdatesAllowed(input()) || working.current) return false;
-    clearTimer();
-    const ticket = generation;
-    working.current = true;
-    publish({ busy: true });
-    let accepted = false;
+
+  const armPoll = (envId: string, delay = activePollIntervalMs) => {
+    clearTimer(envId);
+    if (!running || !automaticUpdatesAllowed(input())) return;
+    timers.set(envId, schedule(() => {
+      timers.delete(envId);
+      void pollStatus(envId, true);
+    }, delay));
+  };
+
+  async function pollStatus(envId: string, expectRestart = false): Promise<ServerUpdateEntry | null> {
+    if (!running || !automaticUpdatesAllowed(input()) || inflight.has(envId)) {
+      return snapshot.servers[envId] ?? null;
+    }
+    inflight.add(envId);
     try {
-      const status = await invoke(command, args);
-      if (!running || ticket !== generation || !automaticUpdatesAllowed(input())) return false;
-      if (!validStatus(status)) throw new Error('Invalid supervisor status');
-      needsStatus = false;
-      publish({ status, error: '', uncertain: false });
-      accepted = true;
-    } catch (error) {
-      if (running && ticket === generation && automaticUpdatesAllowed(input())) {
-        needsStatus = true;
-        publish({
-          uncertain: true,
-          error: command === 'automatic_updates_recover'
-            ? (typeof error === 'string' && recoveryErrorMessages.has(error)
-              ? error
-              : 'Recovery could not be verified. The retained operation must be inspected; no restart was automatically repeated.')
-            : 'Supervisor status could not be confirmed. An enrollment or update may still be running. Outpost will reconcile native status; it will not repeat enrollment or blindly retry a launch.',
+      const prev = snapshot.servers[envId];
+      const wasUpdateOnly = Boolean(prev?.legacySigning || prev?.migrating || input().connections[envId]?.updateRequired);
+      const reply = await invoke<StatusReply>('server_update_status', { environmentId: envId });
+      if (!running) return null;
+      const isRunning = reply.server?.state === 'running';
+      const legacySigning = Boolean(reply.legacySigning);
+      setServer(envId, {
+        bundled: reply.bundled,
+        server: reply.server,
+        migration: reply.migration ?? null,
+        updateAvailable: Boolean(reply.updateAvailable),
+        legacySigning,
+        busy: isRunning,
+        migrating: false,
+        restarting: false,
+        error: '',
+      });
+      if (wasUpdateOnly && !legacySigning && !isRunning) {
+        onUpgraded?.(envId);
+      }
+      if (isRunning) {
+        armPoll(envId);
+      } else if (
+        snapshot.autoUpdate[envId]
+        && reply.updateAvailable
+        && reply.server?.updaterReady
+        && reply.bundled?.id
+        && autoAttempted.get(envId) !== reply.bundled.id
+        && reply.server.state !== 'rolled_back'
+        && reply.server.state !== 'failed'
+      ) {
+        autoAttempted.set(envId, reply.bundled.id);
+        inflight.delete(envId);
+        await apply(envId);
+        return snapshot.servers[envId] ?? null;
+      }
+      return snapshot.servers[envId] ?? null;
+    } catch (err) {
+      if (!running) return null;
+      const prev = snapshot.servers[envId];
+      // During the ~2–4s systemd restart window, keep polling cleanly instead of alarming the user.
+      if (expectRestart || prev?.restarting || prev?.server?.state === 'running') {
+        setServer(envId, { restarting: true, busy: true, error: '' });
+        armPoll(envId);
+      } else {
+        setServer(envId, {
+          busy: false,
+          restarting: false,
+          error: typeof err === 'string' ? err : err instanceof Error ? err.message : 'Could not check server update status',
         });
       }
+      return snapshot.servers[envId] ?? null;
     } finally {
-      working.current = false;
-      if (running) {
-        publish({ busy: false });
-        const immediately = requested || (accepted && command === 'automatic_updates_status' && shouldTick()) || (accepted && command === 'automatic_updates_enable');
-        requested = false;
-        arm(immediately ? 0 : automaticUpdatesInterval);
-      }
+      inflight.delete(envId);
     }
-    return accepted;
-  };
-  async function poll() {
+  }
+
+  async function apply(envId: string): Promise<boolean> {
+    if (!running || !automaticUpdatesAllowed(input()) || inflight.has(envId)) return false;
+    clearTimer(envId);
+    inflight.add(envId);
+    setServer(envId, { busy: true, restarting: false, error: '' });
+    try {
+      await invoke('server_update_apply', { environmentId: envId });
+      if (!running) return false;
+      const prev = snapshot.servers[envId];
+      setServer(envId, {
+        busy: true,
+        restarting: true,
+        error: '',
+        server: prev?.server
+          ? { ...prev.server, state: 'running', stage: 'Uploading and applying release on server...', error: null, logTail: null }
+          : null,
+      });
+      armPoll(envId, 1500);
+      return true;
+    } catch (err) {
+      if (running) {
+        setServer(envId, {
+          busy: false,
+          restarting: false,
+          error: typeof err === 'string' ? err : err instanceof Error ? err.message : 'Could not start server update',
+        });
+      }
+      return false;
+    } finally {
+      inflight.delete(envId);
+    }
+  }
+
+  async function migrate(envId: string): Promise<boolean> {
+    if (!running || !automaticUpdatesAllowed(input()) || inflight.has(envId)) return false;
+    clearTimer(envId);
+    inflight.add(envId);
+    const prev = snapshot.servers[envId];
+    setServer(envId, {
+      busy: true,
+      migrating: true,
+      restarting: false,
+      error: '',
+      server: prev?.server
+        ? { ...prev.server, state: 'running', stage: 'Migrating server to v2 updater and installing release…', error: null, logTail: null }
+        : null,
+    });
+    try {
+      const reply = await invoke<{ ok?: boolean; error?: string | null; status?: ServerUpdateStatus | null }>('server_update_migrate', { environmentId: envId });
+      if (!running) return false;
+      if (reply && reply.ok === false) {
+        const cur = snapshot.servers[envId];
+        setServer(envId, {
+          busy: false,
+          migrating: false,
+          restarting: false,
+          server: reply.status
+            ? { ...(cur?.server ?? reply.status), ...reply.status, updaterReady: cur?.server?.updaterReady ?? false }
+            : (cur?.server ? { ...cur.server, state: 'failed', error: reply.error ?? 'Server migration failed' } : null),
+          error: reply.error ?? 'Server migration failed',
+        });
+        // Re-check status in the background so if the server actually came up on v2, updaterReady updates accurately.
+        armPoll(envId, 1500);
+        return false;
+      }
+      setServer(envId, {
+        busy: true,
+        migrating: false,
+        restarting: true,
+        error: '',
+      });
+      inflight.delete(envId);
+      await pollStatus(envId, true);
+      return true;
+    } catch (err) {
+      if (running) {
+        const cur = snapshot.servers[envId];
+        setServer(envId, {
+          busy: false,
+          migrating: false,
+          restarting: false,
+          server: cur?.server ? { ...cur.server, state: 'idle' } : null,
+          error: typeof err === 'string' ? err : err instanceof Error ? err.message : 'Server migration failed',
+        });
+      }
+      return false;
+    } finally {
+      inflight.delete(envId);
+    }
+  }
+
+  async function rollback(envId: string): Promise<boolean> {
+    if (!running || !automaticUpdatesAllowed(input()) || inflight.has(envId)) return false;
+    clearTimer(envId);
+    inflight.add(envId);
+    setServer(envId, { busy: true, restarting: false, error: '' });
+    try {
+      await invoke('server_update_rollback', { environmentId: envId });
+      if (!running) return false;
+      const prev = snapshot.servers[envId];
+      setServer(envId, {
+        busy: true,
+        restarting: true,
+        error: '',
+        server: prev?.server
+          ? { ...prev.server, state: 'running', stage: 'Rolling back to previous release...', error: null, logTail: null }
+          : null,
+      });
+      armPoll(envId, 1500);
+      return true;
+    } catch (err) {
+      if (running) {
+        setServer(envId, {
+          busy: false,
+          restarting: false,
+          error: typeof err === 'string' ? err : err instanceof Error ? err.message : 'Could not roll back server release',
+        });
+      }
+      return false;
+    } finally {
+      inflight.delete(envId);
+    }
+  }
+
+  function checkConnected() {
     if (!running || !automaticUpdatesAllowed(input())) return;
-    if (working.current) { requested = true; return; }
-    if (needsStatus || !shouldTick()) await request('automatic_updates_status');
-    else await request('automatic_updates_tick', { connectedEnvironmentIds: automaticUpdateConnections(input()) });
+    for (const envId of automaticUpdateConnections(input())) {
+      void pollStatus(envId, false);
+    }
   }
 
   return {
     getSnapshot: () => snapshot,
-    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     start() {
       if (running) return;
-      running = true; generation += 1; needsStatus = true;
-      void poll();
+      running = true;
+      checkConnected();
     },
-    stop() { running = false; generation += 1; requested = false; clearTimer(); },
-    connectionsChanged() { if (running) { clearTimer(); void poll(); } },
-    refresh: () => request('automatic_updates_status'),
-    async recoverServer(environmentId: string, approved: boolean, password = true) {
-      if (!approved || !automaticUpdateConnections(input()).includes(environmentId)) return false;
-      return request('automatic_updates_recover', { environmentId, approved: true, password });
+    stop() {
+      running = false;
+      for (const envId of [...timers.keys()]) clearTimer(envId);
     },
-    async updateServer(environmentId: string) {
-      if (!automaticUpdateConnections(input()).includes(environmentId)) return false;
-      const accepted = await request('automatic_updates_tick', { connectedEnvironmentIds: [environmentId] });
-      if (accepted && snapshot.status?.enabled && snapshot.status.targets.includes(environmentId) && !snapshot.status.activeEnvironmentId &&
-        snapshot.status.servers.some(server => server.environmentId === environmentId && server.state === 'checked')) {
-        return request('automatic_updates_tick', { connectedEnvironmentIds: [environmentId] });
+    connectionsChanged() {
+      checkConnected();
+    },
+    check: (envId: string) => pollStatus(envId, false),
+    refreshAll: () => { checkConnected(); },
+    apply,
+    migrate,
+    rollback,
+    setAutoUpdate(envId: string, enabled: boolean) {
+      const next = { ...snapshot.autoUpdate, [envId]: enabled };
+      snapshot = { ...snapshot, autoUpdate: next };
+      writeAutoPrefs(next, storage);
+      if (enabled) autoAttempted.delete(envId);
+      notify();
+      if (enabled && automaticUpdateConnections(input()).includes(envId)) {
+        void pollStatus(envId, false);
       }
-      return accepted;
     },
-    async enable(approved: boolean, password = true, reviewedIds = automaticUpdateTargets(input())) {
-      const availableIds = automaticUpdateTargets(input());
-      const environmentIds = [...new Set(reviewedIds)].sort();
-      // Consent is bound only to the explicitly selected saved, nonretired servers.
-      if (!approved || !environmentIds.length || !snapshot.status || snapshot.uncertain || automaticUpdatesPending(snapshot.status) ||
-        !environmentIds.every(id => availableIds.includes(id)) ||
-        (snapshot.status.enabled && environmentIds.every(id => snapshot.status!.targets.includes(id)))) return false;
-      const accepted = await request('automatic_updates_enable', { environmentIds, approved: true, password });
-      // Native may return a valid status while a partial enrollment remains reserved.
-      return accepted && !!snapshot.status?.enabled && environmentIds.every(id => snapshot.status?.targets.includes(id)) && !automaticUpdatesPending(snapshot.status);
-    },
-    disable: (environmentId?: string) => environmentId
-      ? request('automatic_updates_disable', { environmentId })
-      : request('automatic_updates_disable'),
   };
 }

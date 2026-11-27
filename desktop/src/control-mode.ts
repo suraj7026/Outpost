@@ -4,6 +4,10 @@ export type ControlMode = 'full_control' | 'auto';
 export type ControlCapabilities = Pick<RuntimeInfo, 'controlModes' | 'autoPolicyVersion'>;
 export const autoUnavailable = 'Auto needs a compatible server update. Its safety policy is not verified on this server; work is blocked, not switched to Full control.';
 export const pauseToChangeMode = 'Pause the task, then change control mode after active work settles.';
+export const policyUnavailable = 'Task policy is unavailable. Refresh before continuing.';
+export const queueItemUnavailable = 'Queued message is unavailable. Refresh before continuing.';
+export const actionUnavailable = 'Action record is unavailable. Refresh before continuing.';
+export const taskUnavailable = 'Task record is unavailable. Refresh before continuing.';
 export const modeHelp: Record<ControlMode, string> = {
   full_control: 'Full control runs actions without individual approvals. Native extensions and subagents are available. Recovery and maintenance holds still apply.',
   auto: 'Auto runs trusted routine work automatically and asks before financial, destructive, security-sensitive or unknown actions. Scripts, build scripts, root commands and browser submissions may need review. Native extensions and subagents are disabled; classification is not a guarantee of safety.',
@@ -25,8 +29,9 @@ export function modeBlocker(mode: unknown, runtime: ControlCapabilities | null |
 }
 
 export function taskModeBlocker(records: ServerRecord[], taskId: string, runtime: ControlCapabilities | null | undefined): string {
+  if (!taskId) return policyUnavailable;
   const policy = records.find(row => row.kind === 'policy' && row.id === taskId);
-  return policy ? modeBlocker(policy.data.mode, runtime) : '';
+  return policy ? modeBlocker(policy.data.mode, runtime) : policyUnavailable;
 }
 
 export function modeChangeActive(task: ServerRecord, records: ServerRecord[]): boolean {
@@ -35,29 +40,45 @@ export function modeChangeActive(task: ServerRecord, records: ServerRecord[]): b
   return records.some(row => text(row, 'taskId') === task.id && (
     row.kind === 'action' && ['dispatching', 'running'].includes(text(row, 'state')) ||
     row.data.streaming === true && row.data.interrupted !== true ||
-    row.kind === 'subagent_run' && ['queued', 'running'].includes(text(row, 'state'))
+    row.kind === 'subagent_run' && ['queued', 'running'].includes(text(row, 'state')) ||
+    row.kind === 'queue_item' && text(row, 'state') === 'steering'
   ));
 }
 
 // Defense in depth for every desktop command path, including cached task policies.
 // Pause/cancel/deny remain available when a server cannot honor Auto.
 export function controlCommandBlocker(runtime: ControlCapabilities | null | undefined, records: ServerRecord[], kind: string, id: string, payload: Record<string, Json>): string {
-  if (['task.create', 'policy.change', 'recovery.investigate', 'automation.save'].includes(kind)) {
+  if (kind === 'policy.change') {
+    const mode = payload.mode;
+    if (mode !== 'auto' && mode !== 'full_control') return 'Choose Full control or Auto.';
+    const blocked = modeBlocker(mode, runtime);
+    if (blocked) return blocked;
+    const task = records.find(row => row.kind === 'task' && row.id === id);
+    if (!task) return taskUnavailable;
+    if (modeChangeActive(task, records)) return pauseToChangeMode;
+    return '';
+  }
+  if (['task.create', 'recovery.investigate', 'automation.save'].includes(kind)) {
     const mode = kind === 'automation.save' ? object(payload.task).mode : payload.mode;
-    if (mode !== undefined) {
+    if (mode === undefined) {
+      if (!supportsAuto(runtime)) return autoUnavailable;
+    } else {
       if (mode !== 'auto' && mode !== 'full_control') return 'Choose Full control or Auto.';
       const blocked = modeBlocker(mode, runtime);
       if (blocked) return blocked;
     }
-    if (kind === 'policy.change') {
-      const task = records.find(row => row.kind === 'task' && row.id === id);
-      if (task && modeChangeActive(task, records)) return pauseToChangeMode;
-    }
+    return '';
   }
-  if (['task.steer', 'task.resume', 'action.propose'].includes(kind)) return taskModeBlocker(records, id, runtime);
-  if (kind === 'action.dispatch' || kind === 'approval.decide' && payload.decision === 'approve') {
+  if (['task.steer', 'task.resume', 'action.propose', 'task.queue.enqueue'].includes(kind)) return taskModeBlocker(records, id, runtime);
+  if (kind === 'task.queue.steer') {
+    const item = records.find(row => row.kind === 'queue_item' && row.id === id);
+    if (!item) return queueItemUnavailable;
+    return taskModeBlocker(records, text(item, 'taskId'), runtime);
+  }
+  if (kind === 'action.dispatch' || (kind === 'approval.decide' && payload.decision !== 'deny')) {
     const action = records.find(row => row.kind === 'action' && row.id === id);
-    if (action) return taskModeBlocker(records, text(action, 'taskId'), runtime);
+    if (!action) return actionUnavailable;
+    return taskModeBlocker(records, text(action, 'taskId'), runtime);
   }
   return '';
 }

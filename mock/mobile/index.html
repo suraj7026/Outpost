@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Outpost — iOS &amp; Android Mobile Mock</title>
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="studio-shell" data-view="both">
+    <header class="studio-bar" aria-label="Prototype controls">
+      <div class="studio-brand">
+        <svg class="outpost-mark" width="22" height="22" viewBox="145 126 222 243" fill="currentColor" aria-hidden="true">
+          <path d="M151 210 199 194V347L151 363Z" />
+          <path d="M232 148 280 132V322L232 338Z" />
+          <path d="M313 234 361 218V296L313 312Z" />
+        </svg>
+        <div class="studio-title-group">
+          <strong>Outpost Mobile</strong>
+          <span>iOS 26 Liquid Glass &amp; Android Material 3 Expressive mock</span>
+        </div>
+      </div>
+
+      <div class="studio-controls">
+        <div class="segmented-bar" role="group" aria-label="Platform view">
+          <button type="button" data-view-btn="both" aria-pressed="true">Side by side</button>
+          <button type="button" data-view-btn="ios" aria-pressed="false">iOS</button>
+          <button type="button" data-view-btn="android" aria-pressed="false">Android</button>
+        </div>
+
+        <button type="button" class="studio-pill-btn" id="sync-toggle" aria-pressed="true" title="Mirror navigation between both phones">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+            <path d="M3 3v5h5"/>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+            <path d="M16 16h5v5"/>
+          </svg>
+          <span>Synced</span>
+        </button>
+
+        <div class="segmented-bar" role="group" aria-label="Color theme">
+          <button type="button" data-theme-btn="system" aria-pressed="true" id="theme-btn-system">Auto</button>
+          <button type="button" data-theme-btn="light" aria-pressed="false">Light</button>
+          <button type="button" data-theme-btn="dark" aria-pressed="false">Dark</button>
+        </div>
+      </div>
+    </header>
+
+    <nav class="screen-jump-bar" aria-label="Jump to screen">
+      <span class="jump-label">Screens</span>
+      <div class="jump-pills" id="screen-jump-pills">
+        <button type="button" data-jump="new-task" aria-pressed="false">New task</button>
+        <button type="button" data-jump="chats" aria-pressed="true">All chats</button>
+        <button type="button" data-jump="chat-approval" aria-pressed="false">Chat &amp; approvals</button>
+        <button type="button" data-jump="chat-report" aria-pressed="false">Chat report</button>
+        <button type="button" data-jump="machines" aria-pressed="false">Machines</button>
+        <button type="button" data-jump="machine-detail" aria-pressed="false">Server settings</button>
+        <button type="button" data-jump="library" aria-pressed="false">Library</button>
+        <button type="button" data-jump="automations" aria-pressed="false">Automations</button>
+        <button type="button" data-jump="memory" aria-pressed="false">Memory</button>
+        <button type="button" data-jump="settings" aria-pressed="false">Settings</button>
+      </div>
+      <span class="preview-chip">Sample data · Offline</span>
+    </nav>
+
+    <main class="stage" id="device-stage">
+      <!-- iOS Device Column -->
+      <section class="device-column" data-platform-col="ios" aria-label="iOS prototype">
+        <div class="device-meta">
+          <div class="device-meta-left">
+            <span class="platform-badge">iOS</span>
+            <span class="device-spec">iPhone 16 Pro · Liquid Glass</span>
+          </div>
+          <span class="device-hint">Floating glass capsule · Detached orb · Glass sheets</span>
+        </div>
+
+        <div class="device-bezel bezel-ios">
+          <div class="phone-screen phone-ios" id="phone-ios" data-platform="ios">
+            <!-- iOS Status Bar -->
+            <div class="status-bar status-ios" aria-hidden="true">
+              <span class="status-time">9:41</span>
+              <div class="dynamic-island">
+                <span class="island-camera"></span>
+              </div>
+              <div class="status-icons">
+                <svg width="16" height="11" viewBox="0 0 18 12" fill="currentColor">
+                  <rect x="0" y="7" width="3" height="5" rx="1"/>
+                  <rect x="5" y="5" width="3" height="7" rx="1"/>
+                  <rect x="10" y="2.5" width="3" height="9.5" rx="1"/>
+                  <rect x="15" y="0" width="3" height="12" rx="1"/>
+                </svg>
+                <svg width="15" height="11" viewBox="0 0 16 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                  <path d="M1.5 4.2a9.5 9.5 0 0 1 13 0"/>
+                  <path d="M4.2 7.2a5.5 5.5 0 0 1 7.6 0"/>
+                  <circle cx="8" cy="10.2" r="1.1" fill="currentColor" stroke="none"/>
+                </svg>
+                <span class="ios-battery"><span></span></span>
+              </div>
+            </div>
+
+            <!-- Interactive App Root for iOS -->
+            <div class="app-root" id="app-ios"></div>
+
+            <!-- iOS Home Indicator -->
+            <div class="home-indicator-wrap" aria-hidden="true">
+              <span class="home-indicator-ios"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Android Device Column -->
+      <section class="device-column" data-platform-col="android" aria-label="Android prototype">
+        <div class="device-meta">
+          <div class="device-meta-left">
+            <span class="platform-badge">Android</span>
+            <span class="device-spec">Pixel 9 Pro · Material 3 Expressive</span>
+          </div>
+          <span class="device-hint">Floating pill bar · Shape morph · Expressive FAB</span>
+        </div>
+
+        <div class="device-bezel bezel-android">
+          <div class="phone-screen phone-android" id="phone-android" data-platform="android">
+            <!-- Android Status Bar -->
+            <div class="status-bar status-android" aria-hidden="true">
+              <span class="status-time">9:41</span>
+              <span class="punch-hole"></span>
+              <div class="status-icons">
+                <span class="android-net">5G</span>
+                <svg width="14" height="11" viewBox="0 0 16 12" fill="currentColor">
+                  <path d="M1 11L13 1v10H1z"/>
+                </svg>
+                <svg width="14" height="11" viewBox="0 0 16 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                  <path d="M1.5 4.2a9.5 9.5 0 0 1 13 0"/>
+                  <path d="M4.2 7.2a5.5 5.5 0 0 1 7.6 0"/>
+                  <circle cx="8" cy="10.2" r="1.1" fill="currentColor" stroke="none"/>
+                </svg>
+                <span class="android-battery"><span></span></span>
+              </div>
+            </div>
+
+            <!-- Interactive App Root for Android -->
+            <div class="app-root" id="app-android"></div>
+
+            <!-- Android Gesture Pill -->
+            <div class="home-indicator-wrap" aria-hidden="true">
+              <span class="home-indicator-android"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Modal Dialogs (Accessible top-layer overlays shared by both devices) -->
+
+  <!-- 1. Exact-Action Review Dialog -->
+  <dialog class="sheet-dialog" id="dialog-action-review" closedby="any" aria-labelledby="review-dialog-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <h2 id="review-dialog-title">Review the exact action</h2>
+      <button type="button" class="sheet-close-btn" data-close-dialog aria-label="Close">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body" id="review-dialog-body"></div>
+    <form method="dialog" class="sheet-footer" id="review-dialog-footer"></form>
+  </dialog>
+
+  <!-- 2. Control Mode Picker Dialog -->
+  <dialog class="sheet-dialog" id="dialog-control-mode" closedby="any" aria-labelledby="mode-dialog-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <h2 id="mode-dialog-title">Control mode</h2>
+      <button type="button" class="sheet-close-btn" data-close-dialog aria-label="Close">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body" id="mode-dialog-body"></div>
+  </dialog>
+
+  <!-- 3. Model Picker Dialog -->
+  <dialog class="sheet-dialog" id="dialog-model-picker" closedby="any" aria-labelledby="model-dialog-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <h2 id="model-dialog-title">Model</h2>
+      <button type="button" class="sheet-close-btn" data-close-dialog aria-label="Close">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body" id="model-dialog-body"></div>
+  </dialog>
+
+  <!-- 4. New Schedule Dialog -->
+  <dialog class="sheet-dialog" id="dialog-new-schedule" closedby="any" aria-labelledby="schedule-dialog-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <h2 id="schedule-dialog-title">New schedule</h2>
+      <button type="button" class="sheet-close-btn" data-close-dialog aria-label="Close">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <form class="sheet-form" id="new-schedule-form">
+      <div class="sheet-body">
+        <label class="field-group">
+          <span>Server</span>
+          <select name="serverId" id="schedule-server-select">
+            <option value="outpost-1">Outpost 1</option>
+            <option value="outpost-2">Outpost 2</option>
+          </select>
+        </label>
+        <label class="field-group">
+          <span>Schedule title</span>
+          <input type="text" name="title" placeholder="e.g. Nightly service health check" required>
+        </label>
+        <label class="field-group">
+          <span>Instructions</span>
+          <textarea name="instructions" rows="3" placeholder="Check systemd units, disk usage, and report anomalies." required></textarea>
+        </label>
+        <div class="field-row-2">
+          <label class="field-group">
+            <span>Timing</span>
+            <select name="timing">
+              <option value="Every 6 hours">Every 6 hours</option>
+              <option value="Every 24 hours">Every 24 hours</option>
+              <option value="Every 30 minutes">Every 30 minutes</option>
+              <option value="One-time · Tonight 23:00">One-time · Tonight 23:00</option>
+            </select>
+          </label>
+          <label class="field-group">
+            <span>Control mode</span>
+            <select name="mode">
+              <option value="full_control">Full control</option>
+              <option value="auto">Auto</option>
+            </select>
+          </label>
+        </div>
+        <p class="dialog-note">Fixed intervals use elapsed time, not a calendar: daylight-saving changes can shift the local hour.</p>
+      </div>
+      <div class="sheet-footer">
+        <button type="button" class="btn-secondary" data-close-dialog autofocus>Cancel</button>
+        <button type="submit" class="btn-primary">Save schedule</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 5. New Shared / Server Note Dialog -->
+  <dialog class="sheet-dialog" id="dialog-new-note" closedby="any" aria-labelledby="note-dialog-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <h2 id="note-dialog-title">New shared note</h2>
+      <button type="button" class="sheet-close-btn" data-close-dialog aria-label="Close">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <form class="sheet-form" id="new-note-form">
+      <div class="sheet-body">
+        <label class="field-group">
+          <span>Scope</span>
+          <select name="scope" id="note-scope-select">
+            <option value="shared">All verified servers (Shared Memory)</option>
+            <option value="outpost-1">Outpost 1 only</option>
+            <option value="outpost-2">Outpost 2 only</option>
+          </select>
+        </label>
+        <label class="field-group">
+          <span>Note</span>
+          <textarea name="text" rows="4" placeholder="Write a persistent operational preference or constraint…" required></textarea>
+        </label>
+        <p class="dialog-note">Notes are immutable once saved. To change one later, forget it and save a replacement.</p>
+      </div>
+      <div class="sheet-footer">
+        <button type="button" class="btn-secondary" data-close-dialog autofocus>Cancel</button>
+        <button type="submit" class="btn-primary">Save note</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 6. Mobile Terminal Sheet Dialog -->
+  <dialog class="sheet-dialog sheet-dialog-tall" id="dialog-terminal" closedby="any" aria-labelledby="terminal-dialog-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <div class="terminal-header-title">
+        <span class="status-dot positive"></span>
+        <h2 id="terminal-dialog-title">Outpost 1 · Terminal</h2>
+      </div>
+      <button type="button" class="sheet-close-btn" data-close-dialog aria-label="Close terminal">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="terminal-viewport" id="terminal-output" aria-live="polite"></div>
+    <div class="terminal-quick-keys" aria-label="Terminal quick commands">
+      <button type="button" data-term-cmd="systemctl status outpost">status</button>
+      <button type="button" data-term-cmd="df -h /">df -h</button>
+      <button type="button" data-term-cmd="tmux ls">tmux ls</button>
+      <button type="button" data-term-cmd="ls -la docs/">ls docs/</button>
+      <button type="button" data-term-cmd="clear">clear</button>
+    </div>
+    <form class="terminal-input-row" id="terminal-form">
+      <span class="term-prompt">outpost$</span>
+      <input type="text" id="terminal-input" autocomplete="off" spellcheck="false" placeholder="Run sample command (e.g. help, uptime)…" aria-label="Terminal command">
+      <button type="submit" class="btn-primary btn-sm">Run</button>
+    </form>
+  </dialog>
+
+  <!-- 7. Artifact Preview Dialog -->
+  <dialog class="sheet-dialog" id="dialog-artifact" closedby="any" aria-labelledby="artifact-dialog-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <h2 id="artifact-dialog-title">Artifact</h2>
+      <button type="button" class="sheet-close-btn" data-close-dialog aria-label="Close">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body" id="artifact-dialog-body"></div>
+    <div class="sheet-footer" id="artifact-dialog-footer"></div>
+  </dialog>
+
+  <!-- 8. Task Workspace Sheet (Files & Changes + Browser, matching desktop WorkspacePanel) -->
+  <dialog class="sheet-dialog sheet-dialog-tall" id="dialog-evidence" closedby="any" aria-labelledby="evidence-dialog-title">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <h2 id="evidence-dialog-title">Workspace</h2>
+      <button type="button" class="sheet-close-btn" data-close-dialog aria-label="Close">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="sheet-body" id="evidence-dialog-body"></div>
+  </dialog>
+
+  <div class="toast-region" id="toast-region" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

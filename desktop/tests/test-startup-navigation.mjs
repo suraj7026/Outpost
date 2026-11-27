@@ -135,6 +135,7 @@ async function scenario(name, options, test) {
           }
           if (command === 'setup_list' || command === 'setup_history_list') return [];
           if (command === 'automatic_updates_status' || command === 'automatic_updates_tick') return { enabled: false, targets: [], activeEnvironmentId: null, servers: [] };
+if (command === 'server_update_status' || command === 'server_update_check') return { environmentId: args?.environmentId ?? null, bundled: { id: "host-aaaaaaaaaaaaaaaaaaaa", size: 1024, sha256: "a".repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: "host-aaaaaaaaaaaaaaaaaaaa", previousRelease: null, state: "idle", stage: "Ready", operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
           const id = command.startsWith('environment_') ? args.environmentId : 'legacy';
           const state = states[id], op = command.replace(/^environment_/, '');
           if (!state) return unexpected(`Unknown fixture owner: ${command} ${id}`);

@@ -7,30 +7,41 @@ import { managementError } from './contracts.js';
 export const ollamaCloudVersion = '0.13.1';
 let configuration: Promise<ProviderConfig> | undefined;
 
+/** Clear the memoized configuration promise (used in tests and recovery). */
+export function resetOllamaCloudConfigurationCache() {
+  configuration = undefined;
+}
+
 /** Load only the reviewed package from this release, never user/project resource declarations. */
 export function ollamaCloudConfiguration(): Promise<ProviderConfig> {
-  configuration ??= (async () => {
-    const manifestPath = fileURLToPath(import.meta.resolve('pi-ollama-cloud/package.json'));
-    const root = dirname(realpathSync(manifestPath));
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-    if (manifest.name !== 'pi-ollama-cloud' || manifest.version !== ollamaCloudVersion)
-      throw managementError('ollama_package_version_mismatch');
-    const loader = new DefaultResourceLoader({ cwd: root, agentDir: root,
-      settingsManager: SettingsManager.inMemory({}), additionalExtensionPaths: [join(root, 'index.ts')],
-      noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
-    await loader.reload();
-    const loaded = loader.getExtensions();
-    const registrations = loaded.runtime.pendingProviderRegistrations;
-    if (loaded.errors.length || loaded.extensions.length !== 1 || registrations.length !== 1 ||
-        registrations[0]?.name !== 'ollama-cloud' || loaded.runtime.pendingNativeProviderRegistrations.length ||
-        loaded.runtime.pendingVirtualModelRegistrations.length)
-      throw managementError('ollama_package_registration_invalid');
-    const config = registrations[0].config;
-    if (config.baseUrl !== 'https://ollama.com/v1' || config.api !== 'openai-completions' || !config.refreshModels)
-      throw managementError('ollama_package_registration_invalid');
-    // Provider-only integration: package session hooks/tools never run outside the coordinator gate.
-    return { ...config, name: 'Ollama' };
-  })();
+  if (!configuration) {
+    const pending = (async () => {
+      const manifestPath = fileURLToPath(import.meta.resolve('pi-ollama-cloud/package.json'));
+      const root = dirname(realpathSync(manifestPath));
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      if (manifest.name !== 'pi-ollama-cloud' || manifest.version !== ollamaCloudVersion)
+        throw managementError('ollama_package_version_mismatch');
+      const loader = new DefaultResourceLoader({ cwd: root, agentDir: root,
+        settingsManager: SettingsManager.inMemory({}), additionalExtensionPaths: [join(root, 'index.ts')],
+        noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
+      await loader.reload();
+      const loaded = loader.getExtensions();
+      const registrations = loaded.runtime.pendingProviderRegistrations;
+      if (loaded.errors.length || loaded.extensions.length !== 1 || registrations.length !== 1 ||
+          registrations[0]?.name !== 'ollama-cloud' || loaded.runtime.pendingNativeProviderRegistrations.length ||
+          loaded.runtime.pendingVirtualModelRegistrations.length)
+        throw managementError('ollama_package_registration_invalid');
+      const config = registrations[0].config;
+      if (config.baseUrl !== 'https://ollama.com/v1' || config.api !== 'openai-completions' || !config.refreshModels)
+        throw managementError('ollama_package_registration_invalid');
+      // Provider-only integration: package session hooks/tools never run outside the coordinator gate.
+      return { ...config, name: 'Ollama' };
+    })();
+    configuration = pending;
+    void pending.catch(() => {
+      if (configuration === pending) configuration = undefined;
+    });
+  }
   return configuration;
 }
 

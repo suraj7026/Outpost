@@ -12,7 +12,7 @@ import { Coordinator } from '../gateway/coordinator.js';
 import { InferenceConfiguration } from '../models/inference.js';
 import { PiRuntime } from './runtime.js';
 import { AgentSession, VERSION } from '@earendil-works/pi-coding-agent';
-import { SessionWorkJournal } from '../pi-management/session-background.js';
+import { SessionBackground, SessionWorkJournal } from '../pi-management/session-background.js';
 
 // This fixture uses the real package, child SDK, provider transport, and native tools.
 // Environment changes are confined to this test-file process, never the application.
@@ -228,5 +228,56 @@ for (const background of [false, true]) test(`native upstream subagent ${backgro
     await new Promise<void>(resolve => server.close(() => resolve())); db.close();
     rmSync(join(agents,'native-fixture.md'),{ force: true }); rmSync(root,{ recursive: true,force: true });
     assertUnprovisioned();
+  }
+});
+
+test('Section 9: PiRuntime.abort uses Promise.allSettled so background.cancel still finishes if session.abort rejects', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-pi-abort-settled-')), db = new Ledger(join(root, 'ledger.sqlite'));
+  let releaseUpstream!: () => void;
+  const heldUpstream = new Promise<void>(resolve => { releaseUpstream = resolve; });
+  let requestArrived!: () => void;
+  const arrived = new Promise<void>(resolve => { requestArrived = resolve; });
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) {}
+    if (req.url === '/api/show') { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ capabilities: ['completion'] })); return; }
+    requestArrived();
+    await heldUpstream;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify({ id: 'ab', object: 'chat.completion.chunk', created: 1, model: 'abort-model', choices: [{ index: 0, delta: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  const inference = InferenceConfiguration.parse({ baseUrl: `http://127.0.0.1:${address.port}/v1`, model: 'abort-model', vision: false });
+  const coordinator = new Coordinator(db, root, { inference });
+  const task = coordinator.tasks.create(id(), { goal: 'Abort settled test', profile: 'code', mode: 'full_control', model: inference.model });
+  const runtime = new PiRuntime(db, coordinator.gate(task.id), join(root, 'pi'), coordinator.live);
+  let cancelFinished = false;
+  const origAbort = AgentSession.prototype.abort;
+  const origCancel = SessionBackground.prototype.cancel;
+  const abortMock = t.mock.method(AgentSession.prototype, 'abort', async function(this: AgentSession) {
+    void origAbort.call(this).catch(() => {});
+    throw new Error('direct session abort failed first');
+  });
+  const cancelMock = t.mock.method(SessionBackground.prototype, 'cancel', async function(this: SessionBackground, timeoutMs?: number) {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    cancelFinished = true;
+    return origCancel.call(this, timeoutMs);
+  });
+  try {
+    const running = runtime.run(task.id, join(root, 'workspaces', task.id), task.data.goal, 'fixture-key', undefined, inference);
+    void running.catch(() => {});
+    await arrived;
+    await assert.rejects(runtime.abort(task.id), /direct session abort failed first/);
+    assert.equal(cancelFinished, true, 'background.cancel must still finish even when session.abort rejects');
+    releaseUpstream();
+    await running.catch(() => {});
+  } finally {
+    abortMock.mock.restore();
+    cancelMock.mock.restore();
+    releaseUpstream();
+    coordinator.live.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

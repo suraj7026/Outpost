@@ -25,28 +25,50 @@ export interface ConnectionInfo {
   pending: boolean;
   pendingError?: string | null;
   nativeSidebar: boolean;
-  lifecycle?: { state: "connecting" | "connected" | "retrying" | "paused" | "needs_attention"; error: string | null } | null;
+  legacyUpdateOnly?: boolean;
+  lifecycle?: { state: "connecting" | "connected" | "retrying" | "paused" | "needs_attention" | "update_required"; error: string | null } | null;
 }
 export interface RuntimeInfo {
   controlModes?: string[];
   autoPolicyVersion?: number;
   sharedMemory?: boolean;
+  messageQueue?: boolean;
+  steerAndRestart?: boolean;
   piManagement?: boolean;
   defaultTaskMode?: 'auto' | 'full_control';
   configured: boolean;
   model: string | null;
   hostAdministration: boolean;
-  browserEngine?: 'camoufox' | null;
+  browserEngine?: 'chrome-x11' | null;
   browserDirect?: boolean;
   browserTakeover?: boolean;
+  browserVnc?: boolean;
+  openBrowsers?: number;
+  browserControlEpoch?: string | null;
   unrestrictedCommands: boolean;
 }
 export interface ModelCatalogue {
   models: string[];
   defaultModel: string;
 }
+export function isServerRecord(value: unknown): value is ServerRecord {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.id === "string" &&
+    record.id.length > 0 &&
+    typeof record.kind === "string" &&
+    record.kind.length > 0 &&
+    typeof record.revision === "number" &&
+    Number.isFinite(record.revision) &&
+    typeof record.updatedAt === "string" &&
+    record.data !== null &&
+    typeof record.data === "object" &&
+    !Array.isArray(record.data)
+  );
+}
 export const text = (record: ServerRecord, key: string) =>
-  typeof record.data[key] === "string" ? (record.data[key] as string) : "";
+  typeof record?.data?.[key] === "string" ? (record.data[key] as string) : "";
 export const title = (record: ServerRecord) => {
   const line =
     text(record, "goal").split("\n")[0] ||
@@ -62,7 +84,7 @@ export const object = (value: Json | undefined): Record<string, Json> =>
     : {};
 export const actionNeedsReview = (record: ServerRecord) => {
   const state = text(record, "state");
-  const result = object(record.data.result);
+  const result = object(record?.data?.result);
   return state === "unknown" || state === "failed" ||
     (typeof result.exitCode === "number" && result.exitCode !== 0) ||
     result.agent_reported_success === false;

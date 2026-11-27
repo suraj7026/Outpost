@@ -13,6 +13,17 @@ export async function settingsTestAssets() {
     bundle: true, write: false, format: 'esm', platform: 'browser', jsx: 'automatic',
     define: { 'process.env.NODE_ENV': '"test"' },
     loader: { '.woff2': 'file', '.woff': 'file', '.ttf': 'file', '.svg': 'dataurl', '.png': 'file' },
+    plugins: [{
+      name: 'a2ui-sample',
+      setup(build) {
+        build.onResolve({ filter: /^virtual:a2ui-sample$/ }, () => ({ path: 'virtual:a2ui-sample', namespace: 'a2ui-sample' }));
+        build.onLoad({ filter: /.*/, namespace: 'a2ui-sample' }, async () => {
+          const { compileSample, sampleExpress } = await import('./src/a2ui/compile.mjs');
+          const { messages } = compileSample();
+          return { contents: `export const messages = ${JSON.stringify(messages)};\nexport const express = ${JSON.stringify(sampleExpress)};\n`, loader: 'js' };
+        });
+      },
+    }],
   });
   const assets = new Map(result.outputFiles.map(file => [`/${relative(output, file.path)}`, file.contents]));
   assets.set('/index.html', Buffer.from(readFileSync(resolve(root, 'index.html'), 'utf8').replace('<script type="module" src="/src/main.tsx"></script>', '<link rel="stylesheet" href="/main.css"><script type="module" src="/main.js"></script>')));

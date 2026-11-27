@@ -87,3 +87,35 @@ test('calling the qualifier leaves parent environment and fetch untouched', { ti
   assert.ok(Object.keys(process.env).length === Object.keys(env).length && Object.entries(env).every(([key, value]) => process.env[key] === value), 'Parent environment must remain unchanged');
   assert.equal(globalThis.fetch, fetch);
 });
+
+test('invoking qualify-runtime through an explicit symlink never fails open on broken fixtures', { timeout: 120000 }, t => {
+  const directory = mkdtempSync(join(tmpdir(), 'outpost-symlink-qualification-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const release = join(directory, 'releases/host-11111111111111111111');
+  mkdirSync(join(release, 'server/environment'), { recursive: true });
+  mkdirSync(join(release, 'server/core'), { recursive: true });
+  cpSync(join(project, 'server/core/contracts.ts'), join(release, 'server/core/contracts.ts'));
+  cpSync(join(project, 'server/pi-management'), join(release, 'server/pi-management'), { recursive: true });
+  cpSync(join(project, 'server/environment/qualify-runtime.ts'), join(release, 'server/environment/qualify-runtime.ts'));
+  symlinkSync(join(project, 'node_modules'), join(release, 'node_modules'));
+  const currentLink = join(directory, 'current');
+  symlinkSync(release, currentLink);
+  const manifest = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
+
+  const runViaSymlink = (dependencies: Record<string, string>) => {
+    writeFileSync(join(release, 'package.json'), JSON.stringify({ type: 'module', dependencies }));
+    return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), join(currentLink, 'server/environment/qualify-runtime.ts')], {
+      cwd: directory, encoding: 'utf8', timeout: 40000,
+      env: { ...process.env, HOME: directory, TMPDIR: directory, PI_TELEMETRY: '0', PI_SKIP_VERSION_CHECK: '1', JITI_FS_CACHE: 'false', TSX_DISABLE_CACHE: '1' },
+    });
+  };
+
+  const broken = runViaSymlink({ ...manifest.dependencies, 'pi-subagents': '0.0.0' });
+  assert.ifError(broken.error);
+  assert.equal(broken.status, 1, 'Broken fixture invoked via symlink must fail with exit code 1');
+  assert.match(broken.stderr, /Managed runtime qualification failed/);
+
+  const valid = runViaSymlink(manifest.dependencies);
+  assert.ifError(valid.error);
+  assert.equal(valid.status, 0, valid.stderr);
+});

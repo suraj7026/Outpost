@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Outpost — Metro mock</title>
+  <link rel="stylesheet" href="metro.css?v=6">
+</head>
+<body>
+  <div class="stage">
+    <nav class="rail" aria-label="Pinned">
+      <button class="rail-logo" type="button" id="logo" aria-label="Outpost, back to Start">
+        <svg width="20" height="22" viewBox="145 126 222 243" fill="currentColor" aria-hidden="true">
+          <path d="M151 210 199 194V347L151 363Z"/>
+          <path d="M232 148 280 132V322L232 338Z"/>
+          <path d="M313 234 361 218V296L313 312Z"/>
+        </svg>
+      </button>
+      <div class="rail-apps" id="rail-apps"></div>
+      <div class="rail-foot">
+        <button class="rail-btn" type="button" data-open="settings" aria-label="Settings">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3.5v2.2M12 18.3V20.5M3.5 12h2.2M18.3 12H20.5M5.8 5.8l1.6 1.6M16.6 16.6l1.6 1.6M18.2 5.8l-1.6 1.6M7.4 16.6l-1.6 1.6"/></svg>
+        </button>
+        <button class="rail-btn" type="button" id="power" aria-label="Power">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 3.5V12"/><path d="M7.2 6.2a7 7 0 1 0 9.6 0"/></svg>
+        </button>
+      </div>
+    </nav>
+    <main class="canvas">
+      <div class="pano" id="pano">
+        <p class="sky" id="sky">outpost</p>
+        <div class="pano-track" id="track"></div>
+      </div>
+      <p class="empty" id="empty" hidden>No tiles match that search.</p>
+    </main>
+  </div>
+  <div id="shell" hidden>
+    <div class="shell-scale" id="shell-scale"><div class="sheet" id="sheet"></div></div>
+  </div>
+  <button id="back" type="button" aria-label="Back">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M19 12H5M5 12l6-6M5 12l6 6"/></svg>
+  </button>
+  <div id="overlay" hidden>
+    <div class="scrim" id="scrim"></div>
+    <div class="overlay-card" id="overlay-card" role="dialog" aria-modal="true"></div>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="metro.js"></script>
+</body>
+</html>

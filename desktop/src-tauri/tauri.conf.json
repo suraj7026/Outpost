@@ -27,14 +27,14 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-src 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src ipc: http://ipc.localhost ws://127.0.0.1:* ws://localhost:*; object-src 'none'; base-uri 'self'; frame-src 'none'"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["app"],
     "category": "DeveloperTool",
-    "resources": { "resources/host-release.tar.gz": "host-release.tar.gz", "resources/host-release.json": "host-release.json", "resources/pi-release.tar.gz": "pi-release.tar.gz", "resources/pi-release.json": "pi-release.json" },
+    "resources": { "resources/host-release.tar.gz": "host-release.tar.gz", "resources/host-release.json": "host-release.json" },
     "icon": ["icons/icon.icns", "icons/icon.png"],
     "shortDescription": "Your private agent workspace",
     "macOS": { "minimumSystemVersion": "14.0" }

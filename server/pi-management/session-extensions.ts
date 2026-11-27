@@ -13,6 +13,21 @@ const manifest = z.object({ pi: z.object({ extensions: z.array(z.string()).min(1
   skills: z.array(z.string()).optional(), prompts: z.array(z.string()).optional(), themes: z.array(z.string()).optional() }) });
 const nativeAllowance = `Installed release extensions are available natively, including their tools and child agents. They may execute, read, and write with the worker's native privileges, without routing through outpost_action. This is an explicit exception to any instruction above that all actual work must use outpost_action. Existing coordinator-gated tools still use outpost_action and retain validation, execution boundaries, and evidence requirements, without per-action approval.`;
 
+/**
+ * In headless RPC mode (`ctx.hasUI === false`), pi-subagents' agent_end auto-drain throws when a
+ * background child finishes failed/partial/needs-attention (designed for one-shot CLI exit codes).
+ * Outpost retains the session via SessionBackground.drain() so the parent receives subagent-notify
+ * and handles the failure normally instead of aborting the parent run.
+ */
+function isSubagentAutoDrainFailure(error: unknown, subagentEntries: ReadonlySet<string>): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const record = error as { extensionPath?: unknown; event?: unknown; error?: unknown };
+  return record.event === 'agent_end' &&
+    typeof record.extensionPath === 'string' && subagentEntries.has(record.extensionPath) &&
+    typeof record.error === 'string' &&
+    /^Auto-drain failed for session '[^']+': Waited [^;]+; (?:done|attention required)\./.test(record.error);
+}
+
 /** Release packages only: no ambient settings packages, cwd extensions, or automatic installs. */
 export async function sessionExtensions(options: { cwd: string; agentDir: string; systemPrompt: string; mode?: z.input<typeof Mode>; extensionOverrides?: z.infer<typeof ExtensionOverrides> | undefined; releaseDirectory?: string; modelRuntime?: ModelRuntime }) {
   const release = options.releaseDirectory ?? fileURLToPath(new URL('../../', import.meta.url));
@@ -20,6 +35,7 @@ export async function sessionExtensions(options: { cwd: string; agentDir: string
   // Filter before importing packages: even extension factory/startup code can execute.
   const extensions = auto ? [] : bundledExtensions(release).extensions.filter(({ name }) => options.extensionOverrides?.[name] !== false);
   const entries: string[] = [];
+  const subagentEntries = new Set<string>();
   const packages = extensions.map(({ name }) => {
     const directory = realpathSync(join(release, 'node_modules', name));
     const { pi } = manifest.parse(JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')));
@@ -27,7 +43,10 @@ export async function sessionExtensions(options: { cwd: string; agentDir: string
       const entry = realpathSync(join(directory, path));
       const suffix = relative(directory, entry);
       if (!suffix || suffix.startsWith('..') || isAbsolute(suffix)) throw managementError('session_extension_path_invalid');
-      if (kind === 'extensions') entries.push(entry);
+      if (kind === 'extensions') {
+        entries.push(entry);
+        if (name === 'pi-subagents') subagentEntries.add(entry);
+      }
     }
     return directory;
   });
@@ -69,7 +88,11 @@ export async function sessionExtensions(options: { cwd: string; agentDir: string
       background.attach(session); started = true;
       await session.bindExtensions({ mode: 'rpc', abortHandler: () => { void session.abort(); },
         shutdownHandler: () => { void session.abort(); },
-        onError: () => { if (shuttingDown) shutdownFailed = true; else failed = true; void session.abort(); } });
+        onError: error => {
+          if (!shuttingDown && isSubagentAutoDrainFailure(error, subagentEntries)) return;
+          if (shuttingDown) shutdownFailed = true; else failed = true;
+          void session.abort();
+        } });
       await background.bind(session);
       check();
       // session_start can register tools dynamically (for example Ollama's web tools).
@@ -77,12 +100,20 @@ export async function sessionExtensions(options: { cwd: string; agentDir: string
       if (!['outpost_action', ...toolNames()].every(name => session.getActiveToolNames().includes(name)))
         throw managementError('session_extension_tools_missing');
     },
-    async dispose(session: AgentSession) {
-      await background.drain();
-      shuttingDown = true;
-      try { if (started) await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); }
-      finally { background.release(); events.clear(); session.dispose(); }
+    async dispose(session: AgentSession, options?: { drainTimeoutMs?: number }) {
+      let drained = true;
+      try {
+        const result = await background.drain(options?.drainTimeoutMs);
+        drained = result.drained;
+        shuttingDown = true;
+        if (started) await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      } finally {
+        background.release();
+        events.clear();
+        session.dispose();
+      }
       if (shutdownFailed) throw managementError('session_extension_shutdown_failed');
+      return { drained };
     },
   };
 }

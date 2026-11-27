@@ -1,8 +1,8 @@
 import { createServer } from 'node:http';
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export function executorConfiguration(env) {
   const mode = env.OUTPOST_HOST_MODE ?? 'namespace';
@@ -81,7 +81,7 @@ server.requestTimeout = 15000;
 return server;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const configuration = executorConfiguration(process.env);
   if (configuration.mode === 'native' && process.getuid?.() !== 0) throw new Error('Native host executor must run as root');
   createHostExecutor(configuration).listen(configuration.port, configuration.address);

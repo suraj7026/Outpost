@@ -114,7 +114,7 @@ fn recovery_directory_barriers_precede_pairing_and_failures_stop_dispatch() {
         drop(_hook);
         fs::remove_dir_all(dir).unwrap();
 
-        // Root mkdir succeeded but its parent barrier failed: initialized directory is never silently replaced.
+        // Recover an empty first-launch directory after a failed parent barrier.
         let dir = directory();
         let fail = dir.clone();
         let guard = hook(move |path| {
@@ -126,6 +126,10 @@ fn recovery_directory_barriers_precede_pairing_and_failures_stop_dispatch() {
         });
         assert!(Registry::new(dir.clone(), Arc::new(tokio::sync::Mutex::new(()))).is_err());
         drop(guard);
+        Registry::new(dir.clone(), Arc::new(tokio::sync::Mutex::new(()))).unwrap();
+        let root = dir.join("environments");
+        fs::remove_file(root.join("registry.json")).unwrap();
+        fs::create_dir(root.join(A)).unwrap();
         assert!(Registry::new(dir.clone(), Arc::new(tokio::sync::Mutex::new(()))).is_err());
         fs::remove_dir_all(dir).unwrap();
 
@@ -494,9 +498,14 @@ fn controlled_streams_protocol(
                     .unwrap();
                 let sig =
                     ed25519_dalek::Signature::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+                let mut request_line = headers.split_ascii_whitespace();
+                let method = request_line.next().unwrap();
+                let path = request_line.next().unwrap();
+                assert_eq!(method, "POST");
+                let signed = http_request_signing_payload(method, path, &body);
                 SigningKey::from_bytes(&[7; 32])
                     .verifying_key()
-                    .verify_strict(&body, &sig)
+                    .verify_strict(&signed, &sig)
                     .unwrap();
                 let value: Value = serde_json::from_slice(&body).unwrap();
                 if legacy {

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { id } from '../core/contracts.js';
+import { httpRequestSigningPayload } from '../environment/contracts.js';
 import { Ledger } from '../core/ledger.js';
 import { Coordinator } from './coordinator.js';
 import { httpServer, ReplayCache, REPLAY_WINDOW_MS } from './http.js';
@@ -43,9 +44,10 @@ async function fixture(t: test.TestContext, version: 1 | 2) {
       ...(version === 2 ? { protocolVersion: 2, environmentId: coordinator.environment.environmentId } : {}),
       deviceId: owner.deviceId, issuedAt, type, payload,
     }));
-    const headers = { 'x-outpost-signature': sign(null, body, owner.privateKey).toString('base64') };
+    const fullPath = `/v${version}/${route}`;
+    const headers = { 'x-outpost-signature': sign(null, httpRequestSigningPayload('POST', fullPath, body), owner.privateKey).toString('base64') };
     return async () => {
-      const response = await fetch(`http://127.0.0.1:${address.port}/v${version}/${route}`, { method: 'POST', headers, body });
+      const response = await fetch(`http://127.0.0.1:${address.port}${fullPath}`, { method: 'POST', headers, body });
       return { status: response.status, body: await response.json() };
     };
   };
@@ -79,10 +81,10 @@ for (const version of [1, 2] as const) {
     const browser = t.mock.method(coordinator.browserControl, 'request', async () => ({ accepted: true }));
     const agent = t.mock.method(coordinator, 'agentRequest', async () => ({ accepted: true }));
     for (const [route, handler] of [['browser', browser], ['agent', agent]] as const) {
-      const expired = signedRequest(route, 'fixture', {}, Date.now() - REPLAY_WINDOW_MS);
+      const expired = signedRequest(route, route, {}, Date.now() - REPLAY_WINDOW_MS);
       assert.deepEqual(await expired(), { status: 409, body: { error: 'expired_request', message: 'expired_request' } });
       assert.equal(handler.mock.callCount(), 0);
-      const send = signedRequest(route, 'fixture', { requestId: id() });
+      const send = signedRequest(route, route, { requestId: id() });
       assert.deepEqual(await send(), { status: 200, body: { accepted: true } });
       assert.deepEqual(await send(), { status: 409, body: { error: 'replayed_request', message: 'replayed_request' } });
       assert.equal(handler.mock.callCount(), 1);

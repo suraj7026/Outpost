@@ -81,8 +81,7 @@
 .main-shell > .workspace-view .artifact-context { margin: 5px 0 0 30px; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .main-shell > .workspace-view .library-open-chat { min-height: 36px; padding: 7px 12px; border: 0; border-radius: 8px; background: var(--raised); font-size: 13px; gap: 6px; flex: none; }
 .main-shell > .workspace-view .library-open-chat svg { width: 14px; height: 14px; }
-.task-workspace-heading > h1 { flex: 1; }
-.task-workspace-heading .task-attention-indicator { display: inline-flex; align-items: center; gap: 6px; max-width: 50%; min-height: 30px; padding: 5px 10px; border: 0; border-radius: 8px; background: color-mix(in srgb,var(--warning) 9%,var(--surface)); color: var(--warning); font-size: 12px; flex: none; }
+.task-workspace-heading .task-attention-indicator { display: inline-flex; align-items: center; gap: 6px; max-width: min(320px, calc(100vw - 96px)); min-height: 30px; padding: 5px 10px; border: 0; border-radius: 8px; background: color-mix(in srgb,var(--warning) 9%,var(--surface)); color: var(--warning); font-size: 12px; flex: none; }
 .task-workspace-heading .task-attention-indicator > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-workspace-heading .task-attention-indicator > svg { flex: none; }
 .task-workspace-heading .task-attention-indicator[data-cached="true"] { color: var(--muted); background: var(--raised); }

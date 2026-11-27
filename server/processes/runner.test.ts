@@ -42,3 +42,38 @@ test('runner records exit, excludes inherited secrets, bounds output and kills t
   const large = await execute([process.execPath,'-e','console.log("x".repeat(100000))'],process.cwd(),signal,10000,1000);
   assert.equal(large.outputLimitReached,true); assert.equal(Buffer.byteLength(large.stdout),1000);
 });
+
+test('runner resolves promptly when a subprocess spawns a detached grandchild holding stdout open and decodes split UTF-8 cleanly', async () => {
+  const signal = new AbortController().signal;
+  // 1) Background grandchild holding stdout open must not hang runner for 60s.
+  const start = Date.now();
+  const grandchildScript = `
+    const { spawn } = require('node:child_process');
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: ['ignore', process.stdout, process.stderr] });
+    child.unref();
+    process.stdout.write('parent-done\\n');
+    process.exit(0);
+  `;
+  const bg = await execute([process.execPath, '-e', grandchildScript], process.cwd(), signal, 5000);
+  const elapsed = Date.now() - start;
+  assert.equal(bg.exitCode, 0);
+  assert.equal(bg.timedOut, false);
+  assert.match(bg.stdout, /parent-done/);
+  assert.ok(elapsed < 3000, `Expected prompt resolution with detached grandchild, took ${elapsed}ms`);
+
+  // 2) Multi-byte UTF-8 sequence split across separate writes must not produce replacement characters.
+  const splitUtf8Script = `
+    const bytes = Buffer.from('🚀秘密é', 'utf8');
+    let i = 0;
+    const step = () => {
+      if (i >= bytes.length) return;
+      process.stdout.write(bytes.subarray(i, i + 1));
+      i++;
+      setTimeout(step, 5);
+    };
+    step();
+  `;
+  const utf8 = await execute([process.execPath, '-e', splitUtf8Script], process.cwd(), signal, 5000);
+  assert.equal(utf8.exitCode, 0);
+  assert.equal(utf8.stdout, '🚀秘密é');
+});

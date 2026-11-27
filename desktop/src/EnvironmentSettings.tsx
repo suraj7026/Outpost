@@ -40,7 +40,7 @@ export default function EnvironmentSettings({ registry, connection, label, mutat
           <Button type="submit" disabled={disabled || !rename.trim() || rename.trim() === label}>Save name</Button>
         </form>}
         <SettingRow title="Connection" description={`${connection.info?.endpoint || "No route configured"} · ${connection.lastSync ? `Last synced ${connection.lastSync.toLocaleString()}` : "Not yet synced"}`} icon={<ShieldCheck size={18} />}>
-          <Badge tone={connection.connected ? "success" : "warning"}>{connection.connected ? "Connected" : connection.info?.lifecycle?.state === "paused" ? "Paused" : "Offline"}</Badge>
+          <Badge tone={connection.connected ? "success" : "warning"}>{connection.connected ? "Connected" : connection.updateRequired ? "Update required" : connection.info?.lifecycle?.state === "paused" ? "Paused" : "Offline"}</Badge>
         </SettingRow>
         <SettingRow title="Data stays on your server" description="Tasks, history, provider credentials and runtime configuration live on this server." />
         {!connection.connected && <p className="settings-safety-note" role="status">Offline · cached history is stale and read-only.</p>}

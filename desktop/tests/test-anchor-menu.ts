@@ -16,6 +16,7 @@ const entry = `
   import '../src/composer-refinement.css';
   import '../src/focus.css';
   import '../src/neutral-theme.css';
+  import '../src/message-queue.css';
 
   function Harness() {
     const [owner, setOwner] = useState('one');
@@ -86,7 +87,26 @@ for (const engine of [chromium, webkit]) test(`dropdown interaction in App's foc
     const menu = (name: string) => page.getByRole('dialog', { name, exact: true });
 
     await page.getByRole('button', { name: 'Outpost 1', exact: true }).click();
-    await menu('Choose Outpost').getByRole('option', { name: /Outpost 2/ }).locator('strong').click();
+    const outpostMenu = menu('Choose Outpost');
+    const secondOutpost = outpostMenu.getByRole('option', { name: /Outpost 2/ });
+    const stacking = await secondOutpost.evaluate(option => {
+      const dialog = option.closest('.anchor-menu')!;
+      const composer = document.querySelector('.composer')!.getBoundingClientRect();
+      const box = option.getBoundingClientRect();
+      const hitX = Math.max(box.left, composer.left) + 12;
+      const hitY = Math.max(box.top, composer.top) + 12;
+      const overlapsComposer = box.bottom > composer.top && box.top < composer.bottom && box.right > composer.left && box.left < composer.right;
+      const hit = document.elementFromPoint(hitX, hitY);
+      return {
+        popoverOpen: dialog.matches(':popover-open'),
+        overlapsComposer,
+        hitInsideMenu: Boolean(hit && dialog.contains(hit)),
+      };
+    });
+    assert.equal(stacking.popoverOpen, true, 'AnchorMenu promotes into the browser top layer');
+    assert.equal(stacking.overlapsComposer, true, 'Outpost menu overlaps the composer card below it');
+    assert.equal(stacking.hitInsideMenu, true, 'Outpost menu paints and hit-tests above the composer card');
+    await secondOutpost.locator('strong').click();
     assert.equal((await state()).owner, 'two', 'Clicking the row label selects the Outpost before dismissing');
     assert.equal(await menu('Choose Outpost').count(), 0);
 

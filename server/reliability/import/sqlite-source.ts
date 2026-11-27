@@ -16,6 +16,9 @@ const schemaSql = [
   'CREATE TABLE sqlite_sequence(name,seq)',
 ];
 const recordsIndexSql = 'CREATE INDEX records_kind_updated ON records(kind, updated_at DESC, id)';
+const ledgerMetaSql = 'CREATE TABLE ledger_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)';
+const installationIdentitySql = 'CREATE TABLE installation_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), environment_id TEXT NOT NULL)';
+const credentialLeasesSql = 'CREATE TABLE credential_leases(id TEXT PRIMARY KEY, device_id TEXT NOT NULL, expires_at INTEGER NOT NULL)';
 const ftsSql = [
   'CREATE VIRTUAL TABLE memory_search USING fts5(id UNINDEXED, project UNINDEXED, identity_id UNINDEXED, text)',
   "CREATE TABLE 'memory_search_config'(k PRIMARY KEY, v) WITHOUT ROWID",
@@ -24,7 +27,13 @@ const ftsSql = [
   "CREATE TABLE 'memory_search_docsize'(id INTEGER PRIMARY KEY, sz BLOB)",
   "CREATE TABLE 'memory_search_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID",
 ];
-const normalize = (sql: string) => sql.replace(/^CREATE (TABLE|INDEX|VIRTUAL TABLE) IF NOT EXISTS /, 'CREATE $1 ');
+const normalize = (sql: string) =>
+  sql
+    .replace(/^CREATE (TABLE|INDEX|VIRTUAL TABLE) IF NOT EXISTS /, 'CREATE $1 ')
+    .replace(/\s+/g, ' ')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .trim();
 export function noSidecars(database: string) {
   for (const suffix of ['-wal', '-shm', '-journal']) {
     let exists = true;
@@ -53,10 +62,27 @@ export function inventorySqlite(database: string) {
     const schema = db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name COLLATE BINARY').all();
     const derivedMemoryIndex = schema.some(row => row.name === 'memory_search');
     const hasRecordsIndex = schema.some(row => row.name === 'records_kind_updated');
-    const expected = [...schemaSql, ...(hasRecordsIndex ? [recordsIndexSql] : []), ...(derivedMemoryIndex ? ftsSql : [])].map(normalize).sort(byteOrder);
+    const hasLedgerMeta = schema.some(row => row.type === 'table' && row.name === 'ledger_meta');
+    const hasInstallationIdentity = schema.some(row => row.type === 'table' && row.name === 'installation_identity');
+    const hasCredentialLeases = schema.some(row => row.type === 'table' && row.name === 'credential_leases');
+    const expected = [
+      ...schemaSql,
+      ...(hasRecordsIndex ? [recordsIndexSql] : []),
+      ...(hasLedgerMeta ? [ledgerMetaSql] : []),
+      ...(hasInstallationIdentity ? [installationIdentitySql] : []),
+      ...(hasCredentialLeases ? [credentialLeasesSql] : []),
+      ...(derivedMemoryIndex ? ftsSql : []),
+    ].map(normalize).sort(byteOrder);
     const actual = schema.filter(row => row.sql !== null).map(row => normalize(text(row.sql))).sort(byteOrder);
     check(JSON.stringify(actual) === JSON.stringify(expected), 'unsupported_schema');
-    const autoindexes = new Set(['sqlite_autoindex_records_1', 'sqlite_autoindex_events_1', 'sqlite_autoindex_commands_1', 'sqlite_autoindex_outbox_1']);
+    const autoindexes = new Set([
+      'sqlite_autoindex_records_1',
+      'sqlite_autoindex_events_1',
+      'sqlite_autoindex_commands_1',
+      'sqlite_autoindex_outbox_1',
+      ...(hasLedgerMeta ? ['sqlite_autoindex_ledger_meta_1'] : []),
+      ...(hasCredentialLeases ? ['sqlite_autoindex_credential_leases_1'] : []),
+    ]);
     for (const row of schema.filter(row => row.sql === null)) check(row.type === 'index' && autoindexes.delete(text(row.name)), 'unsupported_schema');
     check(autoindexes.size === 0, 'unsupported_schema');
     const integrity = db.prepare('PRAGMA integrity_check').all();
@@ -69,15 +95,21 @@ export function inventorySqlite(database: string) {
     const artifacts: BlobRecord[] = [], uploads: UploadRecord[] = [];
     const outboxStates: Record<string, number> = { pending: 0, claimed: 0, done: 0, unknown: 0 };
     let min = 0, max = 0;
-    const definitions = [
+    const definitions: [string, string, string][] = [
       ['records', 'kind COLLATE BINARY,id COLLATE BINARY', 'data'],
       ['events', 'cursor', 'payload'], ['commands', 'device_id COLLATE BINARY,key COLLATE BINARY', 'result'],
       ['outbox', 'id COLLATE BINARY', 'payload'], ['migrations', 'version', ''],
-    ] as const;
+      ...(hasLedgerMeta ? [['ledger_meta', 'key COLLATE BINARY', ''] as [string, string, string]] : []),
+      ...(hasInstallationIdentity ? [['installation_identity', 'singleton', ''] as [string, string, string]] : []),
+      ...(hasCredentialLeases ? [['credential_leases', 'id COLLATE BINARY', ''] as [string, string, string]] : []),
+    ];
     for (const [table, order, jsonColumn] of definitions) {
       const textColumns: Record<string, string[]> = {
         records: ['kind', 'id', 'data', 'updated_at'], events: ['id', 'aggregate_id', 'type', 'payload', 'created_at'],
         commands: ['device_id', 'key', 'digest', 'result'], outbox: ['id', 'topic', 'payload', 'state', 'created_at'], migrations: ['applied_at'],
+        ledger_meta: ['key', 'value'],
+        installation_identity: ['environment_id'],
+        credential_leases: ['id', 'device_id'],
       };
       const byteColumns = textColumns[table]!.map(column => `CAST(${column} AS BLOB) AS __bytes_${column}`);
       const statement = db.prepare(`SELECT *,${byteColumns.join(',')} FROM ${table} ORDER BY ${order}`); statement.setReadBigInts(true);
@@ -90,9 +122,18 @@ export function inventorySqlite(database: string) {
         }
         for (const [key, value] of Object.entries(row)) if (!key.startsWith('__bytes_')) {
           // SQLite INTEGER affinity is not a storage-class guarantee; validate by column.
-          raw[key] = key === 'revision' || key === 'cursor' || key === 'version' ? integer(value, 1) : text(value);
+          if (key === 'revision' || key === 'cursor' || key === 'version' || key === 'singleton') {
+            raw[key] = integer(value, 1);
+          } else if (key === 'expires_at') {
+            raw[key] = integer(value, 0);
+          } else {
+            raw[key] = text(value);
+          }
         }
         for (const key of ['created_at', 'updated_at', 'applied_at']) if (key in raw) timestampText(raw[key]);
+        if (table === 'installation_identity') {
+          check(raw.singleton === 1 && uuid(text(raw.environment_id)), 'invalid_environment_identity');
+        }
         let parsed: unknown;
         if (jsonColumn) { const json = text(raw[jsonColumn]); check(Buffer.byteLength(json) <= limits.json, 'source_capacity'); parsed = strictJson(json); }
         const semantic = jsonColumn ? { ...raw, [jsonColumn]: parsed } : raw;

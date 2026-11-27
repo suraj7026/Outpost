@@ -45,7 +45,7 @@ try {
   assert.equal(browser.title, 'Example Domain');
   const capture = z.object({ artifactIds: z.array(z.string()).min(1) }).parse(actions.find(action => action.data.tool === 'browser.capture' && action.data.state === 'succeeded')?.data.result);
   for (const artifactId of capture.artifactIds) assert.equal(db.need('artifact',artifactId).data.taskId,taskId);
-  console.log('Signed API → Pi SDK → workspace files/commands → both root executors → direct Camoufox browser: PASSED');
+  console.log('Signed API → Pi SDK → workspace files/commands → both root executors → direct Remote Chrome browser: PASSED');
 } finally {
   const task = db.get('task',taskId);
   if (task && task.data.state === 'running') await command('task.cancel',task.revision,{}).catch(() => {});

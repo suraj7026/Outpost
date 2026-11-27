@@ -64,13 +64,18 @@ export function retireLegacyApprovals(db: Ledger) {
     // a stale instruction or action. Claimed/unknown entries remain available for reconciliation.
     const interrupted = new Set([...affected, ...db.list<Action>('action').filter(action => valid.has(action.id)).map(action => action.data.taskId)]);
     for (const taskId of interrupted) {
-      const rows = db.db.prepare("SELECT id FROM outbox WHERE state='pending' AND topic IN ('task.run','task.resume','task.steer','action.propose','action.dispatch') AND json_extract(payload,'$.taskId')=?").all(taskId);
+      const rows = db.db.prepare("SELECT id FROM outbox WHERE state='pending' AND topic IN ('task.run','task.resume','task.steer','queue.steer','action.propose','action.dispatch') AND json_extract(payload,'$.taskId')=?").all(taskId);
       for (const row of rows) {
         const key = String(row.id);
         db.db.prepare("UPDATE outbox SET state='done' WHERE id=? AND state='pending'").run(key);
         const operation = db.get('operation', key);
         if (operation && operation.data.state === 'accepted') db.put('operation', key, operation.revision,
           { ...operation.data, state: 'cancelled', error: retirement });
+      }
+      for (const item of db.list('queue_item')) {
+        if (item.data.taskId === taskId && item.data.state === 'steering') {
+          db.put('queue_item', item.id, item.revision, { ...item.data, state: 'queued', delivery: 'follow_up' }, 'queue_item.recovered');
+        }
       }
     }
     return paused;

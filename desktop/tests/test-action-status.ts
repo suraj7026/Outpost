@@ -61,7 +61,7 @@ const engine = process.env.OUTPOST_TEST_BROWSER === 'webkit' ? webkit : chromium
 test(`automatic action UI and legacy pending compatibility (${engine.name()})`, { timeout: 60000 }, async () => {
   // Isolated component fixture: no real server, IPC, dispatch, external assets or network.
   const bundle = await build({ stdin: { contents: entry, resolveDir: import.meta.dirname, sourcefile: 'action-status-fixture.tsx', loader: 'tsx' },
-    bundle: true, write: false, outdir: 'memory', format: 'iife', platform: 'browser',
+    bundle: true, write: false, outdir: 'memory', format: 'esm', platform: 'browser',
     plugins: [{ name: 'skip-font-assets', setup(build) { build.onLoad({ filter: /\/fonts\.css$/ }, () => ({ contents: '', loader: 'css' })); } }] });
   const js = bundle.outputFiles.find(file => file.path.endsWith('.js'))!.text;
   const css = bundle.outputFiles.find(file => file.path.endsWith('.css'))!.text;
@@ -75,7 +75,7 @@ test(`automatic action UI and legacy pending compatibility (${engine.name()})`, 
       await page.route('**/*', route => {
         const path = new URL(route.request().url()).pathname;
         return route.fulfill({ contentType: path === '/fixture.js' ? 'text/javascript' : path === '/fixture.css' ? 'text/css' : 'text/html',
-          body: path === '/fixture.js' ? js : path === '/fixture.css' ? css : '<html><head><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script src="/fixture.js"></script></body></html>' });
+          body: path === '/fixture.js' ? js : path === '/fixture.css' ? css : '<html><head><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script type="module" src="/fixture.js"></script></body></html>' });
       });
       await page.goto('http://action-status.test/');
       const action = page.locator('.execution-entry[data-record-id="automatic"]');

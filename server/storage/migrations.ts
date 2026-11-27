@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { requireThat } from '../core/contracts.js';
 
-export const schemaVersion = 1;
+export const schemaVersion = 2;
 // Two-int advisory keys are distinct from the session ownership key.
 export async function migrate(client: PoolClient): Promise<void> {
   // A lock waiter must see the predecessor's committed migration on its next statement.
@@ -11,7 +11,8 @@ export async function migrate(client: PoolClient): Promise<void> {
     await client.query(`CREATE TABLE IF NOT EXISTS outpost_migrations(version integer PRIMARY KEY, applied_at text NOT NULL)`);
     const versions = await client.query<{ version: number }>('SELECT version FROM outpost_migrations ORDER BY version');
     requireThat(versions.rows.every((row, i) => row.version === i + 1) && versions.rows.length <= schemaVersion, 'unsupported_schema');
-    if (!versions.rows.length) {
+    let currentVersion = versions.rows.length;
+    if (currentVersion < 1) {
       await client.query(`
         CREATE TABLE outpost_writer (
           singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
@@ -46,6 +47,13 @@ export async function migrate(client: PoolClient): Promise<void> {
         CREATE INDEX outpost_outbox_pending ON outpost_outbox(created_at,id) WHERE state='pending';
       `);
       await client.query('INSERT INTO outpost_migrations VALUES(1,$1)', [new Date().toISOString()]);
+      currentVersion = 1;
+    }
+    if (currentVersion < 2) {
+      await client.query(`
+        CREATE INDEX IF NOT EXISTS records_kind_updated_id_idx ON outpost_records(kind, updated_at DESC, id);
+      `);
+      await client.query('INSERT INTO outpost_migrations VALUES(2,$1)', [new Date().toISOString()]);
     }
     await client.query('COMMIT');
   } catch (error) {

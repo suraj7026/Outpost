@@ -1,7 +1,8 @@
 import { join } from 'node:path';
+import type { SQLOutputValue } from 'node:sqlite';
 import { z } from 'zod';
 import { Ledger } from '../core/ledger.js';
-import { ClientCommand, Fault, id, requireThat, controlModes, autoPolicyVersion } from '../core/contracts.js';
+import { ClientCommand, Fault, formatErrorForLog, id, now, requireThat, controlModes, autoPolicyVersion } from '../core/contracts.js';
 import { registerBuiltin, securityPath } from '../policy/auto-policy.js';
 import type { Json } from '../core/contracts.js';
 import { Devices, Gate } from '../policy/trust.js';
@@ -9,6 +10,8 @@ import type { Action } from '../policy/trust.js';
 import { expireDueApprovals } from '../policy/migration.js';
 import { Tasks } from '../tasks/tasks.js';
 import type { Task } from '../tasks/tasks.js';
+import { TaskQueue, QueueEnqueueInput, QueueMoveInput, QueueUpdateInput } from '../tasks/queue.js';
+import type { QueueItem } from '../tasks/queue.js';
 import { Workspace, Artifacts } from '../artifacts/files.js';
 import { WorkspaceReview, WorkspaceFilesInput, WorkspaceReadInput } from '../artifacts/workspace-review.js';
 import { registerCommands } from '../processes/runner.js';
@@ -16,7 +19,7 @@ import { registerInventory } from '../operations/machine.js';
 import { runtimeConfig, RuntimeConfigRequest, updateRuntimeConfig } from '../pi-management/runtime-config.js';
 import { RemotePiRuntime } from '../pi-adapter/remote-runtime.js';
 import { WorkerClient } from '../pi-worker/client.js';
-import { ManagementRequest, ModelRef } from '../pi-management/contracts.js';
+import { ManagementError, ManagementRequest, ModelRef } from '../pi-management/contracts.js';
 import { profileCSV } from '../data/analysis.js';
 import { renderHTML } from '../documents/documents.js';
 import { MemoryStore } from '../memory/memory.js';
@@ -34,55 +37,132 @@ import { BrowserControl } from '../browser/control.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserSessionOptions } from '../browser/sessions.js';
 import { registerDirectBrowser } from '../browser/direct.js';
+import { registerBuiltinSkills } from '../capabilities/builtin-skills.js';
+import { registerPublicWeb } from '../research/public-web.js';
 import { Maintenance } from '../environment/maintenance.js';
 import { Installation } from '../environment/installation.js';
+import { ServerUpdater, type ServerUpdaterOptions } from '../environment/updater.js';
 import type { EnvironmentOptions } from '../environment/contracts.js';
 import { collectRecoveryDiagnostics, RecoveryInput, RecoveryInvestigationInput, recoveryAllowsDispatch, recoveryInvestigationGoal, recoveryStatus } from '../diagnostics/recovery.js';
 
-export const publicKinds = ['task','policy','message','action','artifact','inbox','automation','memory','identity','capability','browser','browser_control','workflow','source','citation','deployment_evidence','operation','device','recovery','tool_stream','subagent_run'];
+export const publicKinds = ['task','policy','message','queue_item','action','artifact','inbox','automation','memory','identity','capability','browser','browser_control','workflow','source','citation','deployment_evidence','operation','device','recovery','tool_stream','subagent_run'];
 const wire = (value: unknown): Json => z.json().parse(value);
 export class Coordinator {
   readonly browsers: BrowserSessions | undefined;
   readonly browserControl: BrowserControl | undefined;
   readonly environment: Installation;
   readonly maintenance: Maintenance;
+  readonly updater: ServerUpdater;
   readonly live: LiveFeed;
-  readonly devices: Devices; readonly tasks: Tasks; readonly artifacts: Artifacts; readonly memory: MemoryStore; readonly scheduler: Scheduler;
+  readonly devices: Devices; readonly tasks: Tasks; readonly queue: TaskQueue; readonly artifacts: Artifacts; readonly memory: MemoryStore; readonly scheduler: Scheduler;
   private managementWrites = new Map<string, number>();
   private gates = new Map<string,Gate>(); private runtimes = new Map<string,RemotePiRuntime>(); private jobs = new Set<string>();
   private baseCatalogue: ReturnType<Gate['catalogue']> | undefined;
-    private runtimeJobs = new Set<Promise<void>>();
-      private drains = new Set<Promise<void>>();
-    private closing = false;
-  constructor(readonly db: Ledger, readonly root: string, private options: { workspaceRoot?: string; sharedWorkspaces?: boolean; apiKey?: string; roles?: unknown; executables?: string[]; inference?: InferenceConfiguration; unrestrictedCommands?: boolean; hosts?: HostAdministration; browser?: BrowserSessionOptions; worker?: WorkerClient; environment?: EnvironmentOptions } = {}) {
+  private runtimeJobs = new Set<Promise<void>>();
+  private activeRuns = new Map<string, Promise<void>>();
+  private restartingTasks = new Set<string>();
+  private inFlightDispatches = new Set<Promise<void>>();
+  private unsettledRetries = new Map<string, { attempts: number; nextAttemptAt: number; alerted: boolean }>();
+  private static readonly MAX_CONCURRENT_DISPATCHES = 8;
+  private static readonly MAX_STEER_SETTLE_RETRIES = 4;
+  private supersededRuns = new Set<Promise<void>>();
+  private drains = new Set<Promise<void>>();
+  private closing = false;
+  constructor(readonly db: Ledger, readonly root: string, private options: { workspaceRoot?: string; sharedWorkspaces?: boolean; apiKey?: string; roles?: unknown; executables?: string[]; inference?: InferenceConfiguration; unrestrictedCommands?: boolean; hosts?: HostAdministration; browser?: BrowserSessionOptions; searchEndpoint?: string; worker?: WorkerClient; environment?: EnvironmentOptions; updater?: ServerUpdaterOptions } = {}) {
     this.environment = new Installation(db, options.environment);
+    this.updater = new ServerUpdater({ ...options.updater, currentRelease: () => this.environmentDescriptor().runtime.release });
     db.db.exec('CREATE TABLE IF NOT EXISTS credential_leases(id TEXT PRIMARY KEY, device_id TEXT NOT NULL, expires_at INTEGER NOT NULL)');
     this.live = new LiveFeed(db);
     this.browsers = options.browser ? new BrowserSessions(db, root, options.browser) : undefined;
     for (const kind of ['message','tool_stream']) for (const record of db.list(kind)) if (record.data.streaming) db.put(kind,record.id,record.revision,{ ...record.data,streaming: false,interrupted: true });
     for (const record of db.list('subagent_run')) if (record.data.streaming) db.put('subagent_run', record.id, record.revision,
       { ...record.data, ...interruptedSubagent(record.data), streaming: false, interrupted: true });
-    this.devices = new Devices(db); this.tasks = new Tasks(db); this.artifacts = new Artifacts(db,join(root,'artifacts')); this.memory = new MemoryStore(db); this.scheduler = new Scheduler(db,this.tasks);
+    this.devices = new Devices(db); this.tasks = new Tasks(db); this.queue = new TaskQueue(db); this.artifacts = new Artifacts(db,join(root,'artifacts')); this.memory = new MemoryStore(db); this.scheduler = new Scheduler(db,this.tasks);
     this.tasks.recover();
-    this.maintenance = new Maintenance(db, this.tasks, options.worker, () => this.jobs.size > 0 || this.managementWrites.size > 0);
-    if (this.browsers) this.browserControl = new BrowserControl(db, this.browsers, taskId => {
-      const task = db.need<Task>('task', taskId);
-      requireThat(!['cancelled', 'completed'].includes(task.data.state), 'terminal_task');
-      db.put('task', taskId, task.revision, { ...task.data, state: 'paused', blocker: 'Browser takeover requested. Return control, then explicitly resume Pi.' }, 'task.browser_takeover');
-    }, async taskId => {
-      await this.runtimes.get(taskId)?.abort(taskId);
-      for (let attempt = 0; attempt < 1000 && this.runtimes.get(taskId)?.isActive(taskId); attempt++) await delay(10);
-      requireThat(!this.runtimes.get(taskId)?.isActive(taskId), 'browser_runtime_not_settled');
-    });
+    this.queue.resetSteering();
+    this.maintenance = new Maintenance(
+      db,
+      this.tasks,
+      options.worker,
+      () => this.jobs.size > 0
+        || this.managementWrites.size > 0
+        || this.activeRuns.size > 0
+        || this.runtimeJobs.size > 0
+        || this.inFlightDispatches.size > 0
+        || Array.from(this.gates.values()).some(g => g.hasInFlight())
+        || Array.from(this.runtimes.entries()).some(([taskId, r]) => r.isActive(taskId))
+        || (this.browserControl !== undefined && this.db.db.isOpen && this.db.list('browser_control').some(row => ['pending', 'human', 'releasing'].includes(String(row.data.state)))),
+    );
+    if (this.browsers) this.browserControl = new BrowserControl(
+      db,
+      this.browsers,
+      taskId => {
+        const task = db.need<Task>('task', taskId);
+        requireThat(!['cancelled', 'completed'].includes(task.data.state), 'terminal_task');
+        db.put('task', taskId, task.revision, { ...task.data, state: 'paused', blocker: 'You have control of the browser. Hand back when ready to continue.' }, 'task.browser_takeover');
+      },
+      async taskId => {
+        await this.runtimes.get(taskId)?.abort(taskId);
+        for (let attempt = 0; attempt < 1000 && this.runtimes.get(taskId)?.isActive(taskId); attempt++) await delay(10);
+        requireThat(!this.runtimes.get(taskId)?.isActive(taskId), 'browser_runtime_not_settled');
+      },
+      undefined,
+      (taskId, prompt) => {
+        const task = db.get<Task>('task', taskId);
+        if (!task || task.data.state !== 'paused') return;
+        const runId = id();
+        db.put('task', taskId, task.revision, { ...task.data, state: 'queued', runId, blocker: null }, 'task.resume');
+        this.resolveBrowserNotices(taskId, 'owner_returned_control');
+        db.enqueue('task.resume', { taskId, runId, ...(prompt ? { resumePrompt: prompt } : {}) });
+        void this.drain();
+      },
+      taskId => {
+        const task = db.get<Task>('task', taskId);
+        if (task && task.data.state === 'paused') {
+          db.put('task', taskId, task.revision, { ...task.data, blocker: 'Browser control returned. Resume Outpost or send a follow-up message to continue.' }, 'task.browser_released');
+        }
+        void this.drain();
+      },
+    );
     db.db.prepare("UPDATE outbox SET state='unknown' WHERE state='claimed'").run();
     for (const operation of db.list('operation')) if (operation.data.state === 'running') db.put('operation',operation.id,operation.revision,{ ...operation.data,state: 'unknown',error: 'Coordinator restarted; reconcile before retry' });
     for (const action of db.list<Action>('action')) if (action.data.state === 'dispatching') db.put('action',action.id,action.revision,{ ...action.data,state: 'unknown',result: { error: 'Coordinator restarted; reconcile before retry' } });
+  }
+  private resolveBrowserNotices(taskId: string, resolution: string) {
+    for (const notice of this.db.list('inbox')) {
+      if (notice.data.taskId === taskId && notice.data.category === 'browser_human_needed' && notice.data.state === 'pending') {
+        this.db.put('inbox', notice.id, notice.revision, { ...notice.data, state: 'resolved', resolution });
+      }
+    }
   }
   get dispatchEnabled() { return recoveryAllowsDispatch(recoveryStatus(this.db)); }
   private hasPendingOrDispatchingAction(taskId: string): boolean {
     return !!this.db.db.prepare(
       "SELECT 1 FROM records WHERE kind='action' AND json_extract(data,'$.taskId')=? AND json_extract(data,'$.state') IN ('pending','dispatching') LIMIT 1",
     ).get(taskId);
+  }
+  private isBrowserHeld(taskId: string): boolean {
+    return Boolean(
+      this.browsers?.isHeld(taskId) ||
+      ['pending', 'human', 'releasing'].includes(String(this.browserControl?.status(taskId)?.state)),
+    );
+  }
+  private requireSteerAvailable(taskId: string, task: Task) {
+    requireThat(!this.isBrowserHeld(taskId), 'browser_control_held', 'Hand back browser control before steering.');
+    requireThat(task.state !== 'waiting_for_approval', 'approval_pending', 'Review the pending approval before steering.');
+  }
+  private hasPendingTaskOutbox(taskId: string): boolean {
+    return !!this.db.db.prepare(
+      "SELECT 1 FROM outbox WHERE state IN ('pending','claimed') AND topic IN ('task.run','task.resume','task.steer','task.pause','task.cancel','queue.steer') AND json_extract(payload,'$.taskId')=? LIMIT 1",
+    ).get(taskId);
+  }
+  private canFastPathEnqueue(taskId: string, task: Task): boolean {
+    return !this.runtimes.get(taskId)?.isActive(taskId)
+      && ['verifying', 'paused', 'interrupted', 'failed', 'waiting_for_capacity'].includes(task.state)
+      && !this.hasPendingOrDispatchingAction(taskId)
+      && !this.isBrowserHeld(taskId)
+      && this.queue.list(taskId).length === 0
+      && !this.hasPendingTaskOutbox(taskId);
   }
   private evictIfTerminal(taskId: string): boolean {
     if (!this.db.db.isOpen) return false;
@@ -91,6 +171,10 @@ export class Coordinator {
     if (this.runtimes.get(taskId)?.isActive(taskId)) return false;
     if (this.gates.get(taskId)?.isActive(taskId)) return false;
     if (this.hasPendingOrDispatchingAction(taskId)) return false;
+    if (!this.isBrowserHeld(taskId) && this.browsers?.isOpen(taskId) &&
+        (task?.data.state !== 'completed' || !this.browsers.isVisible(taskId))) {
+      void this.browsers.stop(taskId, task?.data.state === 'cancelled' ? 'Task cancelled' : 'Task completed');
+    }
     this.gates.delete(taskId);
     this.runtimes.delete(taskId);
     return true;
@@ -101,12 +185,20 @@ export class Coordinator {
   }
   private registerTools(gate: Gate, taskId: string, workspace: Workspace) {
     workspace.register(gate); registerInventory(gate); registerCommands(gate,workspace,new Set(this.options.executables ?? []),this.options.unrestrictedCommands);
+    registerBuiltinSkills(gate);
+    registerPublicWeb(gate, this.options.searchEndpoint);
     registerAutomationTools(gate,this.scheduler,{ workerAvailable: !!this.options.worker, callerMode: () => gate.policy(taskId).data.mode, assertWritable: () => {
       requireThat(!this.maintenance.holding,'maintenance_in_progress');
       requireThat(this.dispatchEnabled,'recovery_dispatch_disabled');
     } });
     if (this.options.hosts) registerHosts(gate,this.options.hosts,taskId);
-    if (this.browsers) registerDirectBrowser(gate,this.browsers,this.artifacts,taskId);
+    if (this.browsers) registerDirectBrowser(gate,this.browsers,this.artifacts,taskId,(humanTaskId, reason) => {
+      const task = this.db.need<Task>('task', humanTaskId);
+      if (!['cancelled', 'completed'].includes(task.data.state)) {
+        this.db.put('task', humanTaskId, task.revision, { ...task.data, state: 'paused', blocker: `Owner browser takeover requested: ${reason}` }, 'task.browser_human_requested');
+        this.db.put('inbox', id(), 0, { taskId: humanTaskId, category: 'browser_human_needed', state: 'pending', title: 'Browser sign-in or input needed', body: reason });
+      }
+    });
     registerBuiltin(gate, 'recovery.inspect',{ version: 1,effects: ['machine.read'],inputSchema: z.toJSONSchema(RecoveryInput),description: 'Reads bounded authoritative recovery diagnostics for this environment. Configuration is not proof of runtime health. Does not repair, create records or release holds.',parse: input => RecoveryInput.parse(input),target: () => 'environment recovery',execute: async () => wire(this.recoveryDiagnostics()) });
     const ArtifactRead = z.strictObject({ artifactId: z.uuid() });
     registerBuiltin(gate, 'artifact.read_text',{ version: 1,effects: ['workspace.read'],inputSchema: z.toJSONSchema(ArtifactRead),description: 'Reads a published text artifact by its UUID artifactId. For workspace paths such as STATUS.md use file.read instead.',parse: input => ArtifactRead.parse(input),target: args => String(args.artifactId),execute: async args => {
@@ -172,8 +264,57 @@ export class Coordinator {
           requireThat(!payload.modelRef || !!this.options.worker,'pi_worker_required');
           return wire(this.tasks.steer(key,expected,z.string().parse(payload.text),payload.modelRef ? ModelRef.parse(payload.modelRef) : undefined));
         }
-        case 'task.resume': requireThat(!this.browsers?.isHeld(key) && !['pending', 'human', 'releasing'].includes(String(this.browserControl?.status(key)?.state)), 'browser_control_held'); return wire(this.tasks.control(key,expected,'resume'));
-        case 'task.pause': case 'task.cancel': return wire(this.tasks.control(key,expected,type.split('.')[1] as 'pause' | 'cancel'));
+        case 'task.queue.enqueue': {
+          const parsed = QueueEnqueueInput.parse(payload);
+          requireThat(!parsed.modelRef || !!this.options.worker,'pi_worker_required');
+          const task = this.db.need<Task>('task', key);
+          if (parsed.delivery === 'steer') {
+            requireThat(this.options.worker, 'pi_worker_required');
+            this.requireSteerAvailable(key, task.data);
+            const item = this.queue.enqueue(key, parsed.text, parsed.modelRef);
+            return wire(this.queue.markSteering(item.id, item.revision));
+          }
+          if (this.canFastPathEnqueue(key, task.data)) {
+            return wire(this.tasks.steer(key, task.revision, parsed.text, parsed.modelRef));
+          }
+          return wire(this.queue.enqueue(key, parsed.text, parsed.modelRef));
+        }
+        case 'task.queue.update': {
+          const parsed = QueueUpdateInput.parse(payload);
+          requireThat(!parsed.modelRef || !!this.options.worker,'pi_worker_required');
+          return wire(this.queue.update(key, expected, parsed));
+        }
+        case 'task.queue.move': {
+          return wire(this.queue.move(key, expected, QueueMoveInput.parse(payload)));
+        }
+        case 'task.queue.cancel': {
+          z.strictObject({}).parse(payload);
+          return wire(this.queue.cancel(key, expected));
+        }
+        case 'task.queue.clear': {
+          z.strictObject({}).parse(payload);
+          return wire(this.queue.clear(key));
+        }
+        case 'task.queue.steer': {
+          z.strictObject({}).parse(payload);
+          const item = this.db.need<QueueItem>('queue_item', key);
+          const task = this.db.need<Task>('task', item.data.taskId);
+          this.requireSteerAvailable(item.data.taskId, task.data);
+          return wire(this.queue.markSteering(key, expected));
+        }
+        case 'task.resume': {
+          const resumeInput = z.strictObject({ modelRef: ModelRef.optional(), force: z.boolean().optional() }).parse(payload);
+          requireThat(!resumeInput.modelRef || !!this.options.worker, 'pi_worker_required');
+          requireThat(!this.isBrowserHeld(key), 'browser_control_held');
+          this.resolveBrowserNotices(key, 'resumed');
+          return wire(this.tasks.control(key, expected, 'resume', resumeInput.modelRef, { ...(resumeInput.force ? { force: true } : {}) }));
+        }
+        case 'task.pause': {
+          const task = this.tasks.control(key, expected, 'pause');
+          this.queue.resetSteering(key);
+          return wire(task);
+        }
+        case 'task.cancel': return wire(this.tasks.control(key, expected, 'cancel'));
         case 'policy.change': return wire(this.gate(key).changePolicy(key,expected,payload.mode));
         case 'action.propose': {
           this.db.need('task',key); const tool = z.string().parse(payload.tool), args = z.record(z.string(),z.json()).parse(payload.arguments);
@@ -216,15 +357,22 @@ export class Coordinator {
         case 'recovery.resume': {
           requireThat(key === 'server' && payload.acknowledged === true,'recovery_acknowledgment_required');
           const hold = this.db.need('recovery',key);
+          const expiredNotice = this.db.get('inbox', 'maintenance_checkpoint_expired');
+          if (expiredNotice?.data.state === 'pending') {
+            this.db.put('inbox', 'maintenance_checkpoint_expired', expiredNotice.revision, { ...expiredNotice.data, state: 'resolved', resolution: 'recovery_resumed' });
+          }
           return wire(this.db.put('recovery',key,expected,{ ...hold.data,dispatchEnabled: true,resumedBy: command.deviceId }));
         }
         default: throw new Fault('unknown_command','Unsupported command',400);
       }
     });
     if (command.type === 'device.revoke') this.browserControl?.revoke(command.aggregateId);
-    if (['task.pause','task.cancel'].includes(command.type)) {
+    if (['task.pause','task.cancel'].includes(command.type) || (command.type === 'task.resume' && command.payload.force === true)) {
+      if (command.type === 'task.pause' || command.type === 'task.resume') this.queue.resetSteering(command.aggregateId);
+      const prevRun = this.activeRuns.get(command.aggregateId);
+      if (prevRun) this.supersededRuns.add(prevRun);
       this.gates.get(command.aggregateId)?.stop(command.aggregateId);
-      void this.browsers?.stop(command.aggregateId,'Task paused or cancelled');
+      if (command.type === 'task.cancel') void this.browsers?.stop(command.aggregateId,'Task cancelled');
       const abort = this.runtimes.get(command.aggregateId)?.abort(command.aggregateId);
       if (command.type === 'task.cancel') {
         this.evictIfTerminal(command.aggregateId);
@@ -277,7 +425,7 @@ export class Coordinator {
     }
   }
   runtimeStatus() {
-    return { controlModes: [...controlModes], autoPolicyVersion, piManagement: !!this.options.worker, configured: !!this.options.worker,defaultTaskMode: runtimeConfig(this.db).defaultTaskMode,model: this.options.inference?.model ?? null,hostAdministration: !!this.options.hosts,browserEngine: this.browsers?.engine ?? null,browserDirect: !!this.browsers,browserTakeover: !!this.browserControl,unrestrictedCommands: !!this.options.unrestrictedCommands };
+    return { controlModes: [...controlModes], autoPolicyVersion, piManagement: !!this.options.worker, configured: !!this.options.worker, messageQueue: true, steerAndRestart: !!this.options.worker, defaultTaskMode: runtimeConfig(this.db).defaultTaskMode,model: this.options.inference?.model ?? null,hostAdministration: !!this.options.hosts,browserEngine: this.browsers?.engine ?? null,browserDirect: !!this.browsers,browserTakeover: !!this.browserControl,browserVnc: !!this.browsers,openBrowsers: this.browsers?.listOpen().length ?? 0,browserControlEpoch: this.browserControl?.epoch ?? null,unrestrictedCommands: !!this.options.unrestrictedCommands };
   }
   environmentDescriptor() {
     return this.environment.descriptor({ worker: !!this.options.worker, hostAdministration: !!this.options.hosts });
@@ -315,13 +463,29 @@ export class Coordinator {
     }
     if (type === 'recovery.diagnostics') { RecoveryInput.parse(payload); return wire(this.recoveryDiagnostics()); }
     if (type === 'browser.frame') {
-      const { taskId, lastFrameId } = z.strictObject({ taskId: z.uuid(), lastFrameId: z.string().min(1).max(128).optional() }).parse(payload);
+      const { taskId, lastFrameId, includeImage } = z.strictObject({
+        taskId: z.uuid(),
+        lastFrameId: z.string().min(1).max(128).optional(),
+        includeImage: z.boolean().optional(),
+      }).parse(payload);
       this.db.need('task',taskId);
       requireThat(this.browsers,'browser_unavailable');
-      return this.browsers.frame(taskId, lastFrameId).then(frame => wire({ ...frame, control: this.browserControl?.status(taskId) ?? null, controlEpoch: this.browserControl?.epoch ?? null }));
+      return this.browsers.frame(taskId, lastFrameId, includeImage !== undefined ? { includeImage } : {}).then(frame => {
+        const open = this.browsers?.listOpen() ?? [];
+        const otherOpenBrowserCount = open.filter(item => item.taskId !== taskId).length;
+        return wire({
+          ...frame,
+          control: this.browserControl?.status(taskId) ?? null,
+          controlEpoch: this.browserControl?.epoch ?? null,
+          openBrowserCount: open.length,
+          otherOpenBrowserCount,
+          serverNow: Date.now(),
+        });
+      });
     }
     if (type === 'environment') return wire(this.environmentDescriptor());
     if (type === 'runtime') return wire({ ...this.runtimeStatus(), sharedMemory: true });
+    if (type === 'update.status') return wire(this.updater.status());
     if (type === 'models' && this.options.inference) {
       const base = this.options.inference.baseUrl.replace(/\/v1\/?$/,'');
       return fetch(`${base}/api/tags`,{ signal: AbortSignal.timeout(10000),redirect: 'error' }).then(async response => {
@@ -341,11 +505,20 @@ export class Coordinator {
     }
     throw new Fault('unknown_query','Unsupported query',400);
   }
+  softDrain(ttlMs?: number) {
+    return this.maintenance.startSoftDrain(ttlMs);
+  }
+  cancelSoftDrain() {
+    return this.maintenance.cancelSoftDrain();
+  }
+  async waitForDispatches() {
+    await Promise.allSettled([...this.inFlightDispatches]);
+  }
   async close() {
     this.closing = true;
     for (const [taskId, gate] of this.gates) gate.stop(taskId);
     await Promise.allSettled([...this.runtimes].map(([taskId, runtime]) => runtime.abort(taskId)));
-    await Promise.allSettled([...this.runtimeJobs, ...this.drains]);
+    await Promise.allSettled([...this.runtimeJobs, ...this.drains, ...this.inFlightDispatches]);
     await this.closeBrowsers();
     this.live.close();
   }
@@ -353,21 +526,128 @@ export class Coordinator {
     await this.browsers?.close();
     await this.browserControl?.close();
   }
+  private syncRunningTask(taskId: string) {
+    if (!this.db.db.isOpen) return;
+    const current = this.db.get<Task>('task', taskId);
+    if (!current || ['paused', 'cancelled', 'completed', 'waiting_for_approval'].includes(current.data.state)) return;
+    if (current.data.state !== 'running' || current.data.blocker !== null) {
+      this.db.put('task', taskId, current.revision, { ...current.data, state: 'running', blocker: null }, 'run.synced');
+    }
+  }
+  private reconcileRunningTasks() {
+    if (!this.db.db.isOpen) return;
+    for (const [taskId, runtime] of this.runtimes) {
+      if (runtime.isRunning(taskId)) {
+        const current = this.db.get<Task>('task', taskId);
+        if (current && current.data.state === 'interrupted') {
+          this.db.put('task', taskId, current.revision, { ...current.data, state: 'running', blocker: null }, 'run.synced');
+        }
+      }
+    }
+  }
+  private async stopActiveRunForRestart(taskId: string): Promise<boolean> {
+    const runtime = this.runtimes.get(taskId);
+    const gate = this.gates.get(taskId);
+    if (!runtime?.isActive(taskId) && !gate?.isActive(taskId)) return true;
+    const prevRun = this.activeRuns.get(taskId);
+    if (prevRun) this.supersededRuns.add(prevRun);
+    if (runtime?.isActive(taskId)) {
+      await runtime.abort(taskId);
+    } else gate?.stop(taskId);
+    if (prevRun) await Promise.race([prevRun.catch(() => {}), delay(2000)]);
+    for (let attempt = 0; attempt < 30 && (runtime?.isActive(taskId) || gate?.isActive(taskId)); attempt++) {
+      await delay(25);
+    }
+    if (runtime?.isActive(taskId)) {
+      await runtime.probe(taskId);
+    }
+    return !runtime?.isActive(taskId) && !gate?.isActive(taskId);
+  }
+  private holdStoppedTask(taskId: string, blocker: string | null) {
+    const task = this.db.get<Task>('task', taskId);
+    if (task && ['running', 'reconciling'].includes(task.data.state) && !this.runtimes.get(taskId)?.isRunning(taskId)) {
+      this.db.put('task', taskId, task.revision, { ...task.data, state: blocker ? 'interrupted' : 'paused', blocker });
+    }
+  }
+  private resumePrompt(taskId: string, task: Task, override: Json | undefined): string {
+    const latest = this.tasks.latestInstruction(taskId) ?? task.goal;
+    if (typeof override === 'string' && override.trim()) return override.trim();
+    if (!this.db.get('pi_session', taskId)) return latest;
+    const resume = this.browsers?.isOpen(taskId)
+      ? 'The owner resumed the task. Call browser.observe before acting, then continue without repeating completed side effects.'
+      : 'The owner resumed the task. Review progress and continue without repeating completed side effects.';
+    if (latest === task.goal) return resume;
+    const withInstruction = `${resume}\n\nLatest owner instruction\n${latest}`;
+    return withInstruction.length <= 20000 ? withInstruction : latest;
+  }
   private runPi(taskId: string, prompt: string, selection?: ModelRef) {
     const task = this.db.need<Task>('task',taskId);
     const worker = this.options.worker;
     requireThat(worker, 'pi_worker_unavailable');
-    const runtime = this.runtimes.get(taskId) ?? new RemotePiRuntime(this.db,this.gate(taskId),worker,this.live);
+    const runtime = this.runtimes.get(taskId) ?? new RemotePiRuntime(this.db,this.gate(taskId),worker,this.live, (tId, obs) => this.browsers?.consumeVision(tId, obs) ?? null);
     this.runtimes.set(taskId,runtime);
+    if (runtime.isRunning(taskId)) {
+      this.syncRunningTask(taskId);
+      return;
+    }
     const pending = runtime.run(taskId,prompt,selection ?? { providerId: task.data.provider ?? 'outpost-ollama', modelId: task.data.model ?? this.options.inference?.model ?? '' });
     this.runtimeJobs.add(pending);
+    this.activeRuns.set(taskId, pending);
     void pending.catch(error => {
+      if (this.supersededRuns.has(pending) || this.activeRuns.get(taskId) !== pending) return;
+      if (error instanceof Fault && error.code === 'pi_already_running' && runtime.isRunning(taskId)) {
+        this.syncRunningTask(taskId);
+        return;
+      }
       const current = this.db.need<Task>('task',taskId);
-      if (!['paused','cancelled'].includes(current.data.state)) this.db.put('task',taskId,current.revision,{ ...current.data,state: 'interrupted',blocker: `Pi run failed: ${String(error).slice(0,800)}` });
+      if (current.data.runId === task.data.runId && !['paused','cancelled','completed'].includes(current.data.state)) {
+        const blocker = error instanceof Fault && error.code === 'pi_already_running'
+          ? 'Previous run is still finishing on the worker. Wait a moment and try again.'
+          : `Pi run failed: ${String(error).slice(0,800)}`;
+        this.db.put('task',taskId,current.revision,{ ...current.data,state: 'interrupted',blocker });
+      }
     }).finally(() => {
       this.runtimeJobs.delete(pending);
+      this.supersededRuns.delete(pending);
+      if (this.activeRuns.get(taskId) === pending) this.activeRuns.delete(taskId);
       this.evictIfTerminal(taskId);
+      if (!this.closing && this.db.db.isOpen && this.db.get<Task>('task', taskId)?.data.state === 'queued') {
+        void this.drain().catch(() => {});
+      }
     });
+  }
+  private drainQueuedFollowUps(blockedTasks: Set<string>) {
+    if (this.closing || !this.dispatchEnabled || this.maintenance.holding || !this.options.worker) return;
+    const seenTasks = new Set<string>();
+    const steeringTasks = new Set(
+      this.db.list<QueueItem>('queue_item')
+        .filter(item => item.data.state === 'steering')
+        .map(item => item.data.taskId),
+    );
+    for (const head of this.queue.listAllQueued()) {
+      const taskId = head.data.taskId;
+      if (seenTasks.has(taskId)) continue;
+      seenTasks.add(taskId);
+      if (blockedTasks.has(taskId) || steeringTasks.has(taskId) || this.restartingTasks.has(taskId)) continue;
+      const task = this.db.get<Task>('task', taskId);
+      if (!task || ['cancelled', 'completed'].includes(task.data.state)) {
+        this.queue.clearAllForTask(taskId);
+        continue;
+      }
+      if (task.data.state !== 'verifying') continue;
+      if (this.runtimes.get(taskId)?.isActive(taskId)) continue;
+      if (this.hasPendingOrDispatchingAction(taskId)) continue;
+      if (this.isBrowserHeld(taskId)) continue;
+      if (this.hasPendingTaskOutbox(taskId)) continue;
+      const dispatched = this.queue.dispatch(head.id, {
+        delivery: 'follow_up',
+        setTaskRunning: true,
+        resolveNotices: () => this.resolveBrowserNotices(taskId, 'owner_steered'),
+      });
+      if (!dispatched) continue;
+      blockedTasks.add(taskId);
+      this.runPi(taskId, dispatched.item.text, dispatched.modelRef);
+    }
   }
   drain() {
     const pending = this.drainWork();
@@ -375,64 +655,370 @@ export class Coordinator {
     void pending.then(() => this.drains.delete(pending), () => this.drains.delete(pending));
     return pending;
   }
+  private quarantinePoisonOutbox(key: string, topic: string, error: unknown) {
+    const reason = formatErrorForLog(error);
+    console.error(`Quarantined poison outbox row (${key}, ${topic}):`, reason);
+    try {
+      this.db.db.prepare("UPDATE outbox SET state='unknown' WHERE id=? AND state IN ('pending','claimed')").run(key);
+      const existingDeadLetter = this.db.get('outbox_dead_letter', key);
+      if (!existingDeadLetter) {
+        this.db.put('outbox_dead_letter', key, 0, { topic, failedAt: now(), error: reason }, 'outbox.quarantined');
+      }
+      const failed = this.db.get('operation', key);
+      if (failed && failed.data.state !== 'unknown') {
+        this.db.put('operation', key, failed.revision, { ...failed.data, state: 'unknown', error: reason });
+      }
+    } catch (quarantineError) {
+      console.error('Failed to persist poison outbox quarantine:', formatErrorForLog(quarantineError));
+    } finally {
+      this.unsettledRetries.delete(key);
+    }
+  }
+  private scheduleUnsettledRetry(key: string, taskId: string, topic: string) {
+    const previous = this.unsettledRetries.get(key);
+    const attempts = (previous?.attempts ?? 0) + 1;
+    const backoffMs = Math.min(60_000, 1_000 * 2 ** Math.min(attempts - 1, 6));
+    const alerted = previous?.alerted ?? false;
+    const entry = { attempts, nextAttemptAt: Date.now() + backoffMs, alerted };
+    if (attempts >= 5 && !entry.alerted) {
+      entry.alerted = true;
+      console.error(`Outbox row ${key} (${topic}) for task ${taskId} remains unsettled after ${attempts} attempts; backing off ${backoffMs}ms`);
+    }
+    this.unsettledRetries.set(key, entry);
+  }
+  private launchActionDispatch(key: string, actionId: string) {
+    const work = (async () => {
+      try {
+        const action = this.db.need<Action>('action', actionId);
+        await this.gate(action.data.taskId).dispatch(actionId);
+        if (!this.db.db.isOpen) return;
+        this.db.db.prepare("UPDATE outbox SET state='done' WHERE id=?").run(key);
+        const finished = this.db.get('operation', key);
+        if (finished) this.db.put('operation', key, finished.revision, { ...finished.data, state: 'handled' });
+      } catch (error) {
+        if (!this.db.db.isOpen) return;
+        this.db.db.prepare("UPDATE outbox SET state='unknown' WHERE id=?").run(key);
+        const failed = this.db.get('operation', key);
+        if (failed) this.db.put('operation', key, failed.revision, { ...failed.data, state: 'unknown', error: error instanceof Fault ? error.code : 'Operation failed; reconcile before retry' });
+      }
+    })();
+    this.inFlightDispatches.add(work);
+    const finish = () => {
+      this.jobs.delete(key);
+      this.inFlightDispatches.delete(work);
+      this.evictTerminalTasks();
+    };
+    void work.then(finish, finish).catch(() => {});
+  }
   private async drainWork() {
     if (this.closing || !this.dispatchEnabled || this.maintenance.holding) return;
     try {
+      this.reconcileRunningTasks();
       expireDueApprovals(this.db);
-      const rows = this.db.db.prepare("SELECT id,topic,payload FROM outbox WHERE state='pending' AND topic!='notice' ORDER BY created_at LIMIT 20").all();
+      const PAGE_SIZE = 50;
+      const MAX_SCAN_ROWS = 2000;
+      const pageStmt = this.db.db.prepare(
+        "SELECT rowid,id,topic,payload,created_at FROM outbox WHERE state='pending' AND topic!='notice' AND (? IS NULL OR created_at > ? OR (created_at = ? AND rowid > ?)) ORDER BY created_at ASC, rowid ASC LIMIT ?",
+      );
       const blockedTasks = new Set<string>();
-      for (const row of rows) {
-        const key = String(row.id), topic = String(row.topic); if (this.jobs.has(key) || topic === 'notice') continue;
-        const data = z.record(z.string(),z.json()).parse(JSON.parse(String(row.payload)));
-        if (topic === 'task.steer') {
-          const taskId = String(data.taskId), runtime = this.runtimes.get(taskId);
-          if (blockedTasks.has(taskId)) continue;
-          if (!runtime?.isActive(taskId) && this.db.need<Task>('task', taskId).data.state === 'waiting_for_approval') { blockedTasks.add(taskId); continue; }
-          if (this.browsers?.isHeld(taskId)) { blockedTasks.add(taskId); continue; }
-          if (runtime?.isActive(taskId) && data.modelRef && !runtime.canSteer(ModelRef.parse(data.modelRef))) {
-            blockedTasks.add(taskId); continue;
+      let cursorCreatedAt: string | null = null;
+      let cursorRowId: number | null = null;
+      let scanned = 0;
+      while (scanned < MAX_SCAN_ROWS && !this.closing && this.dispatchEnabled && !this.maintenance.holding) {
+        const rows: Record<string, SQLOutputValue>[] = pageStmt.all(cursorCreatedAt, cursorCreatedAt, cursorCreatedAt, cursorRowId, PAGE_SIZE);
+        if (rows.length === 0) break;
+        const last = rows[rows.length - 1]!;
+        cursorCreatedAt = String(last.created_at);
+        cursorRowId = Number(last.rowid);
+        scanned += rows.length;
+        for (const row of rows) {
+          if (this.closing || !this.dispatchEnabled || this.maintenance.holding) break;
+          const key = String(row.id), topic = String(row.topic);
+          if (this.jobs.has(key) || topic === 'notice') continue;
+          let data: Record<string, Json>;
+          try {
+            data = z.record(z.string(),z.json()).parse(JSON.parse(String(row.payload)));
+          } catch (error) {
+            this.quarantinePoisonOutbox(key, topic, error);
+            continue;
           }
-        }
-        if (!this.db.db.prepare("UPDATE outbox SET state='claimed' WHERE id=? AND state='pending'").run(key).changes) continue;
-        this.jobs.add(key);
-        const operation = this.db.get('operation',key);
-        if (operation) this.db.put('operation',key,operation.revision,{ ...operation.data,state: 'running' });
-        try {
-          if (topic === 'action.propose') await this.gate(String(data.taskId)).propose(String(data.taskId),String(data.tool),data.arguments,String(data.operationId));
-          else if (topic === 'action.dispatch') { const action = this.db.need<Action>('action',String(data.actionId)); await this.gate(action.data.taskId).dispatch(String(data.actionId)); }
-          else if (topic === 'task.pause' || topic === 'task.cancel') await this.runtimes.get(String(data.taskId))?.abort(String(data.taskId));
-          else if (topic === 'task.steer') {
-            const taskId = String(data.taskId);
+          const restartTaskId = ['queue.steer', 'task.resume'].includes(topic) && typeof data.taskId === 'string' ? data.taskId : undefined;
+          if (typeof data.taskId === 'string' && this.restartingTasks.has(data.taskId)
+              && ['queue.steer', 'task.steer', 'task.run', 'task.resume'].includes(topic)) continue;
+          if (topic === 'action.dispatch') {
+            if (typeof data.actionId !== 'string' || !data.actionId) {
+              this.quarantinePoisonOutbox(key, topic, new Fault('invalid_outbox_payload', 'Missing actionId', 400));
+              continue;
+            }
+            if (this.inFlightDispatches.size >= Coordinator.MAX_CONCURRENT_DISPATCHES) continue;
+          }
+          if (topic === 'task.steer') {
+            if (typeof data.taskId !== 'string' || typeof data.text !== 'string') {
+              this.quarantinePoisonOutbox(key, topic, new Fault('invalid_outbox_payload', 'Invalid task.steer payload', 400));
+              continue;
+            }
+            const taskId = data.taskId, runtime = this.runtimes.get(taskId);
+            const task = this.db.get<Task>('task', taskId);
+            if (!task) {
+              this.quarantinePoisonOutbox(key, topic, new Fault('not_found', 'Task not found for task.steer', 404));
+              continue;
+            }
+            if (blockedTasks.has(taskId)) continue;
+            if (!runtime?.isActive(taskId) && task.data.state === 'waiting_for_approval') { blockedTasks.add(taskId); continue; }
+            if (this.isBrowserHeld(taskId)) { blockedTasks.add(taskId); continue; }
+            let parsedModelRef: ModelRef | undefined;
+            if (data.modelRef) {
+              try {
+                parsedModelRef = ModelRef.parse(data.modelRef);
+              } catch (error) {
+                this.quarantinePoisonOutbox(key, topic, error);
+                continue;
+              }
+            }
+            if (runtime?.isActive(taskId)) {
+              const retry = this.unsettledRetries.get(key);
+              if (retry && Date.now() < retry.nextAttemptAt) { blockedTasks.add(taskId); continue; }
+              if (runtime.state(taskId) !== 'needs_attention' && !runtime.canSteer(parsedModelRef)) {
+                blockedTasks.add(taskId); continue;
+              }
+            } else {
+              this.unsettledRetries.delete(key);
+            }
+          }
+          if (topic === 'queue.steer') {
+            if (typeof data.taskId !== 'string' || typeof data.queueItemId !== 'string') {
+              this.quarantinePoisonOutbox(key, topic, new Fault('invalid_outbox_payload', 'Invalid queue.steer payload', 400));
+              continue;
+            }
+            const taskId = data.taskId, queueItemId = data.queueItemId;
+            const item = this.db.get<QueueItem>('queue_item', queueItemId);
+            if (!item || item.data.state !== 'steering' || (data.revision !== undefined && item.revision !== data.revision)) {
+              this.db.db.prepare("UPDATE outbox SET state='done' WHERE id=? AND state='pending'").run(key);
+              this.unsettledRetries.delete(key);
+              continue;
+            }
+            const task = this.db.get<Task>('task', taskId);
+            if (!task || ['cancelled', 'completed'].includes(task.data.state)) {
+              this.queue.clearAllForTask(taskId);
+              this.db.db.prepare("UPDATE outbox SET state='done' WHERE id=? AND state='pending'").run(key);
+              this.unsettledRetries.delete(key);
+              continue;
+            }
+            if (blockedTasks.has(taskId)) continue;
+            if (this.isBrowserHeld(taskId)) {
+              this.queue.revertSteering(queueItemId, 'Hand back browser control before steering.');
+              this.db.db.prepare("UPDATE outbox SET state='done' WHERE id=? AND state='pending'").run(key);
+              this.unsettledRetries.delete(key);
+              continue;
+            }
             const runtime = this.runtimes.get(taskId);
-            if (runtime?.isActive(taskId)) await runtime.steer(taskId,String(data.text));
-            else if (this.options.worker) {
-              const task = this.db.need<Task>('task',taskId);
-              if (!['paused','cancelled','completed'].includes(task.data.state)) {
-                this.db.put('task',taskId,task.revision,{ ...task.data,state: 'running',blocker: null });
-                this.runPi(taskId,String(data.text),data.modelRef ? ModelRef.parse(data.modelRef) : undefined);
-              }
+            if (task.data.state === 'waiting_for_approval') {
+              this.queue.revertSteering(queueItemId, 'Review the pending approval before steering.');
+              this.db.db.prepare("UPDATE outbox SET state='done' WHERE id=? AND state='pending'").run(key);
+              this.unsettledRetries.delete(key);
+              continue;
+            }
+            if (runtime?.isActive(taskId)) {
+              const retry = this.unsettledRetries.get(key);
+              if (retry && Date.now() < retry.nextAttemptAt) { blockedTasks.add(taskId); continue; }
+            } else {
+              this.unsettledRetries.delete(key);
             }
           }
-          else if (topic === 'task.run' || topic === 'task.resume') {
-            const taskId = String(data.taskId), task = this.db.need<Task>('task',taskId);
-            if (task.data.state === 'queued') {
-              if (!this.options.worker) this.db.put('task',taskId,task.revision,{ ...task.data,state: 'waiting_for_capacity',blocker: 'Configure a Pi worker and select a model. Local tools can be proposed explicitly.' });
-              else {
-                this.tasks.claim(taskId,'pi-server-worker');
-                this.runPi(taskId,task.data.goal,data.modelRef ? ModelRef.parse(data.modelRef) : undefined);
-              }
+          if (topic === 'task.run' || topic === 'task.resume') {
+            if (typeof data.taskId !== 'string' || !data.taskId) {
+              this.quarantinePoisonOutbox(key, topic, new Fault('invalid_outbox_payload', 'Missing taskId', 400));
+              continue;
+            }
+            const taskId = data.taskId;
+            if (blockedTasks.has(taskId)) continue;
+            const runtime = this.runtimes.get(taskId);
+            const gate = this.gates.get(taskId);
+            if (runtime?.isActive(taskId) || gate?.isActive(taskId)) {
+              const retry = this.unsettledRetries.get(key);
+              if (retry && Date.now() < retry.nextAttemptAt) { blockedTasks.add(taskId); continue; }
+            } else {
+              this.unsettledRetries.delete(key);
             }
           }
-          this.db.db.prepare("UPDATE outbox SET state='done' WHERE id=?").run(key);
-          const finished = this.db.get('operation',key);
-          if (finished) this.db.put('operation',key,finished.revision,{ ...finished.data,state: 'handled' });
-        } catch (error) {
-          this.db.db.prepare("UPDATE outbox SET state='unknown' WHERE id=?").run(key);
-          const failed = this.db.get('operation',key);
-          if (failed) this.db.put('operation',key,failed.revision,{ ...failed.data,state: 'unknown',error: error instanceof Fault ? error.code : 'Operation failed; reconcile before retry' });
+          if (!this.db.db.prepare("UPDATE outbox SET state='claimed' WHERE id=? AND state='pending'").run(key).changes) continue;
+          this.jobs.add(key);
+          const operation = this.db.get('operation',key);
+          if (operation) this.db.put('operation',key,operation.revision,{ ...operation.data,state: 'running' });
+          if (topic === 'action.dispatch') {
+            this.launchActionDispatch(key, String(data.actionId));
+            continue;
+          }
+          if (restartTaskId) this.restartingTasks.add(restartTaskId);
+          try {
+            if (topic === 'action.propose') await this.gate(String(data.taskId)).propose(String(data.taskId),String(data.tool),data.arguments,String(data.operationId));
+            else if (topic === 'task.pause' || topic === 'task.cancel') {
+              const taskId = String(data.taskId);
+              const task = this.db.get<Task>('task', taskId);
+              const expectedState = topic === 'task.pause' ? 'paused' : 'cancelled';
+              if (task && task.data.state === expectedState && (!data.runId || data.runId === task.data.runId)) {
+                await this.runtimes.get(taskId)?.abort(taskId);
+              }
+            }
+            else if (topic === 'queue.steer') {
+              const taskId = String(data.taskId);
+              const queueItemId = String(data.queueItemId);
+              const item = this.db.get<QueueItem>('queue_item', queueItemId);
+              if (item && item.data.state === 'steering') {
+                // Steering always stops any active or frozen run cleanly, then restarts with the
+                // steered prompt on the chosen model using the saved session history.
+                const settled = await this.stopActiveRunForRestart(taskId);
+                const currentItem = this.db.get<QueueItem>('queue_item', queueItemId);
+                if (currentItem?.revision !== item.revision || currentItem.data.state !== 'steering') {
+                  if (!this.queue.list(taskId).some(candidate => candidate.data.state === 'steering')) {
+                    this.holdStoppedTask(taskId, settled ? null : 'Previous run did not stop in time. Check its outstanding work and try again.');
+                  }
+                } else {
+                  if (!settled) {
+                    const prevAttempts = this.unsettledRetries.get(key)?.attempts ?? 0;
+                    if (prevAttempts + 1 >= Coordinator.MAX_STEER_SETTLE_RETRIES) {
+                      const blocker = 'Previous run did not stop in time. Check its outstanding work and try again.';
+                      this.queue.revertSteering(queueItemId, blocker);
+                      this.holdStoppedTask(taskId, blocker);
+                    } else {
+                      this.db.db.prepare("UPDATE outbox SET state='pending' WHERE id=?").run(key);
+                      this.scheduleUnsettledRetry(key, taskId, topic);
+                      blockedTasks.add(taskId);
+                      continue;
+                    }
+                  } else {
+                    this.requireSteerAvailable(taskId, this.db.need<Task>('task', taskId).data);
+                    if (this.closing) {
+                      this.queue.revertSteering(queueItemId);
+                    } else if (this.options.worker) {
+                      const dispatched = this.queue.dispatch(queueItemId, {
+                        delivery: 'steer',
+                        setTaskRunning: true,
+                        resolveNotices: () => this.resolveBrowserNotices(taskId, 'owner_steered'),
+                      });
+                      if (dispatched) {
+                        const browserPrompt = `${dispatched.item.text}\n\n[The remote Chrome browser is still open. Call browser.observe before acting.]`;
+                        const prompt = this.browsers?.isOpen(taskId) && browserPrompt.length <= 20000 ? browserPrompt : dispatched.item.text;
+                        blockedTasks.add(taskId);
+                        this.runPi(taskId, prompt, dispatched.modelRef);
+                      }
+                    } else {
+                      this.queue.dispatch(queueItemId, { delivery: 'steer', setTaskRunning: false });
+                    }
+                  }
+                }
+              }
+            }
+            else if (topic === 'task.steer') {
+              const taskId = String(data.taskId);
+              const runtime = this.runtimes.get(taskId);
+              let steered = false;
+              if (runtime?.state(taskId) === 'needs_attention') {
+                await runtime.probe(taskId);
+                if (runtime.isActive(taskId)) {
+                  this.db.db.prepare("UPDATE outbox SET state='pending' WHERE id=?").run(key);
+                  this.scheduleUnsettledRetry(key, taskId, topic);
+                  blockedTasks.add(taskId);
+                  continue;
+                }
+              } else if (runtime?.isActive(taskId)) {
+                try {
+                  await runtime.steer(taskId, String(data.text));
+                  steered = true;
+                } catch (error) {
+                  const ended = error instanceof ManagementError && ['worker_not_running', 'worker_run_unavailable'].includes(error.code);
+                  if (!ended) throw error;
+                  if (runtime.isActive(taskId)) {
+                    // Run finished on the worker while coordinator poll is settling; retry with backoff.
+                    this.db.db.prepare("UPDATE outbox SET state='pending' WHERE id=?").run(key);
+                    this.scheduleUnsettledRetry(key, taskId, topic);
+                    blockedTasks.add(taskId);
+                    continue;
+                  }
+                }
+              }
+              if (!steered && this.options.worker) {
+                const task = this.db.need<Task>('task',taskId);
+                if (!['cancelled','completed'].includes(task.data.state)) {
+                  const wasPaused = task.data.state === 'paused';
+                  const modelRef = data.modelRef ? ModelRef.parse(data.modelRef) : undefined;
+                  this.db.put('task',taskId,task.revision,{
+                    ...task.data,
+                    state: 'running',
+                    blocker: null,
+                    ...(modelRef ? { provider: modelRef.providerId, model: modelRef.modelId } : {}),
+                  });
+                  this.resolveBrowserNotices(taskId, 'owner_steered');
+                  const prompt = wasPaused && this.browsers?.isOpen(taskId)
+                    ? `${String(data.text)}\n\n[Note: The remote Chrome browser is still open. Call browser.observe first to inspect the current screen, active tab, and URL before acting.]`
+                    : String(data.text);
+                  blockedTasks.add(taskId);
+                  this.runPi(taskId,prompt,modelRef);
+                }
+              }
+            }
+            else if (topic === 'task.run' || topic === 'task.resume') {
+              const taskId = String(data.taskId), task = this.db.need<Task>('task',taskId);
+              if (task.data.state === 'queued' && (!data.runId || data.runId === task.data.runId)) {
+                if (!this.options.worker) this.db.put('task',taskId,task.revision,{ ...task.data,state: 'waiting_for_capacity',blocker: 'Configure a Pi worker and select a model. Local tools can be proposed explicitly.' });
+                else {
+                  const runtime = this.runtimes.get(taskId);
+                  const gate = this.gates.get(taskId);
+                  const resumeModelRef = data.modelRef ? ModelRef.parse(data.modelRef) : undefined;
+                  const forceRestart = topic === 'task.resume';
+                  if (!forceRestart && runtime?.isRunning(taskId)) {
+                    this.syncRunningTask(taskId);
+                  } else {
+                    if (forceRestart && (runtime?.isActive(taskId) || gate?.isActive(taskId))) {
+                      await this.stopActiveRunForRestart(taskId);
+                    } else if (runtime?.state(taskId) === 'needs_attention') {
+                      await runtime.probe(taskId);
+                    }
+                    const current = this.db.need<Task>('task', taskId);
+                    if (this.closing || current.data.state !== 'queued' || current.data.runId !== task.data.runId) {
+                      this.unsettledRetries.delete(key);
+                    } else if (!forceRestart && runtime?.isRunning(taskId)) {
+                      this.syncRunningTask(taskId);
+                    } else if (runtime?.isActive(taskId) || gate?.isActive(taskId)) {
+                      if (forceRestart && (this.unsettledRetries.get(key)?.attempts ?? 0) + 1 >= Coordinator.MAX_STEER_SETTLE_RETRIES) {
+                        this.db.put('task', taskId, current.revision, { ...current.data, state: 'interrupted', blocker: 'The previous run did not stop in time. Check its outstanding work and try again.' });
+                      } else {
+                        this.db.db.prepare("UPDATE outbox SET state='pending' WHERE id=?").run(key);
+                        this.scheduleUnsettledRetry(key, taskId, topic);
+                        blockedTasks.add(taskId);
+                        continue;
+                      }
+                    } else {
+                      this.tasks.claim(taskId,'pi-server-worker');
+                      const prompt = forceRestart ? this.resumePrompt(taskId, current.data, data.resumePrompt) : current.data.goal;
+                      blockedTasks.add(taskId);
+                      this.runPi(taskId,prompt,resumeModelRef);
+                    }
+                  }
+                }
+              }
+            }
+            this.unsettledRetries.delete(key);
+            this.db.db.prepare("UPDATE outbox SET state='done' WHERE id=?").run(key);
+            const finished = this.db.get('operation',key);
+            if (finished) this.db.put('operation',key,finished.revision,{ ...finished.data,state: 'handled' });
+          } catch (error) {
+            this.unsettledRetries.delete(key);
+            if (topic === 'queue.steer' && typeof data.queueItemId === 'string') {
+              this.queue.revertSteering(data.queueItemId, error instanceof Fault ? error.code : 'Steer failed; try again');
+            }
+            this.db.db.prepare("UPDATE outbox SET state='unknown' WHERE id=?").run(key);
+            const failed = this.db.get('operation',key);
+            if (failed) this.db.put('operation',key,failed.revision,{ ...failed.data,state: 'unknown',error: error instanceof Fault ? error.code : 'Operation failed; reconcile before retry' });
+          }
+          finally {
+            this.jobs.delete(key);
+            if (restartTaskId) this.restartingTasks.delete(restartTaskId);
+          }
         }
-        finally { this.jobs.delete(key); }
+        if (rows.length < PAGE_SIZE) break;
       }
+      this.drainQueuedFollowUps(blockedTasks);
     } finally {
       this.evictTerminalTasks();
     }

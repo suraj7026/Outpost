@@ -3,7 +3,7 @@ import { call, nativeApp, recordedPreview } from "./api";
 import type { Appearance } from "./appearance";
 import { useSidebarMotion } from "./useSidebarMotion";
 
-export function useSidebar(appearance: Appearance, narrow: boolean) {
+export function useSidebar(appearance: Appearance, narrow: boolean, suppressed = false) {
   const [peek, setPeek] = useState(false);
   const [nativeError, setNativeError] = useState("");
   const panel = useRef<HTMLElement>(null);
@@ -12,8 +12,8 @@ export function useSidebar(appearance: Appearance, narrow: boolean) {
   const keyboard = useRef(false);
   const chromeQueue = useRef<Promise<void>>(Promise.resolve());
   const pinned = !appearance.sidebarCollapsed;
-  const docked = pinned && !narrow;
-  const visible = docked || peek;
+  const docked = pinned && !narrow && !suppressed;
+  const visible = !suppressed && (docked || peek);
   const motion = useSidebarMotion(panel, visible);
   const native = nativeApp() && !recordedPreview() && navigator.userAgent.includes("Macintosh");
   const latest = useRef({ pinned, visible });
@@ -26,7 +26,7 @@ export function useSidebar(appearance: Appearance, narrow: boolean) {
     }
   };
   const reveal = (fromKeyboard = false) => {
-    if (document.querySelector("dialog[open]")) return;
+    if (suppressed || document.querySelector("dialog[open]")) return;
     cancel(); keyboard.current = fromKeyboard; setPeek(true);
     if (fromKeyboard) requestAnimationFrame(() => panel.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true }));
   };
@@ -38,7 +38,7 @@ export function useSidebar(appearance: Appearance, narrow: boolean) {
       if (!pointerInside.current && !hasKeyboardFocus() && !latest.current.pinned) dismiss();
     }, 350);
   };
-  useEffect(() => { dismiss(); }, [narrow]);
+  useEffect(() => { dismiss(); }, [narrow, suppressed]);
   useEffect(() => () => cancel(), []);
   useEffect(() => {
     const blur = () => { if (!latest.current.pinned) dismiss(); };
@@ -95,7 +95,11 @@ export function useSidebar(appearance: Appearance, narrow: boolean) {
     panel, pinned, docked, visible, nativeError, ...motion,
     reveal, dismiss,
     close: () => { appearance.setSidebarCollapsed(true); dismiss(); },
-    toggle: () => visible ? (appearance.setSidebarCollapsed(true), dismiss()) : reveal(true),
+    toggle: () => {
+      if (suppressed) return;
+      if (visible) { appearance.setSidebarCollapsed(true); dismiss(); }
+      else reveal(true);
+    },
     pin: () => { appearance.setSidebarCollapsed(false); setPeek(true); },
     pointerInteraction: () => { keyboard.current = false; },
     enter: () => { pointerInside.current = true; cancel(); },

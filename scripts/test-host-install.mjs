@@ -129,22 +129,21 @@ console.log(value.environmentId);
   check(again.state === 'ready' && again.environmentId === request.environmentId, 'Repeated launch only reads its existing receipt');
   check(inside(['systemctl', 'is-enabled', 'outpost-native-coordinator', 'outpost-native-worker']).trim() === 'enabled\nenabled', 'Both non-root services are enabled at boot');
   const confined = ['systemd-run', '--wait', '--pipe', '--property=User=outpost-coord', '--property=Group=outpost-coord', '--property=SupplementaryGroups=outpost-workspaces', '--property=UMask=0007', '--property=NoNewPrivileges=yes', '--property=PrivateTmp=yes', '--property=ProtectSystem=strict', '--property=ProtectHome=yes', '--property=MemoryMax=40%', `--property=ReadWritePaths=/var/lib/outpost-native/coordinator /var/lib/outpost-native/workspaces`, `--property=WorkingDirectory=/opt/outpost-native/releases/${manifest.id}`, '--setenv=HOME=/var/lib/outpost-native/coordinator'];
-  inside([...confined, node, '--import', 'tsx', '--input-type=module', '-e', "import {Workspace} from './server/artifacts/files.ts';process.umask(0o007);new Workspace('/var/lib/outpost-native/workspaces/fixture-task',true).write('proof.txt','coordinator',null);"]);
+  inside([...confined, node, '--input-type=module', '-e', "import {Workspace} from './server/artifacts/files.js';process.umask(0o007);new Workspace('/var/lib/outpost-native/workspaces/fixture-task',true).write('proof.txt','coordinator',null);"]);
   check(inside(['runuser', '-u', 'outpost-pi', '--', 'python3', '-c', "from pathlib import Path;p=Path('/var/lib/outpost-native/workspaces/fixture-task/proof.txt');assert p.read_text()=='coordinator';p.write_text('worker');print('shared-ok')"]).trim() === 'shared-ok', 'Real service identities share only the group-writable task workspace');
   check(statusCode(() => inside(['runuser', '-u', 'outpost-pi', '--', 'test', '-r', '/etc/outpost-native/coordinator/host-token'])) === 1, 'Pi worker cannot read root executor credentials');
   check(inside(['curl', '--silent', '-o', '/dev/null', '-w', '%{http_code}', '-X', 'POST', 'http://127.0.0.1:4519/execute']).trim() === '401', 'Root executor rejects unauthenticated requests');
   check(inside(['ss', '-ltnH', 'sport = :4519']).includes('127.0.0.1:4519'), 'Native root executor listens only on host loopback');
-  const hostSmoke = `import {readFileSync} from 'node:fs';import {randomUUID} from 'node:crypto';import {Ledger} from './server/core/ledger.ts';import {Gate} from './server/policy/trust.ts';import {registerHosts} from './server/operations/hosts.ts';
+  const hostSmoke = `import {readFileSync} from 'node:fs';import {randomUUID} from 'node:crypto';import {Ledger} from './server/core/ledger.js';import {Gate} from './server/policy/trust.js';import {registerHosts} from './server/operations/hosts.js';
 const db=new Ledger('/var/lib/outpost-native/coordinator/host-control-fixture.sqlite'), task=randomUUID();
 try {db.put('policy',task,0,{mode:'full_control'});const gate=new Gate(db,undefined,true);registerHosts(gate,{token:readFileSync('/etc/outpost-native/coordinator/host-token','utf8').trim(),endpoints:{local:'http://127.0.0.1:4519'}},task);
 const action=await gate.propose(task,'host.execute',{host:'local',command:'/usr/bin/id -u; /usr/bin/test -r /etc/shadow && printf "host-files-readable\\\\n"; /usr/bin/systemctl is-active fixture-legacy'}), result=await gate.dispatch(action.id);
 if(result.data.state!=='succeeded'||result.data.result.exitCode!==0||result.data.result.stdout!=='0\\n'+'host-files-readable\\n'+'active\\n')throw Error('Host access evidence failed: '+JSON.stringify(result.data));console.log('root-gate-ok');}finally{db.close()}`;
-  check(inside([...confined, node, '--import', 'tsx', '--input-type=module', '-e', hostSmoke]).includes('root-gate-ok'), 'Non-root coordinator performs gated root host inspection with recorded evidence');
+  check(inside([...confined, node, '--input-type=module', '-e', hostSmoke]).includes('root-gate-ok'), 'Non-root coordinator performs gated root host inspection with recorded evidence');
   check(inside(['systemctl', 'is-enabled', 'outpost-native-host']).trim() === 'enabled', 'Full server control persists across boots');
   if (request.browser) {
-    const smoke = "import {openBrowser} from './server/browser/engine.ts';const browser=await openBrowser();try{const page=await browser.newPage();await page.setContent('<input aria-label=proof>');await page.fill('input','native-install');if(await page.inputValue('input')!=='native-install'||(await page.screenshot()).length<1000||!(await page.evaluate(()=>navigator.userAgent)).includes('Firefox/'))throw Error('Browser verification failed');console.log('camoufox-ok')}finally{await browser.close()}";
-    check(inside([...confined, `--setenv=XDG_CACHE_HOME=/opt/outpost-native/releases/${manifest.id}/browsers`, node, '--import', 'tsx', '--input-type=module', '-e', smoke], { timeout: 180000 }).includes('camoufox-ok'), 'Installed Camoufox renders, accepts input and captures screenshots under service confinement');
-    check(inside([...confined, `/opt/outpost-native/releases/${manifest.id}/server/browser-engine/.venv/bin/python`, '-c', "from importlib.metadata import version;print(version('camoufox'))"], { timeout: 180000 }).includes('0.5.9'), 'Private pinned Camoufox launcher imports successfully');
+    const smoke = "import {launchTaskBrowser} from './server/browser/engine.js';const driver=await launchTaskBrowser({profileDir:'/var/lib/outpost-native/coordinator/chrome-profiles/smoke',enableVnc:true});try{const obs=await driver.observe({includeImage:true});if(obs.url!=='about:blank'||obs.text||!obs.imageBase64||(!driver.info.vncSocketPath&&!driver.info.vncPort))throw Error('Chrome X11 verification failed');console.log('chrome-x11-ok')}finally{await driver.close()}";
+    check(inside([...confined, node, '--input-type=module', '-e', smoke], { timeout: 180000 }).includes('chrome-x11-ok'), 'Installed Chrome renders and exposes a live VNC endpoint under service confinement');
   }
   const conflict = { ...request, operationId: randomUUID(), environmentId: randomUUID() };
   inside(['/usr/bin/python3', '/test/host_install.py', '--bootstrap'], { input: Buffer.concat([Buffer.from(JSON.stringify(conflict) + '\n'), archive]) });
@@ -156,14 +155,6 @@ if(result.data.state!=='succeeded'||result.data.result.exitCode!==0||result.data
   }
   check(refused.state === 'failed' && refused.completedSteps === 0, 'A second independent install refuses occupied native paths without overwriting the first');
   check(inside([node, '/test/verify.mjs']).trim() === request.environmentId, 'Refused installation leaves the existing enrollment and running services intact');
-  if (process.env.OUTPOST_TEST_MAINTENANCE === '1') {
-    const { qualifyMaintenance } = await import('./qualify-maintenance-vm.mjs');
-    await qualifyMaintenance({ root, inside, raw, node, manifest, request, check });
-  }
-  if (process.env.OUTPOST_TEST_BRIDGE_PACKAGE && process.env.OUTPOST_TEST_BRIDGE_SOURCE) {
-    const { qualifyNativeBridge } = await import('./qualify-native-bridge-vm.mjs');
-    await qualifyNativeBridge({ root, inside, node, manifest, check, packageDirectory: process.env.OUTPOST_TEST_BRIDGE_PACKAGE, sourceArchive: process.env.OUTPOST_TEST_BRIDGE_SOURCE });
-  }
   const bootID = inside(['cat', '/proc/sys/kernel/random/boot_id']).trim();
   inside(['systemctl', 'reboot']);
   let verified = false;

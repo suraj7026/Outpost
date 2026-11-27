@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { Ledger } from '../core/ledger.js';
 import { id } from '../core/contracts.js';
-import { EnvironmentDescriptor } from '../environment/contracts.js';
+import { EnvironmentDescriptor, httpRequestSigningPayload } from '../environment/contracts.js';
 import { RecoveryReport } from '../diagnostics/recovery.js';
 import { Coordinator } from './coordinator.js';
 import { httpServer } from './http.js';
@@ -46,7 +46,7 @@ function command(environment: Fixture, owner: ReturnType<typeof device>, taskId:
 function request(environment: Fixture, path: string, value: object, owner: ReturnType<typeof device>, signedValue: object = value) {
   return fetch(environment.base + path, {
     method: 'POST', body: JSON.stringify(value),
-    headers: { 'content-type': 'application/json', 'x-outpost-signature': sign(null, Buffer.from(JSON.stringify(signedValue)), owner.keys.privateKey).toString('base64') },
+    headers: { 'content-type': 'application/json', 'x-outpost-signature': sign(null, httpRequestSigningPayload('POST', path, Buffer.from(JSON.stringify(signedValue))), owner.keys.privateKey).toString('base64') },
   });
 }
 async function pair(environment: Fixture, owner: ReturnType<typeof device>) {

@@ -60,7 +60,7 @@ export async function call<T>(
 // The immutable owner is captured before any await (including file reads/hashing).
 export type EnvironmentId = string | null; // null is the explicit, unbound legacy slot.
 type ServerCall = "connection_info" | "query" | "send_command" | "retry_command" |
-  "agent_request" | "browser_request" | "enroll_device" | "disconnect" | "connection_policy" | "stream_events" | "artifact" | "save_artifact" | "save_workspace_file";
+  "agent_request" | "browser_request" | "browser_vnc_url" | "enroll_device" | "disconnect" | "connection_policy" | "stream_events" | "artifact" | "save_artifact" | "save_workspace_file";
 export function environmentApi(environmentId: EnvironmentId) {
   const request = <T>(command: ServerCall, args: Record<string, unknown> = {}) =>
     call<T>(environmentId === null ? command : `environment_${command}`,
@@ -78,6 +78,10 @@ export function environmentApi(environmentId: EnvironmentId) {
     browserRequest: <T>(payload: Record<string, unknown>) => {
       if (recordedPreview() || !nativeApp()) return Promise.reject(new Error("Browser control requires the connected desktop app."));
       return request<T>("browser_request", { payload });
+    },
+    browserVncUrl: (ticket: string) => {
+      if (recordedPreview() || !nativeApp()) return Promise.reject(new Error("Live browser stream requires the connected desktop app."));
+      return request<string>("browser_vnc_url", { ticket });
     },
     send,
     disconnect: (pause = false) => !nativeApp() || recordedPreview() ? Promise.resolve() : request<void>("disconnect", pause && environmentId !== null ? { pause: true } : {}),

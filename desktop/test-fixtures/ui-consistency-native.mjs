@@ -70,6 +70,7 @@ export function installUiConsistencyNative({ registry, states }) {
       if (command === 'environment_list') return { registry: copy(registry), legacy: { endpoint: null, pending: false } };
       if (command === 'setup_list') return [];
       if (['automatic_updates_status', 'automatic_updates_tick'].includes(command)) return { enabled: false, targets: [], activeEnvironmentId: null, servers: [] };
+      if (['server_update_status', 'server_update_check'].includes(command)) return { environmentId: args.environmentId, bundled: { id: 'host-aaaaaaaaaaaaaaaaaaaa', size: 1024, sha256: 'a'.repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: 'host-aaaaaaaaaaaaaaaaaaaa', previousRelease: null, state: 'idle', stage: 'Ready', operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
       if (command === 'connection_info') return { endpoint: null, pending: false, nativeSidebar: false };
       if (command === 'disconnect' && !args.pause) return;
       if (command === 'environment_select' && states[args.environmentId]) { registry.selectedEnvironmentId = args.environmentId; return copy(registry); }

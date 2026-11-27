@@ -22,9 +22,10 @@
   --danger: #f3a49e;
 
   --ease: cubic-bezier(.2, .8, .2, 1);
+  --type-scale: 1;
   color: var(--text);
   background: var(--bg);
-  font-size: 14px;
+  font-size: calc(14px * var(--type-scale));
 }
 * {
   box-sizing: border-box;

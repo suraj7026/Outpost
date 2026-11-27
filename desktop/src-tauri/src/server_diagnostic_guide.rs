@@ -66,7 +66,7 @@ os.close(fd)"#,
         serde_json::to_string(file).expect("fixed source"), limit, if private { "True" } else { "False" });
     let mut args = Vec::new();
     if private {
-        args.extend(["sudo".into(), "--".into()]);
+        args.extend(["/usr/bin/sudo".into(), "--".into()]);
     }
     args.extend([
         "/usr/bin/python3".into(),

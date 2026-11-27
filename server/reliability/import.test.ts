@@ -4,11 +4,13 @@ import { mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync, readdir
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createCipheriv, createDecipheriv } from 'node:crypto';
+import { createCipheriv, createDecipheriv, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { Ledger } from '../core/ledger.js';
 import { Artifacts } from '../artifacts/files.js';
 import { MemoryStore } from '../memory/memory.js';
+import { Coordinator } from '../gateway/coordinator.js';
+import { initializeInstallation } from '../environment/initialize.js';
 import { createBackup } from './backup.js';
 import { dryRun } from './import/dry-run.js';
 import { hashJson, sha, strictJson, pathStamp, readStable, directoryNames, filenameText } from './import/manifest.js';
@@ -379,4 +381,37 @@ test('import source: accepts both legacy v1 without records_kind_updated and ind
     mutate(f.path, 'CREATE INDEX records_kind_updated ON records(kind)');
     assert.throws(() => dryRun(f.source), /unsupported_schema/);
   } finally { f.clean(); }
+});
+
+test('import source: accepts real initialized Coordinator SQLite database with installation_identity, credential_leases and ledger_meta', () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'outpost-import-real-coord-'));
+  const dbPath = join(root, 'ledger.sqlite');
+  const artifactsDir = join(root, 'artifacts');
+  try {
+    const keys = generateKeyPairSync('ed25519');
+    const pub = keys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64');
+    const envId = randomUUID(), deviceId = randomUUID();
+    initializeInstallation(root, { environmentId: envId, deviceId, publicKey: pub, name: 'Real Desktop' });
+
+    const db = new Ledger(dbPath);
+    const coordinator = new Coordinator(db, root);
+    const taskId = randomUUID();
+    coordinator.tasks.create(taskId, { goal: 'Real installation task', profile: 'code' });
+    coordinator.artifacts.publish(taskId, 'evidence.txt', 'text/plain', Buffer.from('real-evidence'));
+    db.db.prepare('INSERT INTO credential_leases(id, device_id, expires_at) VALUES(?,?,?)').run(randomUUID(), deviceId, Date.now() + 30_000);
+    db.compact({ retainEventsCount: 1 });
+    coordinator.live.close();
+    db.db.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;');
+    db.close();
+
+    const manifest = dryRun({ type: 'sqlite', database: dbPath, artifactRoot: artifactsDir, frozen: true });
+    assert.equal(manifest.schema.version, 1);
+    assert.equal(manifest.tables.installation_identity?.count, 1);
+    assert.equal(manifest.tables.credential_leases?.count, 1);
+    assert.equal(manifest.tables.ledger_meta?.count, 1);
+    assert.equal(manifest.files.filter(file => file.role === 'published').length, 1);
+    assert.ok(!JSON.stringify(manifest).includes(envId));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

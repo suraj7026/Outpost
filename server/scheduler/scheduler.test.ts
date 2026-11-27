@@ -26,12 +26,19 @@ test('persisted schedules normalize legacy child modes when fired, without dupli
   } finally { db.close(); }
 });
 
-test('server scheduling coalesces missed runs without duplicate tasks and quiet monitors stay quiet',() => {
+test('server scheduling defaults to auto, honors explicit full_control, coalesces missed runs and keeps quiet monitors quiet',() => {
   const db = new Ledger(), scheduler = new Scheduler(db,new Tasks(db));
-  scheduler.save('routine',0,{ name: 'Inspect',timezone: 'UTC',nextAt: 1000,intervalMs: 60000,missed: 'coalesce',task: { goal: 'Inspect service',profile: 'operations' } });
-  assert.equal(scheduler.tick(181000).length,1); assert.equal(scheduler.tick(181000).length,0);
-  assert.equal(db.list('task').length,1); assert.equal(db.list('policy')[0]?.data.mode,'full_control');
-  assert.equal(scheduler.changed('site','one'),false); assert.equal(scheduler.changed('site','one'),false); assert.equal(scheduler.changed('site','two'),true); db.close();
+  try {
+    scheduler.save('routine',0,{ name: 'Inspect',timezone: 'UTC',nextAt: 1000,intervalMs: 60000,missed: 'coalesce',task: { goal: 'Inspect service',profile: 'operations' } });
+    const started = scheduler.tick(181000);
+    assert.equal(started.length,1); assert.equal(scheduler.tick(181000).length,0);
+    assert.equal(db.list('task').length,1); assert.equal(db.need('policy',started[0]!).data.mode,'auto');
+    scheduler.save('explicit-full',0,{ name: 'Full control job',timezone: 'UTC',nextAt: 1000,intervalMs: null,missed: 'coalesce',task: { goal: 'Run with full control',profile: 'operations',mode: 'full_control' } });
+    const fullStarted = scheduler.tick(1000);
+    assert.equal(fullStarted.length,1);
+    assert.equal(db.need('policy',fullStarted[0]!).data.mode,'full_control');
+    assert.equal(scheduler.changed('site','one'),false); assert.equal(scheduler.changed('site','one'),false); assert.equal(scheduler.changed('site','two'),true);
+  } finally { db.close(); }
 });
 
 test('calendar 0 9 * * 1-5 in America/New_York stays at 09:00 local time across spring-forward and fall-back DST', () => {
@@ -323,5 +330,45 @@ test('Scheduler.delete enforces expectedRevision, emits automation.deleted, and 
     assert.deepEqual(scheduler.tick(Date.parse('2026-03-06T14:00:00Z')), []);
     assert.equal(db.list('task').length, 0);
     assert.throws(() => scheduler.delete('to-delete', deleted.revision), { code: 'not_found' });
+  } finally { db.close(); }
+});
+
+test('Scheduler.tick() isolates corrupt automations so healthy automations still execute', () => {
+  const db = new Ledger(), scheduler = new Scheduler(db, new Tasks(db));
+  const dueAt = Date.parse('2026-06-01T09:00:00Z');
+  try {
+    // Inject a corrupt persisted automation record directly into the ledger.
+    db.put('automation', 'corrupt-cron', 0, {
+      name: 'Broken cron',
+      timezone: 'Invalid/Timezone',
+      nextAt: dueAt,
+      intervalMs: null,
+      missed: 'coalesce',
+      paused: false,
+      calendar: { kind: 'cron', expression: 'invalid cron expr', timezone: 'Invalid/Timezone', gap: 'skip', fold: 'earlier' },
+      task: { goal: 'Broken task', profile: 'operations' },
+    });
+    scheduler.save('healthy-job', 0, {
+      name: 'Healthy job',
+      timezone: 'UTC',
+      nextAt: dueAt,
+      intervalMs: 60_000,
+      missed: 'coalesce',
+      task: { goal: 'Healthy task', profile: 'operations' },
+    });
+
+    const started = scheduler.tick(dueAt);
+    assert.equal(started.length, 1);
+    assert.equal(db.need('task', started[0]!).data.goal, 'Healthy task');
+
+    const broken = db.need('automation', 'corrupt-cron');
+    assert.equal(broken.data.paused, true);
+    assert.equal(broken.data.errorCount, 1);
+    assert.ok(typeof broken.data.lastError === 'string' && broken.data.lastError.length > 0);
+    assert.ok(typeof broken.data.retryAfter === 'number' && broken.data.retryAfter > dueAt);
+
+    // Next tick continues executing healthy automations without throwing.
+    const nextStarted = scheduler.tick(dueAt + 60_000);
+    assert.equal(nextStarted.length, 1);
   } finally { db.close(); }
 });

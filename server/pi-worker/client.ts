@@ -11,10 +11,11 @@ export class WorkerClient {
       || token.length < 32) throw managementError('invalid_worker_connection');
     this.endpoint = `${url.origin}/v1`;
   }
-  async request(input: z.input<typeof WorkerRequest>): Promise<unknown> {
+  async request(input: z.input<typeof WorkerRequest>, signal?: AbortSignal): Promise<unknown> {
     const payload = JSON.stringify(WorkerRequest.parse(input));
-    if (Buffer.byteLength(payload) > 1024 * 1024) throw managementError('worker_request_too_large');
-    const response = await fetch(this.endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+    if (Buffer.byteLength(payload) > 4 * 1024 * 1024) throw managementError('worker_request_too_large');
+    const timeout = AbortSignal.timeout(20000);
+    const response = await fetch(this.endpoint, { method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${this.token}` }, body: payload });
     const chunks: Uint8Array[] = []; let length = 0;
     if (response.body) for await (const bytes of response.body) {

@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef } from 'react';
+import { memo, useContext, useMemo, useRef } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowUpRight, ChevronRight, FileText, UserRound } from 'lucide-react';
@@ -8,10 +8,11 @@ import { call } from './api';
 import { text, type ServerRecord } from './types';
 import type { Connection } from './useConnection';
 import { groupConversation, linkedToolStreams, type ConversationGroup } from './conversation-model';
+import { friendlyErrorCopy, isRawActionJson } from './layman-copy';
 import ExecutionEntry from './ExecutionEntry';
 import ActivityGroup, { type ActivityGroupMemory } from './ActivityGroup';
 import { activityChunks, isExecutionRecord } from './activity-model';
-import { ThinkingIndicator, useConversationDisclosure, type ExecutionViewState } from './conversation-detail';
+import { ConversationDetailContext, ThinkingIndicator, useConversationDisclosure, type ExecutionViewState } from './conversation-detail';
 import OutpostMark from './OutpostMark';
 import SubagentCard from './subagents/SubagentCard';
 import { isSubagentRecord, subagentRun, type SubagentRun } from './subagents/model';
@@ -57,14 +58,21 @@ function RunReasoning({ records }: { records: ServerRecord[] }) {
 }
 
 
-function Run({ group, connection, streams, onReview, onOpenFile, onOpenSubagent }: {
+function Run({ group, connection, streams, taskState, hasTaskBlocker, onReview, onOpenFile, onOpenSubagent, onRetryTask, retryLabel, onOpenBrowser }: {
   group: Extract<ConversationGroup, { kind: 'run' }>;
   connection: Connection;
   streams: Map<string, ServerRecord[]>;
+  taskState?: string;
+  hasTaskBlocker?: boolean;
   onReview: (record: ServerRecord) => void;
   onOpenFile?: (selection: WorkspaceSelection) => void;
   onOpenSubagent?: OpenSubagent;
+  onRetryTask?: () => void;
+  retryLabel?: string;
+  onOpenBrowser?: () => void;
 }) {
+  const detail = useContext(ConversationDetailContext);
+  const taskActive = ['running', 'queued', 'reconciling'].includes(taskState ?? '');
   const executionKeys = useRef(new Map<string, string>());
   const executionOrder = useRef(new Map<string, number>());
   const rowViews = useRef(new Map<string, ExecutionViewState>());
@@ -99,10 +107,49 @@ function Run({ group, connection, streams, onReview, onOpenFile, onOpenSubagent 
       const key = executionKey(record);
       return <ExecutionEntry key={key} viewState={rowView(key)} record={record} streams={streams.get(record.id) ?? []} onReview={onReview} />;
     }
+    const rawText = text(record, 'text');
+    const rawError = text(record, 'error') || (text(record, 'stopReason') === 'error' ? 'Response failed.' : '');
+    const interrupted = record.data.interrupted === true || text(record, 'stopReason') === 'aborted';
+    const compact = detail === 'compact';
+    const tuckedJson = compact && rawText.trim() && isRawActionJson(rawText);
+    const errorNotice = rawError && compact ? friendlyErrorCopy(rawError) : null;
     return <div className="run-message" data-record-id={record.id} key={record.id}>
-      {text(record, 'text').trim() && <MessageText record={record} onError={connection.setError} onOpenFile={onOpenFile} />}
-      {(record.data.interrupted === true || text(record, 'stopReason') === 'aborted') && <p className="small">Interrupted · partial output retained</p>}
-      {(text(record, 'error') || text(record, 'stopReason') === 'error') && <p className="error-text">{text(record, 'error') || 'Response failed.'}</p>}
+      {rawText.trim() && (tuckedJson ? (
+        <details className="message-technical-json">
+          <summary><ChevronRight size={13} className="disclosure" aria-hidden="true" />Technical output</summary>
+          <pre tabIndex={0}>{rawText}</pre>
+        </details>
+      ) : (
+        <MessageText record={record} onError={connection.setError} onOpenFile={onOpenFile} />
+      ))}
+      {interrupted && !errorNotice && <p className="small">Interrupted · partial output retained</p>}
+      {rawError && (errorNotice ? (
+        <div className="task-status-card" role="status">
+          <div className="task-status-card-main">
+            <div className="task-status-card-head">
+              <strong className="task-status-card-title">{errorNotice.title}</strong>
+              <span className="task-status-pill" data-tone={taskActive || errorNotice.kind === 'active' ? 'positive' : 'warning'}>
+                {taskActive ? 'Retrying' : errorNotice.badge}
+              </span>
+            </div>
+            <p>{errorNotice.body}</p>
+            {errorNotice.technical && (
+              <details className="task-status-technical">
+                <summary><ChevronRight size={12} className="disclosure" aria-hidden="true" />Technical details</summary>
+                <pre>{errorNotice.technical}</pre>
+              </details>
+            )}
+          </div>
+          {!taskActive && !hasTaskBlocker && (onRetryTask || onOpenBrowser) && (
+            <div className="task-status-card-actions">
+              {onRetryTask && <button type="button" className="primary" onClick={onRetryTask}>{retryLabel || 'Try again'}</button>}
+              {onOpenBrowser && <button type="button" className="task-status-ghost" onClick={onOpenBrowser}>Open browser</button>}
+            </div>
+          )}
+        </div>
+      ) : (
+        <p className="error-text">{rawError}</p>
+      ))}
       {record.data.outputTruncated === true && <p className="small">Display limited to 128 KiB per text channel; full finalized context remains in the Pi session.</p>}
     </div>;
   };
@@ -130,12 +177,17 @@ function Run({ group, connection, streams, onReview, onOpenFile, onOpenSubagent 
   </article>;
 }
 
-const TaskConversation = memo(function TaskConversation({ records, connection, onReview, onOpenFile, onOpenSubagent }: {
+const TaskConversation = memo(function TaskConversation({ records, connection, taskState, hasTaskBlocker, onReview, onOpenFile, onOpenSubagent, onRetryTask, retryLabel, onOpenBrowser }: {
   records: ServerRecord[];
   connection: Connection;
+  taskState?: string;
+  hasTaskBlocker?: boolean;
   onReview: (record: ServerRecord) => void;
   onOpenFile?: (selection: WorkspaceSelection) => void;
   onOpenSubagent?: OpenSubagent;
+  onRetryTask?: () => void;
+  retryLabel?: string;
+  onOpenBrowser?: () => void;
 }) {
   const firstSeen = useRef(new Map<string, number>());
   const groups = useMemo(() => groupConversation(records, firstSeen.current), [records]);
@@ -148,7 +200,7 @@ const TaskConversation = memo(function TaskConversation({ records, connection, o
       </div>
       <span className="message-avatar owner-avatar" aria-hidden="true"><UserRound size={18} /></span>
     </article>
-    : <Run key={group.id} group={group} connection={connection} streams={streams} onReview={onReview} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} />)}</>;
+    : <Run key={group.id} group={group} connection={connection} streams={streams} taskState={taskState} hasTaskBlocker={hasTaskBlocker} onReview={onReview} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} onRetryTask={onRetryTask} retryLabel={retryLabel} onOpenBrowser={onOpenBrowser} />)}</>;
 });
 
 export default TaskConversation;

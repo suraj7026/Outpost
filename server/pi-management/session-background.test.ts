@@ -1,12 +1,14 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createEventBus } from '@earendil-works/pi-coding-agent';
-import { inspectNativeSessionWork, installSessionLiveness, SessionBackground, SessionWorkJournal, within } from './session-background.js';
+import { inspectNativeSessionWork, installSessionLiveness, SessionBackground, SessionWorkJournal, steerActiveSession, within } from './session-background.js';
 
 const root = mkdtempSync(join(tmpdir(), 'outpost-background-test-'));
 const originalTemp = process.env.PI_SUBAGENTS_TEMP_ROOT;
@@ -241,4 +243,207 @@ test('corrupt ownership receipts fail closed rather than disappearing', () => {
   writeFileSync(join(directory, 'broken.json'), '{');
   assert.equal(new SessionWorkJournal(sessions).needsAttention, true);
   assert.deepEqual(readdirSync(directory), ['broken.json']);
+});
+
+test('unlaunched pre-launch directories without status.json do not poison drain or restart, while partial runner directories still fail closed', () => {
+  const sessions = mkdtempSync(join(root, 'unlaunched-'));
+  const runs = join(process.env.PI_SUBAGENTS_TEMP_ROOT!, 'async-subagent-runs');
+  const sessionFile = join(sessions, 'owner.jsonl');
+  const prelaunch = join(runs, 'prelaunch-only');
+  const withStructured = join(runs, 'prelaunch-structured');
+  const startedMissingStatus = join(runs, 'runner-started-missing-status');
+  const malformedBudget = join(runs, 'malformed-budget');
+  try {
+    mkdirSync(prelaunch, { recursive: true });
+    writeFileSync(join(prelaunch, 'run-fanout-budget.json'), JSON.stringify({ version: 1, rootRunId: 'root-1', directory: join(root, 'budget'), limit: 64 }));
+    mkdirSync(join(withStructured, 'structured-output'), { recursive: true });
+    writeFileSync(join(withStructured, 'run-fanout-budget.json'), JSON.stringify({ version: 1, rootRunId: 'root-2', directory: join(root, 'budget2'), limit: 64 }));
+
+    assert.deepEqual(inspectNativeSessionWork([sessionFile], new Set()), { activeIds: [], terminalIds: [], unknown: false, nested: false });
+    assert.equal(new SessionWorkJournal(sessions).needsAttention, false);
+
+    // If the runId was emitted as launched, missing status.json must still fail closed.
+    assert.equal(inspectNativeSessionWork([sessionFile], new Set(['prelaunch-only'])).unknown, true);
+
+    // A directory that created runner logs before status.json is NOT an unlaunched validation folder.
+    mkdirSync(startedMissingStatus, { recursive: true });
+    writeFileSync(join(startedMissingStatus, 'run-fanout-budget.json'), JSON.stringify({ version: 1, rootRunId: 'root-3', directory: join(root, 'budget3'), limit: 64 }));
+    writeFileSync(join(startedMissingStatus, 'runner.stdout.log'), '');
+    assert.equal(inspectNativeSessionWork([sessionFile], new Set()).unknown, true);
+    assert.equal(new SessionWorkJournal(sessions).needsAttention, true);
+    rmSync(startedMissingStatus, { recursive: true, force: true });
+
+    // Corrupt run-fanout-budget.json without status.json must also fail closed.
+    mkdirSync(malformedBudget, { recursive: true });
+    writeFileSync(join(malformedBudget, 'run-fanout-budget.json'), '{');
+    assert.equal(inspectNativeSessionWork([sessionFile], new Set()).unknown, true);
+    assert.equal(new SessionWorkJournal(sessions).needsAttention, true);
+  } finally {
+    rmSync(runs, { recursive: true, force: true });
+  }
+});
+
+test('startup failure with not-started status proof and no pending sidecar settles cleanly', () => {
+  const sessions = mkdtempSync(join(root, 'not-started-'));
+  const runs = join(process.env.PI_SUBAGENTS_TEMP_ROOT!, 'async-subagent-runs');
+  const sessionFile = join(sessions, 'owner.jsonl');
+  const dir = join(runs, 'startup-failed');
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'status.json'), JSON.stringify({
+      lifecycleArtifactVersion: 3, runId: 'startup-failed', sessionId: sessionFile,
+      state: 'failed', mode: 'single', startedAt: Date.now(), error: 'Subagent runner startup failed',
+      processTerminal: { version: 1, state: 'not-started', runId: 'startup-failed', runnerProcessInstanceId: 'runner-1' },
+      steps: [{ agent: 'fixture', status: 'failed' }],
+    }));
+    const inspected = inspectNativeSessionWork([sessionFile], new Set());
+    assert.deepEqual(inspected, { activeIds: [], terminalIds: ['startup-failed'], unknown: false, nested: false });
+    assert.equal(new SessionWorkJournal(sessions).needsAttention, false);
+
+    // If a pending process-terminal.json sidecar exists, not-started in status must NOT bypass it.
+    native('runs/background/process-terminal.js').initializeProcessTerminal!(dir, 'startup-failed', 'runner-1');
+    assert.equal(inspectNativeSessionWork([sessionFile], new Set()).unknown, true);
+  } finally {
+    rmSync(runs, { recursive: true, force: true });
+  }
+});
+
+test('steerActiveSession uses prompt with streamingBehavior steer and resolves on preflight without blocking for full turn', async () => {
+  let releaseTurn!: () => void;
+  const turnGate = new Promise<void>(resolve => { releaseTurn = resolve; });
+  const calls: { text: string; behavior?: string }[] = [];
+  const tracked: Promise<void>[] = [];
+  const session = {
+    async prompt(text: string, options?: { streamingBehavior?: 'steer' | 'followUp'; preflightResult?: (d: 'started' | 'queued' | 'handled') => void }) {
+      calls.push({ text, ...(options?.streamingBehavior ? { behavior: options.streamingBehavior } : {}) });
+      options?.preflightResult?.('started');
+      await turnGate;
+    },
+  };
+  await steerActiveSession(session, 'continue', promise => { tracked.push(promise); });
+  assert.deepEqual(calls, [{ text: 'continue', behavior: 'steer' }]);
+  assert.equal(tracked.length, 1);
+  let finished = false;
+  const done = tracked[0]!.then(() => { finished = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(finished, false, 'steerActiveSession must resolve after preflight rather than awaiting the whole turn');
+  releaseTurn();
+  await done;
+  assert.equal(finished, true);
+});
+
+test('P-04: SessionBackground.drain resolves within its deadline when owned.unknown is true', async () => {
+  const item = fixture({
+    inspectOwned: () => ({ activeIds: [], terminalIds: [], unknown: true, nested: false }),
+  });
+  try {
+    await item.background.bind(item.session);
+    const start = Date.now();
+    const result = await item.background.drain(120);
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 1000, `drain hung for ${elapsed}ms`);
+    assert.equal(result.drained, false);
+    assert.deepEqual(result.remaining, ['unknown']);
+    assert.equal(item.background.needsAttention, true);
+  } finally { item.close(); }
+});
+
+test('P-04: SessionBackground.drain escalates SIGKILL to hanging tracked child processes at deadline', async () => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore', detached: true });
+  assert.ok(child.pid && child.pid > 1);
+  const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  const item = fixture({
+    stopWorks: false,
+    inspectOwned: () => ({ activeIds: ['hung-child-run'], terminalIds: [], unknown: false, nested: false }),
+  });
+  try {
+    await item.background.bind(item.session);
+    item.work(true);
+    item.background.trackPid('hung-child-run', child.pid);
+    const start = Date.now();
+    const result = await item.background.drain(120);
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 1000, `drain hung for ${elapsed}ms`);
+    assert.equal(result.drained, false);
+    assert.ok(result.remaining.includes('hung-child-run'));
+    const exited = await within(exitPromise, 2000);
+    assert.equal(exited.signal, 'SIGKILL');
+  } finally {
+    try { process.kill(child.pid, 'SIGKILL'); } catch { /* already exited */ }
+    item.close();
+  }
+});
+
+test('Section 8: SessionWorkJournal ignores fresh .tmp files, prunes stale .tmp files, and still fails closed on corrupt .json', () => {
+  const sessions = mkdtempSync(join(root, 'tmp-journal-'));
+  const journalDir = join(sessions, '.outpost-native-work');
+  mkdirSync(journalDir, { recursive: true });
+  const freshTmp = join(journalDir, 'in-flight.json.111.tmp');
+  const staleTmp = join(journalDir, 'orphaned.json.222.tmp');
+  writeFileSync(freshTmp, '{"partial":');
+  writeFileSync(staleTmp, '{"orphaned":');
+  const staleTime = new Date(Date.now() - 120_000);
+  utimesSync(staleTmp, staleTime, staleTime);
+
+  const journal = new SessionWorkJournal(sessions);
+  assert.equal(journal.needsAttention, false, 'Orphaned .tmp files must not poison SessionWorkJournal');
+  assert.deepEqual(readdirSync(journalDir), ['in-flight.json.111.tmp'], 'Stale .tmp should be pruned while fresh .tmp is kept');
+
+  writeFileSync(join(journalDir, 'corrupt.json'), '{');
+  assert.equal(new SessionWorkJournal(sessions).needsAttention, true, 'Real corrupt .json receipts still fail closed');
+});
+
+test('Section 8: SessionWorkJournal accepts valid UUID sessionIds without false unknown poison', () => {
+  const sessions = mkdtempSync(join(root, 'uuid-journal-'));
+  const runs = join(process.env.PI_SUBAGENTS_TEMP_ROOT!, 'async-subagent-runs');
+  const unrelatedUuid = randomUUID();
+  const ownedUuid = randomUUID();
+  const ownedSessionFile = join(sessions, 'sessions', `2026-11-26T15-00-00-000Z_${ownedUuid}.jsonl`);
+  mkdirSync(join(sessions, 'sessions'), { recursive: true });
+  writeFileSync(ownedSessionFile, '');
+  try {
+    // Unrelated UUID running elsewhere must not poison this journal.
+    nativeRun(runs, 'unrelated-uuid-run', unrelatedUuid, 'running', 'pending');
+    assert.equal(new SessionWorkJournal(sessions).needsAttention, false);
+
+    // Owned UUID with observed terminal proof settles cleanly.
+    nativeRun(runs, 'owned-uuid-run', ownedUuid, 'complete', 'observed');
+    assert.equal(new SessionWorkJournal(sessions).needsAttention, false);
+
+    // Owned UUID still running is tracked as unresolved and clears once owned & settled.
+    nativeRun(runs, 'owned-uuid-run', ownedUuid, 'running', 'pending');
+    const recovered = new SessionWorkJournal(sessions);
+    assert.equal(recovered.needsAttention, true);
+    assert.deepEqual(recovered.unresolvedSessions, [ownedSessionFile]);
+    recovered.own({ sessionId: ownedUuid, sessionFile: ownedSessionFile });
+    assert.equal(recovered.needsAttention, false);
+    recovered.settled({ sessionId: ownedUuid, sessionFile: ownedSessionFile });
+    assert.equal(recovered.needsAttention, false);
+
+    // Malformed non-UUID, non-absolute sessionId still fails closed.
+    const invalidDir = join(runs, 'invalid-session-id');
+    mkdirSync(invalidDir, { recursive: true });
+    writeFileSync(join(invalidDir, 'status.json'), JSON.stringify({ runId: 'invalid-session-id', sessionId: 'not-a-uuid-or-path', state: 'complete' }));
+    assert.equal(new SessionWorkJournal(sessions).needsAttention, true);
+  } finally {
+    rmSync(runs, { recursive: true, force: true });
+  }
+});
+
+test('Section 9: within() does not emit an unhandledRejection when inner promise rejects after timeout', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    let rejectLate!: (error: Error) => void;
+    const late = new Promise<void>((_resolve, reject) => { rejectLate = reject; });
+    await assert.rejects(within(late, 20), /native_work_timeout/);
+    rejectLate(new Error('late rejection after timeout'));
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });

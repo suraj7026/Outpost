@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { Ledger } from '../core/ledger.js';
-import { digest, id } from '../core/contracts.js';
+import { digest, formatErrorForLog, id } from '../core/contracts.js';
 import { NewTask, Tasks } from '../tasks/tasks.js';
 import {
   CALENDAR_LIMITS,
@@ -37,6 +37,9 @@ export const Schedule = z.strictObject({
   paused: z.boolean().default(false),
   task: NewTask,
   calendar: CalendarScheduleDefinition.optional(),
+  lastError: z.string().max(1000).optional(),
+  errorCount: z.number().int().nonnegative().optional(),
+  retryAfter: z.number().int().nonnegative().optional(),
 });
 export type Schedule = z.infer<typeof Schedule>;
 
@@ -122,8 +125,11 @@ export class Scheduler {
   save(key: string, expected: number, input: unknown) {
     return this.db.transaction(() => {
       const existing = this.db.get<Schedule>('automation', key);
-      const existingSchedule = existing ? Schedule.parse(existing.data) : undefined;
-      const schedule = prepareSchedule(input, existingSchedule);
+      let existingSchedule: Schedule | undefined;
+      if (existing) {
+        try { existingSchedule = Schedule.parse(existing.data); } catch { existingSchedule = undefined; }
+      }
+      const { lastError: _lastError, errorCount: _errorCount, retryAfter: _retryAfter, ...schedule } = prepareSchedule(input, existingSchedule);
       return this.db.put('automation', key, expected, schedule);
     });
   }
@@ -132,97 +138,139 @@ export class Scheduler {
     this.observedAt.delete(key);
     return deleted;
   }
+  private recordAutomationError(automationId: string, time: number, error: unknown) {
+    const message = formatErrorForLog(error);
+    console.error(`Scheduler automation ${automationId} failed:`, message);
+    try {
+      this.db.transaction(() => {
+        const current = this.db.get('automation', automationId);
+        if (!current) return;
+        const previousCount = Number.isInteger(current.data.errorCount) && Number(current.data.errorCount) >= 0
+          ? Number(current.data.errorCount)
+          : 0;
+        const errorCount = previousCount + 1;
+        const permanent = error instanceof z.ZodError || error instanceof RangeError;
+        const backoffMs = Math.min(HOUR_MS, 60_000 * 2 ** Math.min(errorCount - 1, 6));
+        const paused = permanent || errorCount >= 3 ? true : Boolean(current.data.paused);
+        this.db.put('automation', automationId, current.revision, {
+          ...current.data,
+          paused,
+          lastError: message,
+          errorCount,
+          retryAfter: time + backoffMs,
+        }, 'automation.error');
+      });
+    } catch (persistError) {
+      console.error(`Failed to record scheduler error for ${automationId}:`, formatErrorForLog(persistError));
+    }
+  }
   tick(time = Date.now()) {
-    const observedUpdates: [string, number][] = [];
-    const started = this.db.transaction(() => {
-      const created: string[] = [];
-      for (const row of this.db.list<Schedule>('automation')) {
-        const schedule = this.db.get<Schedule>('automation', row.id);
-        if (!schedule || schedule.revision !== row.revision) continue;
-        const data = Schedule.parse(schedule.data);
-        if (data.paused || data.nextAt > time) {
-          if (data.calendar && time >= MIN_CALENDAR_TIMESTAMP && time <= MAX_CALENDAR_TIMESTAMP) {
-            observedUpdates.push([schedule.id, Math.max(this.observedAt.get(schedule.id) ?? time, time)]);
+    const created: string[] = [];
+    const rows = this.db.list<Schedule>('automation');
+    for (const row of rows) {
+      let observedUpdate: [string, number] | undefined;
+      try {
+        const started = this.db.transaction(() => {
+          const batch: string[] = [];
+          const schedule = this.db.get<Schedule>('automation', row.id);
+          if (!schedule || schedule.revision !== row.revision) return batch;
+          if (typeof schedule.data.retryAfter === 'number' && schedule.data.retryAfter > time) return batch;
+          const data = Schedule.parse(schedule.data);
+          if (data.paused || data.nextAt > time) {
+            if (data.calendar && time >= MIN_CALENDAR_TIMESTAMP && time <= MAX_CALENDAR_TIMESTAMP) {
+              observedUpdate = [schedule.id, Math.max(this.observedAt.get(schedule.id) ?? time, time)];
+            }
+            return batch;
           }
-          continue;
-        }
-        if (!data.calendar) {
-          const occurrence = `${schedule.id}:${schedule.revision}:${data.nextAt}`;
-          const overdue = data.intervalMs !== null && time - data.nextAt >= data.intervalMs;
-          if (!(overdue && data.missed === 'skip') && !this.db.get('occurrence', occurrence)) {
+          const cleanSchedule = { ...data };
+          delete cleanSchedule.lastError;
+          delete cleanSchedule.errorCount;
+          delete cleanSchedule.retryAfter;
+          if (!data.calendar) {
+            const occurrence = `${schedule.id}:${schedule.revision}:${data.nextAt}`;
+            const overdue = data.intervalMs !== null && time - data.nextAt >= data.intervalMs;
+            if (!(overdue && data.missed === 'skip') && !this.db.get('occurrence', occurrence)) {
+              const taskId = id();
+              this.tasks.create(taskId, data.task);
+              batch.push(taskId);
+              this.db.put('occurrence', occurrence, 0, { automationId: schedule.id, taskId, scheduledAt: data.nextAt });
+            }
+            const nextAt = data.intervalMs ? data.nextAt + (Math.floor((time - data.nextAt) / data.intervalMs) + 1) * data.intervalMs : data.nextAt;
+            this.db.put('automation', schedule.id, schedule.revision, { ...cleanSchedule, nextAt, paused: data.intervalMs === null });
+            return batch;
+          }
+
+          if (time < MIN_CALENDAR_TIMESTAMP || time > MAX_CALENDAR_TIMESTAMP) return batch;
+          const calendar = validateCalendarDefinition(data.calendar);
+          const snapshotDigest = digest({ id: schedule.id, revision: schedule.revision, schedule: data });
+          const binding = { scheduleId: schedule.id, scheduleRevision: schedule.revision, snapshotDigest };
+          const due = collectDueCalendarSlots(calendar, data.nextAt, time);
+          const occurrences = due.slots.map(slot => identifyCalendarOccurrence(calendar, binding, slot));
+          const consumedOccurrenceIds = occurrences.filter(o => !!this.db.get('occurrence', o.id)).map(o => o.id);
+          const previousObservedAt = this.observedAt.get(schedule.id) ?? Math.min(data.nextAt, time);
+          const advice = calculateCalendarEligibility(calendar, {
+            binding,
+            now: time,
+            previousObservedAt,
+            effectiveFrom: data.nextAt,
+            effectiveUntil: null,
+            paused: data.paused,
+            revoked: false,
+            cancelled: false,
+            missed: data.missed,
+            onTimeGraceMs: CALENDAR_ON_TIME_GRACE_MS,
+            maxLatenessMs: CALENDAR_MAX_LATENESS_MS,
+            overlap: 'allow',
+            activeRuns: 0,
+            completeWindow: due.completeWindow,
+            consumedOccurrenceIds,
+          }, occurrences);
+
+          // Eligibility is pure advice: recheck binding, pause, receipts and next slot inside the fenced transaction.
+          const fenced = this.db.get<Schedule>('automation', schedule.id);
+          if (!fenced || fenced.revision !== schedule.revision) return batch;
+          const fencedData = Schedule.parse(fenced.data);
+          if (fencedData.paused || advice.hold !== null) return batch;
+
+          const nextThroughAt = Math.min(time + CALENDAR_LIMITS.horizonMs, MAX_CALENDAR_TIMESTAMP);
+          const following = nextThroughAt > time
+            ? previewCalendar(calendar, { afterAt: time, throughAt: nextThroughAt, limit: 1 })
+            : { occurrences: [], status: 'horizon' as const, candidatesExamined: 0 };
+          if (following.status === 'search-limit') return batch;
+
+          for (const chosen of advice.eligible) {
+            if (chosen.scheduledAt > time || chosen.scheduleRevision !== fenced.revision || chosen.snapshotDigest !== snapshotDigest) continue;
+            if (this.db.get('occurrence', chosen.id)) continue;
             const taskId = id();
-            this.tasks.create(taskId, data.task);
-            created.push(taskId);
-            this.db.put('occurrence', occurrence, 0, { automationId: schedule.id, taskId, scheduledAt: data.nextAt });
+            this.tasks.create(taskId, fencedData.task);
+            batch.push(taskId);
+            this.db.put('occurrence', chosen.id, 0, {
+              automationId: fenced.id,
+              taskId,
+              scheduledAt: chosen.scheduledAt,
+              wallTime: chosen.wallTime,
+              offset: chosen.offset,
+              fold: chosen.fold,
+            });
           }
-          const nextAt = data.intervalMs ? data.nextAt + (Math.floor((time - data.nextAt) / data.intervalMs) + 1) * data.intervalMs : data.nextAt;
-          this.db.put('automation', schedule.id, schedule.revision, { ...data, nextAt, paused: data.intervalMs === null });
-          continue;
-        }
-
-        if (time < MIN_CALENDAR_TIMESTAMP || time > MAX_CALENDAR_TIMESTAMP) continue;
-        const calendar = validateCalendarDefinition(data.calendar);
-        const snapshotDigest = digest({ id: schedule.id, revision: schedule.revision, schedule: data });
-        const binding = { scheduleId: schedule.id, scheduleRevision: schedule.revision, snapshotDigest };
-        const due = collectDueCalendarSlots(calendar, data.nextAt, time);
-        const occurrences = due.slots.map(slot => identifyCalendarOccurrence(calendar, binding, slot));
-        const consumedOccurrenceIds = occurrences.filter(o => !!this.db.get('occurrence', o.id)).map(o => o.id);
-        const previousObservedAt = this.observedAt.get(schedule.id) ?? Math.min(data.nextAt, time);
-        const advice = calculateCalendarEligibility(calendar, {
-          binding,
-          now: time,
-          previousObservedAt,
-          effectiveFrom: data.nextAt,
-          effectiveUntil: null,
-          paused: data.paused,
-          revoked: false,
-          cancelled: false,
-          missed: data.missed,
-          onTimeGraceMs: CALENDAR_ON_TIME_GRACE_MS,
-          maxLatenessMs: CALENDAR_MAX_LATENESS_MS,
-          overlap: 'allow',
-          activeRuns: 0,
-          completeWindow: due.completeWindow,
-          consumedOccurrenceIds,
-        }, occurrences);
-
-        // Eligibility is pure advice: recheck binding, pause, receipts and next slot inside the fenced transaction.
-        const fenced = this.db.get<Schedule>('automation', schedule.id);
-        if (!fenced || fenced.revision !== schedule.revision) continue;
-        const fencedData = Schedule.parse(fenced.data);
-        if (fencedData.paused || advice.hold !== null) continue;
-
-        const nextThroughAt = Math.min(time + CALENDAR_LIMITS.horizonMs, MAX_CALENDAR_TIMESTAMP);
-        const following = nextThroughAt > time
-          ? previewCalendar(calendar, { afterAt: time, throughAt: nextThroughAt, limit: 1 })
-          : { occurrences: [], status: 'horizon' as const, candidatesExamined: 0 };
-        if (following.status === 'search-limit') continue;
-
-        for (const chosen of advice.eligible) {
-          if (chosen.scheduledAt > time || chosen.scheduleRevision !== fenced.revision || chosen.snapshotDigest !== snapshotDigest) continue;
-          if (this.db.get('occurrence', chosen.id)) continue;
-          const taskId = id();
-          this.tasks.create(taskId, fencedData.task);
-          created.push(taskId);
-          this.db.put('occurrence', chosen.id, 0, {
-            automationId: fenced.id,
-            taskId,
-            scheduledAt: chosen.scheduledAt,
-            wallTime: chosen.wallTime,
-            offset: chosen.offset,
-            fold: chosen.fold,
-          });
-        }
-        const nextSlot = following.occurrences[0];
-        this.db.put('automation', fenced.id, fenced.revision, nextSlot
-          ? { ...fencedData, nextAt: nextSlot.scheduledAt }
-          : { ...fencedData, paused: true });
-        observedUpdates.push([fenced.id, Math.max(previousObservedAt, time)]);
+          const nextSlot = following.occurrences[0];
+          const cleanFenced = { ...fencedData };
+          delete cleanFenced.lastError;
+          delete cleanFenced.errorCount;
+          delete cleanFenced.retryAfter;
+          this.db.put('automation', fenced.id, fenced.revision, nextSlot
+            ? { ...cleanFenced, nextAt: nextSlot.scheduledAt }
+            : { ...cleanFenced, paused: true });
+          observedUpdate = [fenced.id, Math.max(previousObservedAt, time)];
+          return batch;
+        });
+        created.push(...started);
+        if (observedUpdate) this.observedAt.set(observedUpdate[0], observedUpdate[1]);
+      } catch (error) {
+        this.recordAutomationError(row.id, time, error);
       }
-      return created;
-    });
-    for (const [key, observed] of observedUpdates) this.observedAt.set(key, observed);
-    return started;
+    }
+    return created;
   }
   changed(monitorId: string, observed: string) {
     const hash = digest(observed), previous = this.db.get('monitor', monitorId);

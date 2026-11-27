@@ -1,0 +1,51 @@
+.a2ui-preview {
+  min-height: 100vh;
+  margin: 0;
+  padding: 48px 24px;
+  background: #f6f4ef;
+  color: #1c1915;
+  font: 16px/1.5 ui-sans-serif, system-ui, sans-serif;
+}
+
+.a2ui-preview main {
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.a2ui-preview h1 {
+  margin: 0 0 8px;
+  font-size: 28px;
+  font-weight: 560;
+  letter-spacing: -0.03em;
+}
+
+.a2ui-preview .lede {
+  margin: 0 0 24px;
+  color: #4d473f;
+}
+
+.a2ui-preview .card-slot {
+  margin-bottom: 16px;
+}
+
+.a2ui-preview .note {
+  margin: 0 0 28px;
+  color: #3d3832;
+}
+
+.a2ui-preview details {
+  border-top: 1px solid #ddd6cb;
+  padding-top: 16px;
+}
+
+.a2ui-preview summary {
+  cursor: pointer;
+}
+
+.a2ui-preview pre {
+  overflow: auto;
+  padding: 12px 14px;
+  background: #fff;
+  border-radius: 8px;
+  font-size: 13px;
+}

@@ -18,11 +18,53 @@ use uuid::Uuid;
 
 #[path = "environments.rs"]
 pub mod environments;
+#[path = "native_authorization.rs"]
+pub(crate) mod native_authorization;
 #[path = "provider_transfer.rs"]
 pub mod provider_transfer;
 #[path = "server_setup.rs"]
 pub mod server_setup;
 static IDENTITY_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) const ALLOWED_QUERY_KINDS: &[&str] = &[
+    "snapshot",
+    "events",
+    "tools",
+    "environment",
+    "runtime",
+    "models",
+    "update.status",
+    "browser.frame",
+    "workspace.files",
+    "workspace.read",
+    "recovery.diagnostics",
+    "automation.preview",
+];
+
+pub(crate) fn validate_query_kind(kind: &str) -> Result<(), String> {
+    if ALLOWED_QUERY_KINDS.contains(&kind) {
+        Ok(())
+    } else {
+        Err("Unsupported server query kind".into())
+    }
+}
+
+pub(crate) const LEGACY_UPDATE_ONLY_ERROR: &str =
+    "Server update required: this server still uses legacy request signing. Push the latest server update to reconnect.";
+
+pub(crate) fn http_request_signing_payload(method: &str, url_path: &str, body: &[u8]) -> Vec<u8> {
+    let body_sha256: String = Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(
+        "outpost-http-v2\n{}\n{}\n{}",
+        method.to_ascii_uppercase(),
+        url_path,
+        body_sha256
+    )
+    .into_bytes()
+}
 
 #[derive(Serialize, Deserialize)]
 struct StoredIdentity {
@@ -110,6 +152,7 @@ pub struct State {
     stream: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     removed: std::sync::atomic::AtomicBool,
     route_available: std::sync::atomic::AtomicBool,
+    legacy_update_only: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     identity_store: Option<std::sync::Arc<dyn IdentityStore>>,
 }
@@ -151,6 +194,32 @@ fn durable_directory(path: &std::path::Path) -> Result<bool, String> {
     };
     sync_directory(path.parent().ok_or("Missing directory parent")?)?;
     Ok(fresh)
+}
+/// Returns `true` if `dir` is empty or contains only orphaned regular `*.tmp` files from an
+/// interrupted atomic write, removing those remnants before returning `true`.
+/// Returns `false` if any non-`.tmp` entry exists so populated directories still fail closed.
+pub(crate) fn recover_uninitialized_dir(dir: &std::path::Path) -> Result<bool, String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("Cannot inspect state directory: {e}"))?;
+    let mut temps = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Cannot read state directory entry: {e}"))?;
+        let name = entry.file_name();
+        let is_tmp = name.to_str().is_some_and(|n| n.ends_with(".tmp"));
+        let meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| format!("Cannot inspect state directory entry: {e}"))?;
+        if is_tmp && meta.is_file() && !meta.file_type().is_symlink() {
+            temps.push(entry.path());
+        } else {
+            return Ok(false);
+        }
+    }
+    for temp in &temps {
+        let _ = fs::remove_file(temp);
+    }
+    if !temps.is_empty() {
+        sync_directory(dir)?;
+    }
+    Ok(true)
 }
 fn private_write(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
@@ -231,9 +300,18 @@ impl State {
             stream: Mutex::new(None),
             removed: std::sync::atomic::AtomicBool::new(false),
             route_available: std::sync::atomic::AtomicBool::new(true),
+            legacy_update_only: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             identity_store: None,
         })
+    }
+    pub(crate) fn is_legacy_update_only(&self) -> bool {
+        self.legacy_update_only
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(crate) fn set_legacy_update_only(&self, enabled: bool) {
+        self.legacy_update_only
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
     fn identity(&self, client: &mut Client) -> Result<(), String> {
         if client.identity.is_some() {
@@ -401,14 +479,26 @@ impl State {
     fn prepare_request(
         &self,
         path: &str,
+        value: Value,
+        signed: bool,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        self.prepare_request_inner(path, value, signed, false)
+    }
+    fn prepare_request_inner(
+        &self,
+        path: &str,
         mut value: Value,
         signed: bool,
+        allow_when_legacy_update_only: bool,
     ) -> Result<reqwest::RequestBuilder, String> {
         if self.removed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("Environment removed".into());
         }
         if !self.route_available.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("Private SSH connection is unavailable; automatic recovery is managing this route.".into());
+        }
+        if !allow_when_legacy_update_only && self.is_legacy_update_only() {
+            return Err(LEGACY_UPDATE_ONLY_ERROR.into());
         }
         self.bind(&mut value);
         let path = if self.environment_id.is_some() {
@@ -429,7 +519,9 @@ impl State {
             value["deviceId"] = json!(identity.id);
             value["issuedAt"] = json!(now());
             let body = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
-            let signature = STANDARD.encode(identity.key.sign(&body).to_bytes());
+            let url_path = format!("/{path}");
+            let signing_payload = http_request_signing_payload("POST", &url_path, &body);
+            let signature = STANDARD.encode(identity.key.sign(&signing_payload).to_bytes());
             (client.endpoint.clone(), body, signature)
         };
         let http = if path.ends_with("/stream") {
@@ -445,6 +537,93 @@ impl State {
             request = request.header("x-outpost-signature", signature);
         }
         Ok(request)
+    }
+    /// Probes `POST /v2/query` (`type: "environment"`) using strict `outpost-http-v2` signing,
+    /// even while this connection is restricted to `legacy_update_only`, so we can detect as soon
+    /// as the server has upgraded and restore full access.
+    pub(crate) async fn v2_environment_probe(&self) -> Result<Value, String> {
+        let request = self.prepare_request_inner(
+            "v1/query",
+            json!({ "type": "environment", "payload": {} }),
+            true,
+            true,
+        )?;
+        let response = self.send_request(request).await?;
+        let status = response.status();
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|_| "Invalid query response".to_string())?;
+        if !status.is_success() {
+            let message = value["message"]
+                .as_str()
+                .or_else(|| value["error"].as_str())
+                .unwrap_or("Query rejected");
+            return Err(message.to_owned());
+        }
+        Ok(value)
+    }
+    /// Sends a strictly fixed, empty-payload read-only query (`"environment"` or `"update.status"`)
+    /// signed with legacy raw-body Ed25519 signing ONLY for authenticating and inspecting a
+    /// pre-`outpost-http-v2` server so the user can push a server update.
+    /// Never exposed to generic WebView IPC and never accepts caller-controlled payload fields.
+    pub(crate) async fn legacy_update_query(&self, kind: &str) -> Result<Value, String> {
+        if !matches!(kind, "environment" | "update.status") {
+            return Err("Legacy request signing is only permitted for server update checks".into());
+        }
+        if self.removed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Environment removed".into());
+        }
+        if !self.route_available.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Private SSH connection is unavailable; automatic recovery is managing this route.".into());
+        }
+        let environment_id = self
+            .environment_id
+            .as_deref()
+            .ok_or("Server updates require an environment-bound v2 connection")?
+            .to_owned();
+        let (endpoint, body, signature) = {
+            let mut client = self.client.lock().map_err(|_| "Connection lock failed")?;
+            if client.endpoint.is_empty() {
+                return Err("No server connection is configured".into());
+            }
+            self.identity(&mut client)?;
+            let identity = client
+                .identity
+                .as_ref()
+                .ok_or("Device identity unavailable")?;
+            let value = json!({
+                "protocolVersion": 2,
+                "environmentId": environment_id,
+                "deviceId": identity.id,
+                "issuedAt": now(),
+                "type": kind,
+                "payload": {}
+            });
+            let body = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+            let signature = STANDARD.encode(identity.key.sign(&body).to_bytes());
+            (client.endpoint.clone(), body, signature)
+        };
+        let request = self
+            .http
+            .post(format!("{endpoint}/v2/query"))
+            .header("content-type", "application/json")
+            .header("x-outpost-signature", signature)
+            .body(body);
+        let response = self.send_request(request).await?;
+        let status = response.status();
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|_| "Invalid query response".to_string())?;
+        if !status.is_success() {
+            let message = value["message"]
+                .as_str()
+                .or_else(|| value["error"].as_str())
+                .unwrap_or("Query rejected");
+            return Err(message.to_owned());
+        }
+        Ok(value)
     }
     async fn request(
         &self,
@@ -495,6 +674,107 @@ impl State {
             .await
             .map_err(|_| "Invalid provider response".into())
     }
+    pub(crate) async fn push_update(
+        &self,
+        manifest_bytes: &[u8],
+        tarball_bytes: Vec<u8>,
+        sha256: &str,
+    ) -> Result<Value, String> {
+        if self.removed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Environment removed".into());
+        }
+        if !self.route_available.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Private SSH connection is unavailable; automatic recovery is managing this route.".into());
+        }
+        let _legacy_mutation = if self.environment_id.is_none() {
+            Some(self.mutation.lock().await)
+        } else {
+            None
+        };
+        self.allow_mutation()?;
+        let environment_id = self
+            .environment_id
+            .as_deref()
+            .ok_or("Server updates require an environment-bound v2 connection")?
+            .to_owned();
+        let manifest_b64 = STANDARD.encode(manifest_bytes);
+        let manifest_hash: String = Sha256::digest(manifest_b64.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let issued_at = now();
+        let (endpoint, device_id, signature) = {
+            let mut client = self.client.lock().map_err(|_| "Connection lock failed")?;
+            if client.endpoint.is_empty() {
+                return Err("No server connection is configured".into());
+            }
+            self.identity(&mut client)?;
+            let identity = client
+                .identity
+                .as_ref()
+                .ok_or("Device identity unavailable")?;
+            let payload = format!(
+                "update.apply\n{environment_id}\n{}\n{issued_at}\n{sha256}\n{manifest_hash}\n",
+                identity.id
+            );
+            let sig = STANDARD.encode(identity.key.sign(payload.as_bytes()).to_bytes());
+            (client.endpoint.clone(), identity.id.clone(), sig)
+        };
+        let request = self
+            .stream_http
+            .post(format!("{endpoint}/v2/update/apply"))
+            .timeout(Duration::from_secs(300))
+            .header("content-type", "application/gzip")
+            .header("x-outpost-device-id", device_id)
+            .header("x-outpost-environment-id", environment_id)
+            .header("x-outpost-issued-at", issued_at.to_string())
+            .header("x-outpost-sha256", sha256)
+            .header("x-outpost-manifest", manifest_b64)
+            .header("x-outpost-signature", signature)
+            .body(tarball_bytes);
+        let response = self.send_request(request).await?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| "Invalid server update response".to_string())?;
+        if !status.is_success() {
+            let message = body["message"]
+                .as_str()
+                .or_else(|| body["error"].as_str())
+                .unwrap_or("Server rejected the update");
+            return Err(format!("{message} (HTTP {})", status.as_u16()));
+        }
+        Ok(body)
+    }
+    pub(crate) async fn rollback_update(&self) -> Result<Value, String> {
+        let _legacy_mutation = if self.environment_id.is_none() {
+            Some(self.mutation.lock().await)
+        } else {
+            None
+        };
+        self.allow_mutation()?;
+        let response = self
+            .request(
+                "v1/update/rollback",
+                json!({ "type": "update.rollback", "payload": {} }),
+                true,
+            )
+            .await?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| "Invalid server rollback response".to_string())?;
+        if !status.is_success() {
+            let message = body["message"]
+                .as_str()
+                .or_else(|| body["error"].as_str())
+                .unwrap_or("Server rejected rollback");
+            return Err(format!("{message} (HTTP {})", status.as_u16()));
+        }
+        Ok(body)
+    }
     // Browser keystrokes are transient, never persisted or automatically retried.
     async fn browser_request(&self, mut payload: Value) -> Result<Value, String> {
         let _legacy_mutation = if self.environment_id.is_none() {
@@ -513,6 +793,39 @@ impl State {
             return Err("Browser request rejected. Refresh the view and check control ownership before acting again.".into());
         }
         response.json().await.map_err(|_| "Invalid browser response. Inspect the current page before acting again.".into())
+    }
+    pub(crate) fn browser_vnc_url(&self, ticket: &str) -> Result<String, String> {
+        if self.removed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Environment removed".into());
+        }
+        if !self.route_available.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Private SSH connection is unavailable; automatic recovery is managing this route.".into());
+        }
+        if self.is_legacy_update_only() {
+            return Err(LEGACY_UPDATE_ONLY_ERROR.into());
+        }
+        if ticket.len() < 32 || ticket.len() > 128 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid VNC stream ticket".into());
+        }
+        let endpoint = {
+            let client = self.client.lock().map_err(|_| "Connection lock failed")?;
+            if client.endpoint.is_empty() {
+                return Err("No server connection is configured".into());
+            }
+            client.endpoint.clone()
+        };
+        let mut parsed = reqwest::Url::parse(&endpoint).map_err(|_| "Invalid server endpoint")?;
+        let ws_scheme = match parsed.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            _ => return Err("Unsupported browser stream scheme".into()),
+        };
+        parsed
+            .set_scheme(ws_scheme)
+            .map_err(|_| "Could not construct browser stream URL")?;
+        let base = parsed.as_str().trim_end_matches('/');
+        let route = if self.environment_id.is_some() { "v2/browser/vnc" } else { "v1/browser/vnc" };
+        Ok(format!("{base}/{route}?ticket={ticket}"))
     }
     async fn enroll_device(
         &self,
@@ -685,6 +998,11 @@ pub async fn browser_request(state: tauri::State<'_, State>, payload: Value) -> 
     state.browser_request(payload).await
 }
 
+#[tauri::command]
+pub fn browser_vnc_url(state: tauri::State<'_, State>, ticket: String) -> Result<String, String> {
+    state.browser_vnc_url(&ticket)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum QueryError {
@@ -731,6 +1049,7 @@ pub async fn query(
     kind: String,
     payload: Value,
 ) -> Result<Value, QueryError> {
+    validate_query_kind(&kind)?;
     let response = state
         .request(
             "v1/query",
@@ -1465,15 +1784,25 @@ mod tests {
             }
             let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
             let body = &bytes[header_end..header_end + length];
+            let request_line = headers.lines().next().unwrap();
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap();
+            let raw_target = parts.next().unwrap();
+            let url_path = if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
+                reqwest::Url::parse(raw_target).unwrap().path().to_string()
+            } else {
+                raw_target.to_string()
+            };
             let signature = headers
                 .lines()
                 .find_map(|line| line.strip_prefix("x-outpost-signature: "))
                 .unwrap();
             let signature =
                 ed25519_dalek::Signature::from_slice(&STANDARD.decode(signature).unwrap()).unwrap();
+            let expected_payload = http_request_signing_payload(method, &url_path, body);
             SigningKey::from_bytes(&[7; 32])
                 .verifying_key()
-                .verify_strict(body, &signature)
+                .verify_strict(&expected_payload, &signature)
                 .unwrap();
             let value = serde_json::from_slice(body).unwrap();
             let reply = reply.to_string();
@@ -1618,6 +1947,22 @@ mod tests {
                 fs::remove_dir_all(state.directory).unwrap();
             }
         });
+    }
+
+    #[test]
+    fn browser_vnc_url_validates_ticket_and_builds_loopback_ws() {
+        let (state, _request) = fixture("200 OK", json!({}));
+        let ticket = "a".repeat(64);
+        let url = state.browser_vnc_url(&ticket).unwrap();
+        assert!(url.starts_with("ws://127.0.0.1:"));
+        assert!(url.ends_with(&format!("/v1/browser/vnc?ticket={ticket}")));
+        assert!(state.browser_vnc_url("short").is_err());
+        assert!(state.browser_vnc_url(&format!("{}!?", "a".repeat(62))).is_err());
+        state
+            .route_available
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(state.browser_vnc_url(&ticket).is_err());
+        fs::remove_dir_all(state.directory).unwrap();
     }
 
     #[test]

@@ -41,8 +41,40 @@ class DoctorTest(unittest.TestCase):
         return subprocess.run([sys.executable, str(Path(__file__).with_name('doctor.py')), '--root',
                                str(self.root), *args], text=True, capture_output=True, timeout=10)
 
+    def put_browser_runtime(self, extension):
+        for module in ('engine', 'display', 'sessions'):
+            self.put(self.release / 'server/browser' / f'{module}.{extension}', 0o644)
+        self.put(self.release / 'node_modules/playwright-core/package.json', 0o644, '{}')
+        self.put(self.release / 'deploy/environment/runtime-pins.json', 0o644,
+                 json.dumps({'browserRuntime': 'playwright-x11-v2'}))
+        policy = self.root / 'etc/opt/chrome/policies/managed/outpost.json'
+        self.put(policy, 0o644, Path(__file__).with_name('chrome-policy.json').read_text())
+        return policy
+
     def test_clean_fixture(self):
         result = self.doctor('--check')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_clean_v2_fixture_uses_shared_runtime_and_static_units(self) -> None:
+        """Check the compiled release and updater paths used by a fresh v2 install."""
+        self.put(self.release / 'server/main.js', 0o644)
+        self.put(self.prefix / 'runtimes/node-v24/bin/node', 0o755)
+        (self.prefix / 'runtimes/node').symlink_to('node-v24')
+        self.put_browser_runtime('js')
+        self.put(self.config / 'publisher.pub', 0o644)
+        self.put(self.root / 'usr/local/sbin/outpost-ctl', 0o755)
+        units = self.root / 'etc/systemd/system'
+        self.put(units / 'outpost-updater.socket', 0o644)
+        update = self.root / 'var/lib/outpost-native/update'
+        (update / 'incoming').mkdir(parents=True)
+        update.chmod(0o750)
+        (update / 'incoming').chmod(0o750)
+        for role, user, entry in [('coordinator', 'outpost-coord', 'server/main.js'),
+                                  ('worker', 'outpost-pi', 'server/pi-worker/main.js')]:
+            self.put(units / f'outpost-native-{role}.service', 0o644,
+                     f'[Service]\nUser={user}\nEnvironmentFile=/etc/outpost-native/{role}.env\n'
+                     f'ExecStart=/opt/outpost-native/runtimes/node/bin/node /opt/outpost-native/current/{entry}\n')
+        result = self.doctor('--check', '--browser')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_check_is_read_only_and_fix_is_idempotent(self):
@@ -84,18 +116,11 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(result.stdout.count('Config permissions'), 2)
         self.assertEqual(target.stat().st_mode & 0o777, 0o644)
 
-    def test_browser_profile_and_cache_metadata(self):
-        project = self.release / 'server/browser-engine'
-        self.put(project / '.venv/bin/python', 0o755)
-        self.put(project / 'uv.lock', 0o644, '[[package]]\nname = "fixture"\n')
-        self.put(self.release / 'node/bin/uv', 0o755)
-        pins = dict(camoufoxVersion='1', camoufoxBuild='2', camoufoxInterface=1, camoufoxSha256='fixture')
-        self.put(self.release / 'deploy/environment/runtime-pins.json', 0o644, json.dumps(pins))
-        cache = self.release / 'browsers/camoufox/browsers/official/1-2'
-        self.put(cache / 'camoufox-bin', 0o755)
-        marker = cache / 'version.json'
-        self.put(marker, 0o644, json.dumps(dict(version='1', build='2', interface=1, sha256='fixture')))
+    def test_browser_profile_and_chrome_x11_metadata(self):
+        policy = self.put_browser_runtime('ts')
         result = self.doctor('--check', '--browser')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.put(marker, 0o644, '{}')
-        self.assertIn('Browser cache', self.doctor('--check', '--browser').stdout)
+        value = json.loads(policy.read_text())
+        del value['BrowserSignin']
+        policy.write_text(json.dumps(value))
+        self.assertIn('Browser runtime', self.doctor('--check', '--browser').stdout)

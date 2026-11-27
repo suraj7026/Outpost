@@ -6,16 +6,38 @@ import { ollamaCloudModels } from "./models";
 import { controlCommandBlocker } from './control-mode';
 import { mergeRecords, overlayLive, type LiveFrame } from "./live";
 import { nextReconnectDelay } from "./reconnect-backoff";
-import type { ConnectionInfo, EventPage, Json, ModelCatalogue, RuntimeInfo, ServerRecord, Snapshot } from "./types";
+import { isServerRecord, type ConnectionInfo, type EventPage, type Json, type ModelCatalogue, type RuntimeInfo, type ServerRecord, type Snapshot } from "./types";
 
 const transportFailure = (message: string) => /Cannot reach your server\.|Private SSH connection is unavailable|error sending request|error decoding response body|operation timed out/.test(message);
 
-function isServerRecord(value: unknown): value is ServerRecord {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return typeof record.id === "string" && typeof record.kind === "string" &&
-    typeof record.revision === "number" && typeof record.updatedAt === "string" &&
-    !!record.data && typeof record.data === "object" && !Array.isArray(record.data);
+const MAX_MALFORMED_RECORD_WARNINGS = 20;
+let malformedRecordWarnings = 0;
+
+function warnMalformedRecords(source: string, dropped: number) {
+  if (dropped <= 0 || malformedRecordWarnings >= MAX_MALFORMED_RECORD_WARNINGS) return;
+  malformedRecordWarnings += 1;
+  console.warn(`[Outpost] Dropped ${dropped} malformed server record(s) from ${source}.`);
+}
+
+export function sanitizeServerRecords(value: unknown, source: string): ServerRecord[] {
+  if (!Array.isArray(value)) {
+    if (value !== undefined && value !== null) warnMalformedRecords(source, 1);
+    return [];
+  }
+  const valid: ServerRecord[] = [];
+  let dropped = 0;
+  for (const item of value) {
+    if (isServerRecord(item)) valid.push(item);
+    else dropped += 1;
+  }
+  if (dropped > 0) warnMalformedRecords(source, dropped);
+  return valid;
+}
+
+export function sanitizeServerRecord(value: unknown, source: string): ServerRecord | null {
+  if (isServerRecord(value)) return value;
+  warnMalformedRecords(source, 1);
+  return null;
 }
 
 /** One mounted supervisor per owner. Selection never changes this supervisor's identity. */
@@ -86,15 +108,25 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
     try {
       const snapshot = await api.query<Snapshot>("snapshot");
       if (!current(ticket)) return;
-      if (snapshot.cursor >= cursor.current) {
-        cursor.current = snapshot.cursor;
-        setRecords(snapshot.records);
+      if (snapshot && typeof snapshot === "object" && typeof snapshot.cursor === "number" && Number.isFinite(snapshot.cursor)) {
+        if (snapshot.cursor >= cursor.current) {
+          cursor.current = snapshot.cursor;
+          setRecords(sanitizeServerRecords(snapshot.records, "snapshot"));
+        }
+      } else {
+        warnMalformedRecords("snapshot", 1);
       }
       connectedRef.current = true;
       reconnectAttempt.current = 0;
       clearReconnectTimer();
       setConnected(true); setLastSync(new Date());
       await refreshInfo();
+      if (current(ticket)) {
+        try {
+          const nextRuntime = await api.query<RuntimeInfo>("runtime");
+          if (current(ticket)) setRuntime(nextRuntime);
+        } catch {}
+      }
     } catch (error) {
       if (current(ticket)) {
         connectedRef.current = false;
@@ -140,7 +172,13 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
       }
       if (nextInfo.lifecycle && nextInfo.lifecycle.state !== "connected") {
         paused.current = nextInfo.lifecycle.state === "paused";
-        setError(nextInfo.lifecycle.state === "needs_attention" ? nextInfo.lifecycle.error || "Saved server access needs attention." : "");
+        setError(
+          nextInfo.lifecycle.state === "needs_attention"
+            ? nextInfo.lifecycle.error || "Saved server access needs attention."
+            : nextInfo.lifecycle.state === "update_required"
+              ? nextInfo.lifecycle.error || "Server update required: this server still uses legacy request signing. Push the latest server update to reconnect."
+              : "",
+        );
         return;
       }
       await refresh();
@@ -160,20 +198,39 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
       const channel = new Channel<LiveFrame>();
       channel.onmessage = (frame) => {
         if (!current(ticket)) return;
+        if (!frame || typeof frame !== "object") {
+          warnMalformedRecords("stream.frame", 1);
+          return;
+        }
         streamActive.current = true; connectedRef.current = true;
         reconnectAttempt.current = 0; clearReconnectTimer();
         setStreaming(true); setConnected(true); setLastSync(new Date());
         if (frame.type === "snapshot") {
+          if (typeof frame.cursor !== "number" || !Number.isFinite(frame.cursor)) {
+            warnMalformedRecords("stream.snapshot", 1);
+            return;
+          }
           if (frame.cursor < cursor.current) return;
-          cursor.current = frame.cursor; setRecords(frame.records); setLiveRecords(frame.live);
+          cursor.current = frame.cursor;
+          setRecords(sanitizeServerRecords(frame.records, "stream.snapshot.records"));
+          setLiveRecords(sanitizeServerRecords(frame.live, "stream.snapshot.live"));
         } else if (frame.type === "records") {
-          cursor.current = Math.max(cursor.current, frame.cursor);
-          setRecords(previous => mergeRecords(previous, frame.records));
+          if (typeof frame.cursor === "number" && Number.isFinite(frame.cursor)) {
+            cursor.current = Math.max(cursor.current, frame.cursor);
+          }
+          const incoming = sanitizeServerRecords(frame.records, "stream.records");
+          if (incoming.length > 0) setRecords(previous => mergeRecords(previous, incoming));
         } else if (frame.type === "live") {
-          setLiveRecords(previous => [...previous.filter(row => row.id !== frame.record.id || row.kind !== frame.record.kind), frame.record]);
+          const record = sanitizeServerRecord(frame.record, "stream.live");
+          if (record) {
+            setLiveRecords(previous => [...previous.filter(row => row.id !== record.id || row.kind !== record.kind), record]);
+          }
         } else if (frame.type === "settled") {
-          setRecords(previous => mergeRecords(previous, [frame.record]));
-          setLiveRecords(previous => previous.filter(row => row.id !== frame.record.id || row.kind !== frame.record.kind));
+          const record = sanitizeServerRecord(frame.record, "stream.settled");
+          if (record) {
+            setRecords(previous => mergeRecords(previous, [record]));
+            setLiveRecords(previous => previous.filter(row => row.id !== record.id || row.kind !== record.kind));
+          }
         }
       };
       void api.call("stream_events", { channel }).catch(error => {
@@ -238,9 +295,19 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
         do {
           page = await api.query<EventPage>("events", { after: cursor.current });
           if (!current(ticket) || streamActive.current) return;
-          cursor.current = page.nextCursor;
-          setRecords(previous => mergeRecords(previous, page.events.map(event => event.payload)));
-        } while (page.hasMore);
+          if (!page || typeof page !== "object") {
+            warnMalformedRecords("events", 1);
+            break;
+          }
+          if (typeof page.nextCursor === "number" && Number.isFinite(page.nextCursor)) {
+            cursor.current = page.nextCursor;
+          }
+          const payloads = Array.isArray(page.events)
+            ? page.events.map(event => (event && typeof event === "object" ? (event as { payload?: unknown }).payload : undefined))
+            : [];
+          const incoming = sanitizeServerRecords(payloads, "events");
+          if (incoming.length > 0) setRecords(previous => mergeRecords(previous, incoming));
+        } while (page.hasMore === true);
         setLastSync(new Date());
       } catch (error) {
         if (current(ticket)) {
@@ -269,6 +336,9 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
       try {
         if (streamActive.current) {
           if (isServerRecord(result)) setRecords(previous => mergeRecords(previous, [result]));
+          else if (Array.isArray(result) && result.length > 0 && result.every(isServerRecord)) {
+            setRecords(previous => mergeRecords(previous, result));
+          }
           await refreshInfo();
         } else {
           await refresh();
@@ -302,10 +372,15 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
       if (blocked) throw new Error(blocked);
       return api.send(kind, id, revision, payload);
     }), [api, perform]);
-  const reconnecting = !!info?.lifecycle && !connected && !["paused", "needs_attention"].includes(info.lifecycle.state);
+  const reconnecting = !!info?.lifecycle && !connected && !["paused", "needs_attention", "update_required"].includes(info.lifecycle.state);
+  const updateRequired = !connected && (
+    info?.lifecycle?.state === "update_required"
+    || Boolean(info?.legacyUpdateOnly)
+    || (environmentId !== null && error === "invalid_signature")
+  );
   const resume = useCallback(() => connect(true), [connect]);
   return useMemo(() => ({ environmentId, api, retired, records: combinedRecords, streaming, info, runtime, models, agentCatalogue,
-    refreshAgent, connected, connecting, reconnecting, busy, error, lastSync, connect: resume, disconnect, refresh, perform, command, setError }),
-  [environmentId, api, retired, combinedRecords, streaming, info, runtime, models, agentCatalogue, refreshAgent, connected, connecting, reconnecting, busy, error, lastSync, resume, disconnect, refresh, perform, command]);
+    refreshAgent, connected, connecting, reconnecting, updateRequired, busy, error, lastSync, connect: resume, disconnect, refresh, perform, command, setError }),
+  [environmentId, api, retired, combinedRecords, streaming, info, runtime, models, agentCatalogue, refreshAgent, connected, connecting, reconnecting, updateRequired, busy, error, lastSync, resume, disconnect, refresh, perform, command]);
 }
 export type Connection = ReturnType<typeof useConnection>;

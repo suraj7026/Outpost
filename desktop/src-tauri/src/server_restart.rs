@@ -23,7 +23,7 @@ const BOOTSTRAP: &str = include_str!("setup_restart_bootstrap.py");
 const MAX_HELPER_BYTES: usize = 1024 * 1024;
 const MAX_PACKET: usize = 16 * 1024;
 const MAX_RESTART_COMMAND: usize = 8 * 1024;
-const PASSWORD_PRIVILEGE: &str = "sudo -k -S -p '' -- ";
+const PASSWORD_PRIVILEGE: &str = "/usr/bin/sudo -k -S -p '' -- ";
 const TTL: u64 = 300_000;
 const MAX_REPLY: usize = 48 * 1024;
 const REQUEST_CANCELLED: &str = "[restartRequest:requestCancel] The application cancelled the restart request; this is not a native prompt Cancel response.";
@@ -696,7 +696,7 @@ impl Setup {
         } else if request.password {
             PASSWORD_PRIVILEGE
         } else {
-            "sudo -n -- "
+            "/usr/bin/sudo -n -- "
         };
         let mut args = self
             .ssh_args(&request.guard.entry)

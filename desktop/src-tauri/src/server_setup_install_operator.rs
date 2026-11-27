@@ -752,7 +752,7 @@ fn verify_health(
         runtime["piManagement"] == true
             && runtime["configured"] == true
             && runtime["hostAdministration"] == true
-            && runtime["browserEngine"] == "camoufox"
+            && runtime["browserEngine"] == "chrome-x11"
             && runtime["browserDirect"] == true
             && runtime["browserTakeover"] == true,
         "Signed runtime capabilities do not match approval",
@@ -815,7 +815,7 @@ fn execute() -> OperatorResult<()> {
             entry.clone()
         } else {
             setup
-                .plan(FRESH, bundle.manifest.clone(), true, true, device.clone())
+                .plan(FRESH, bundle.manifest.clone(), &bundle.archive, true, true, device.clone())
                 .map_err(|_| "Native fresh planning failed; no launch requested")?
         };
         let plan = planned.plan.as_ref().ok_or("Native plan missing")?;

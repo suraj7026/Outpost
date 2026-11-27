@@ -9,7 +9,7 @@ import SettingsWorkspace from "./SettingsWorkspace";
 import SharedMemory, { useSharedMemory } from "./SharedMemory";
 import { AutomaticUpdatesProvider } from "./AutomaticUpdates";
 import OutpostMenu from "./environment/OutpostMenu";
-import { readStartupLocation, resolveStartupLocation, type WorkingLocation } from "./startup-navigation";
+import { markStartupHealthy, readStartupLocation, resolveStartupLocation, type WorkingLocation } from "./startup-navigation";
 
 export interface SavedEnvironment { environmentId: string; label: string; routes: string[]; activeRoute: string }
 export interface Metadata { version: 1; legacyMutationsRetired: boolean; selectedEnvironmentId: EnvironmentId; environments: Record<string, SavedEnvironment> }
@@ -33,7 +33,8 @@ function Supervisor({ id, route, retired, publish }: { id: EnvironmentId; route:
 export default function Environments() {
   const [registry, setRegistry] = useState<Metadata | null>(null), [error, setError] = useState("");
   const [connections, setConnections] = useState<Record<string, Connection>>({});
-  const [startup] = useState(readStartupLocation);
+  const [startup] = useState(() => readStartupLocation());
+  useEffect(() => { markStartupHealthy(); }, []);
   const workingLocation = useRef<WorkingLocation>(startup);
   const rememberLocation = useCallback((location: WorkingLocation) => { workingLocation.current = location; }, []);
   const [history, setHistory] = useState(startup.page === "history");
@@ -117,7 +118,7 @@ export default function Environments() {
   const selected = archiveSelection ?? (startupOwner.page === "task" ? startupOwner.environmentId : registry.selectedEnvironmentId), source = connections[ownerKey(selected)];
   // Removed routes have no live supervisor. Keep their cached conversations readable,
   // but fence all commands even if the last published connection was online.
-  const connection = source && archiveSelection && !registry.environments[archiveSelection] ? { ...source, connected: false, connecting: false, streaming: false, retired: true,
+  const connection = source && archiveSelection && !registry.environments[archiveSelection] ? { ...source, connected: false, connecting: false, streaming: false, updateRequired: false, retired: true,
     connect: async () => {}, command: async () => undefined, perform: async () => undefined } : source;
   const label = groups.find(owner => owner.id === selected)?.label ?? "Unknown server";
   const draftOwners = owners.filter(owner => owner.environmentId !== null || !registry.legacyMutationsRetired);

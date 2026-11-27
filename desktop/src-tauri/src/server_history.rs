@@ -8,6 +8,8 @@ pub(super) enum ActivityKind {
     Diagnostics,
     Installation,
     Restart,
+    Update,
+    Reboot,
 }
 pub(super) struct Activity {
     pub kind: ActivityKind,

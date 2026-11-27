@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { canonical, digest, id, now, requireThat } from './contracts.js';
+import { Fault, canonical, digest, id, now, requireThat } from './contracts.js';
 import type { ClientCommand, Data, Event, Json, RecordValue } from './contracts.js';
 
 export interface CompactOptions {
@@ -36,6 +36,7 @@ export class Ledger {
       CREATE INDEX IF NOT EXISTS events_aggregate ON events(aggregate_id,cursor);
       CREATE TABLE IF NOT EXISTS commands(device_id TEXT NOT NULL, key TEXT NOT NULL, digest TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(device_id,key));
       CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, topic TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','claimed','done','unknown')), created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS ledger_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
       INSERT OR IGNORE INTO migrations VALUES(1,strftime('%Y-%m-%dT%H:%M:%fZ','now'));`);
   }
   close() { this.db.close(); }
@@ -120,15 +121,26 @@ export class Ledger {
       return result;
     });
   }
+  compactedThrough(): number {
+    const row = this.db.prepare("SELECT value FROM ledger_meta WHERE key='compacted_through'").get();
+    return row ? Number(row.value) : 0;
+  }
   events(after = 0, limit = 200): Event[] {
     requireThat(Number.isSafeInteger(after) && after >= 0 && after <= this.cursor(), 'invalid_cursor');
     requireThat(Number.isSafeInteger(limit) && limit > 0 && limit <= 1000,'invalid_limit');
+    const compactedThrough = this.compactedThrough();
+    if (after > 0 && after < compactedThrough) {
+      throw new Fault('cursor_compacted', `Events through cursor ${compactedThrough} have been compacted; fetch a fresh snapshot.`, 410);
+    }
     return this.db.prepare('SELECT * FROM events WHERE cursor>? ORDER BY cursor LIMIT ?').all(after,limit).map(row => ({
       protocolVersion: 1, eventId: String(row.id), feedCursor: Number(row.cursor), aggregateId: String(row.aggregate_id), aggregateRevision: Number(row.revision),
       type: String(row.type), occurredAt: String(row.created_at), payload: JSON.parse(String(row.payload)) as Json,
     }));
   }
-  cursor() { return Number(this.db.prepare('SELECT COALESCE(MAX(cursor),0) AS n FROM events').get()?.n ?? 0); }
+  cursor() {
+    const latest = Number(this.db.prepare('SELECT COALESCE(MAX(cursor),0) AS n FROM events').get()?.n ?? 0);
+    return Math.max(latest, this.compactedThrough());
+  }
   compact(options: CompactOptions = {}): CompactResult {
     const retainDoneOutboxMs = options.retainDoneOutboxMs ?? DEFAULT_RETAIN_DONE_OUTBOX_MS;
     const retainEventsCount = options.retainEventsCount ?? DEFAULT_RETAIN_EVENTS_COUNT;
@@ -145,6 +157,12 @@ export class Ledger {
       const eventsResult = threshold
         ? this.db.prepare('DELETE FROM events WHERE cursor <= ?').run(threshold.cursor as number)
         : { changes: 0 };
+      if (threshold && Number(eventsResult.changes) > 0) {
+        const watermark = Number(threshold.cursor);
+        this.db.prepare(
+          "INSERT INTO ledger_meta(key, value) VALUES('compacted_through', ?) ON CONFLICT(key) DO UPDATE SET value=CAST(MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
+        ).run(String(watermark));
+      }
       return {
         deletedOutbox: Number(outboxResult.changes),
         deletedEvents: Number(eventsResult.changes),

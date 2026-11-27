@@ -123,16 +123,16 @@ async function manageProvider(page, name) {
 }
 try {
   const page = await open();
-  await page.getByRole('button', { name: 'alpha · org/model:v1', exact: true }).click();
+  await page.getByRole('button', { name: 'org/model:v1', exact: true }).click();
   await page.getByRole('textbox', { name: 'Search models' }).fill('beta');
   check(await page.locator('.model-results button').count() === 1, 'Search isolates provider, not just shared model ID');
   await page.locator('.model-results button').click();
-  check(await page.getByRole('button', { name: 'beta · org/model:v1', exact: true }).evaluate(el => el === document.activeElement), 'Picker returns focus');
+  check(await page.getByRole('button', { name: 'org/model:v1', exact: true }).evaluate(el => el === document.activeElement), 'Picker returns focus');
   await page.getByRole('textbox', { name: 'Task goal' }).fill('Synthetic instruction');
   await page.getByRole('button', { name: 'Start task' }).click();
   await page.getByRole('textbox', { name: 'Message Outpost' }).waitFor();
   check(await page.evaluate(() => __commands[0].payload.modelRef.providerId === 'beta' && __commands[0].payload.modelRef.modelId === 'org/model:v1'), 'New task sends exact structured selection');
-  await page.getByRole('button', { name: 'beta · org/model:v1', exact: true }).click();
+  await page.getByRole('button', { name: 'org/model:v1', exact: true }).click();
   await page.getByRole('textbox', { name: 'Search models' }).fill('alpha');
   await page.locator('.model-results button').click();
   await page.getByRole('textbox', { name: 'Message Outpost' }).fill('Follow-up on another provider');
@@ -248,11 +248,11 @@ try {
   await unmount.close();
 
   const cloud = await open();
-  await cloud.getByRole('button', { name: 'alpha · org/model:v1', exact: true }).click();
+  await cloud.getByRole('button', { name: 'org/model:v1', exact: true }).click();
   await cloud.getByRole('textbox', { name: 'Search models' }).fill('ollama');
   check(await cloud.locator('.model-results button').count() === 1, 'Only direct-cloud Ollama is offered');
   await cloud.locator('.model-results button').click();
-  check(await cloud.getByRole('button', { name: 'Ollama · org/model:v1', exact: true }).isVisible(), 'Simple Ollama display label');
+  check(await cloud.getByRole('button', { name: 'org/model:v1', exact: true }).isVisible(), 'Model picker shows the model name without the provider tag');
   await cloud.getByRole('textbox', { name: 'Task goal' }).fill('Synthetic cloud instruction');
   await cloud.getByRole('button', { name: 'Start task' }).click();
   await cloud.getByRole('textbox', { name: 'Message Outpost' }).waitFor();

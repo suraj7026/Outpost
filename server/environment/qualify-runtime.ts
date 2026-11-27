@@ -1,22 +1,27 @@
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+
+const QUALIFICATION_SENTINEL = 'OUTPOST_QUALIFICATION_OK';
 
 /** Load native extensions only in a disposable process, before they can capture ambient paths or credentials. */
 export async function qualifyRuntime() {
   const directory = mkdtempSync(join(tmpdir(), 'outpost-qualification-'));
   try {
     for (const name of ['home', 'tmp', 'agent', 'workspace', 'config', 'cache', 'data']) mkdirSync(join(directory, name), { mode: 0o700 });
-    await promisify(execFile)(process.execPath, [...(import.meta.url.endsWith('.ts') ? ['--import', import.meta.resolve('tsx')] : []), fileURLToPath(import.meta.url), '--isolated-qualification', directory], {
+    const { stdout } = await promisify(execFile)(process.execPath, [...(import.meta.url.endsWith('.ts') ? ['--import', import.meta.resolve('tsx')] : []), fileURLToPath(import.meta.url), '--isolated-qualification', directory], {
       cwd: join(directory, 'workspace'), timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
       env: { PATH: process.env.PATH, HOME: join(directory, 'home'), TMPDIR: join(directory, 'tmp'), TMP: join(directory, 'tmp'), TEMP: join(directory, 'tmp'),
         XDG_CONFIG_HOME: join(directory, 'config'), XDG_CACHE_HOME: join(directory, 'cache'), XDG_DATA_HOME: join(directory, 'data'),
         PI_CODING_AGENT_DIR: join(directory, 'agent'), PI_SUBAGENTS_TEMP_ROOT: join(directory, 'tmp', 'subagents'),
         PI_TELEMETRY: '0', PI_SKIP_VERSION_CHECK: '1', PI_OFFLINE: '1', JITI_FS_CACHE: 'false', TSX_DISABLE_CACHE: '1' },
     });
+    if (!stdout.split(/\r?\n/).includes(QUALIFICATION_SENTINEL)) {
+      throw new Error('qualification_sentinel_missing');
+    }
   } catch { throw new Error('Managed runtime qualification failed'); }
   finally { rmSync(directory, { recursive: true, force: true }); }
 }
@@ -87,10 +92,20 @@ async function qualifyIsolated(directory: string) {
           !result.content.some(part => part.type === 'text' && part.text.includes('qualification-agent')) ||
           reply?.stopReason !== 'stop' || !reply.content.some(part => part.type === 'text' && part.text === 'qualified')) throw new Error('qualification_failed');
     } finally { await extensions.dispose(session); }
+    process.stdout.write(`${QUALIFICATION_SENTINEL}\n`);
   } finally { globalThis.fetch = originalFetch; }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+function isDirectEntry(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectEntry()) {
   await (process.argv[2] === '--isolated-qualification' && process.argv[3] ? qualifyIsolated(process.argv[3]) : qualifyRuntime())
     .catch(() => { console.error('Managed runtime qualification failed'); process.exitCode = 1; });
 }

@@ -26,6 +26,23 @@ export function AnchorMenu({ heading, items, onSelect, onClose, alignment = 'sta
   const menu = useRef<HTMLDivElement>(null);
   const anchor = useRef<HTMLElement | null>(null);
   const [search, setSearch] = useState('');
+  const supportsPopover = typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
+  useLayoutEffect(() => {
+    const panel = menu.current;
+    if (!panel || !supportsPopover || typeof panel.showPopover !== 'function') return;
+    try {
+      if (!panel.matches(':popover-open')) panel.showPopover();
+    } catch {
+      // Fall back to fixed stacking if the element cannot enter the top layer.
+    }
+    return () => {
+      try {
+        if (panel.matches(':popover-open')) panel.hidePopover();
+      } catch {
+        // Ignore when the panel is already detached during unmount.
+      }
+    };
+  }, [supportsPopover]);
   useLayoutEffect(() => {
     const panel = menu.current;
     if (!panel) return;
@@ -78,7 +95,7 @@ export function AnchorMenu({ heading, items, onSelect, onClose, alignment = 'sta
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1 : event.key === 'ArrowDown' ? (current + 1) % rows.length : (current <= 0 ? rows.length : current) - 1;
     rows[next].focus();
   };
-  return <div ref={menu} className="anchor-menu" role="dialog" aria-label={heading} onKeyDown={onKeyDown} data-alignment={alignment}
+  return <div ref={menu} popover={supportsPopover ? 'manual' : undefined} className="anchor-menu" role="dialog" aria-label={heading} onKeyDown={onKeyDown} data-alignment={alignment}
     onMouseDown={event => {
       if (event.button !== 0 || !(event.target instanceof Element)) return;
       const button = event.target.closest('button');

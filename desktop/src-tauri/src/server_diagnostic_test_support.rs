@@ -38,12 +38,16 @@ impl Fixture {
         fs::write(
             &script,
             r#"#!/usr/bin/python3
-import json,sys,pathlib,time
+import base64,json,re,sys,pathlib,time
 root=pathlib.Path(__file__).parent
 assert '-oStrictHostKeyChecking=yes' in sys.argv
 assert not sys.argv[-1].endswith('--bootstrap')
+assert '/usr/bin/python3 -I -B -S -c' in sys.argv[-1]
+assert ' sudo ' not in f" {sys.argv[-1]}"
 if (root/'delay').exists(): time.sleep(2)
-if '-I -B -S -c' in sys.argv[-1]:
+m = re.search(r'b64decode\("([^"]+)"\)', sys.argv[-1])
+decoded = base64.b64decode(m.group(1)).decode('utf-8', 'replace') if m else ''
+if 'protectedLogs' in decoded:
     print((root/'diagnostic.json').read_text())
 else:
     print((root/'receipt.json').read_text())

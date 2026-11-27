@@ -12,6 +12,8 @@
 .appearance-preferences .appearance-choice-row .ui-row-actions { flex: 0 1 300px; }
 .appearance-preferences .appearance-startup-row .ui-row-actions { flex-basis: 360px; }
 .appearance-preferences .appearance-detail-row .ui-row-actions { flex-basis: 240px; }
+.appearance-preferences .appearance-font-row .ui-row-actions { flex: 0 0 220px; }
+.appearance-preferences .appearance-font-row select { width: 100%; max-width: 220px; cursor: pointer; }
 .appearance-preferences .appearance-width { width: 100%; }
 .appearance-preferences .appearance-width-options { max-width: none; }
 .appearance-preferences .appearance-width-options label { font-size: 13px; }
@@ -36,11 +38,95 @@
 .appearance-preferences .appearance-opacity output { flex: none; min-width: 4ch; font-size: 12px; text-align: right; }
 .appearance-preferences .appearance-opacity input:disabled { opacity: .5; cursor: not-allowed; }
 .appearance-preferences .ui-row:has(input:focus-visible) { background-color: var(--focus-surface); }
+.appearance-preferences .appearance-font-size { display: grid; gap: 2px; width: 100%; max-width: 300px; }
+.appearance-preferences .appearance-font-size-track { display: flex; align-items: center; gap: 12px; }
+.appearance-preferences .appearance-font-size-row .ui-row-actions { flex: 0 1 300px; }
+.settings-workspace .appearance-preferences .appearance-font-size input[type="range"] {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  min-height: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--muted);
+}
+.appearance-preferences .appearance-font-size output { flex: none; min-width: 2ch; font-size: 12px; text-align: right; }
+.appearance-preferences .appearance-font-size-picks { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin-right: 28px; }
+.appearance-preferences .appearance-font-size-picks button {
+  min-height: 22px;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 22px;
+}
+.appearance-preferences .appearance-font-size-picks button:hover:not(:disabled),
+.appearance-preferences .appearance-font-size-picks button[aria-pressed="true"] {
+  background: transparent;
+  color: var(--text);
+}
+.app-shell :is(.ui-row-content > strong, .settings-workspace :is(select, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), textarea)) {
+  font-size: calc(14px * var(--type-scale));
+}
+.app-shell .ui-section-heading h2 { font-size: calc(16px * var(--type-scale)); }
+.app-shell :is(.ui-section-heading p, .ui-row-description) { font-size: calc(12px * var(--type-scale)); }
+.app-shell .main-shell > .page > .page-heading h1 { font-size: calc(24px * var(--type-scale)); }
+.app-shell .main-shell > .page > .page-heading p { font-size: calc(13px * var(--type-scale)); }
+.app-shell .message :is(p, li) { font-size: calc(14px * var(--type-scale)); }
+.app-shell :is(.web-sidebar nav button, .sidebar-sessions button, .connection-nav) { font-size: calc(13px * var(--type-scale)); }
+.app-shell .web-sidebar .grouped-chats .chat-server-threads button { font-size: calc(12px * var(--type-scale)); }
+/* Selawik: interface chrome is lowercase. Buttons and selects do not inherit text-transform, so they are set directly. Chat, typed values, filenames, commands, and the shell stay as written. */
+html[data-font="selawik"],
+html[data-font="selawik"] :where(button, select, option, optgroup, summary) { text-transform: lowercase; }
+html[data-font="selawik"] :is(
+  textarea,
+  input:not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  .chat-history-title,
+  .workspace-item-body > strong,
+  .workspace-schedule-goal,
+  .message-markdown,
+  .reasoning-segments,
+  .subagent-run-message,
+  .execution-label,
+  .execution-meta,
+  .execution-target,
+  .execution-command,
+  .execution-output,
+  .execution-raw,
+  .server-terminal-screen,
+  .server-terminal-emulator,
+  .xterm,
+  .workspace-file-row,
+  pre,
+  code,
+  kbd,
+  samp
+) { text-transform: none; }
+html[data-font="selawik"] .execution-verb { text-transform: lowercase; }
+html[data-font="selawik"] :is(.model-picker-trigger, .composer-model) { text-transform: none; }
+html[data-font="selawik"] :is(textarea, input)::placeholder { text-transform: lowercase; }
+html[data-font="selawik"] .new-task-button .shortcut { text-transform: none; }
+html[data-font="selawik"] .sidebar-task-meta > span { text-transform: lowercase; }
 
 @container appearance (max-width: 700px) {
-  .appearance-preferences .appearance-choice-row { flex-wrap: wrap; }
-  .appearance-preferences .appearance-choice-row > .ui-row-content { flex-basis: calc(100% - 48px); }
-  .appearance-preferences .appearance-choice-row > .ui-row-actions { flex: 0 1 360px; width: calc(100% - 48px); max-width: calc(100% - 48px); margin-left: 48px; }
+  .appearance-preferences .appearance-choice-row,
+  .appearance-preferences .appearance-font-row,
+  .appearance-preferences .appearance-font-size-row { flex-wrap: wrap; }
+  .appearance-preferences .appearance-choice-row > .ui-row-content,
+  .appearance-preferences .appearance-font-row > .ui-row-content,
+  .appearance-preferences .appearance-font-size-row > .ui-row-content { flex-basis: calc(100% - 48px); }
+  .appearance-preferences .appearance-choice-row > .ui-row-actions,
+  .appearance-preferences .appearance-font-row > .ui-row-actions,
+  .appearance-preferences .appearance-font-size-row > .ui-row-actions { flex: 0 1 360px; width: calc(100% - 48px); max-width: calc(100% - 48px); margin-left: 48px; }
+  .appearance-preferences .appearance-font-size { max-width: none; }
 }
 @container appearance (max-width: 460px) {
   .appearance-preferences .appearance-opacity-row { flex-wrap: wrap; }

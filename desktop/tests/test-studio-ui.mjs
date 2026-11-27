@@ -144,7 +144,7 @@ try {
   const windowConfig = JSON.parse(readFileSync('desktop/src-tauri/tauri.conf.json', 'utf8')).app.windows[0];
   check(windowConfig.titleBarStyle === 'Overlay' && windowConfig.hiddenTitle === true, 'No separate native title bar or title');
   check(windowConfig.trafficLightPosition === undefined, 'Measured native traffic-light positioning is not overridden by a fixed window inset');
-  for (const family of ['GoogleSansFlex', 'GoogleSans', 'GoogleSans-Italic']) {
+  for (const family of ['GoogleSansFlex', 'GoogleSans', 'GoogleSans-Italic', 'Selawik-Light', 'Selawik-Semilight', 'Selawik-Regular', 'Selawik-Semibold', 'Selawik-Bold']) {
     check(readFileSync(`desktop/src/assets/fonts/${family}.woff2`).subarray(0, 4).toString() === 'wOF2', `${family} is bundled locally as WOFF2`);
   }
   for (const scheme of ['dark', 'light']) {

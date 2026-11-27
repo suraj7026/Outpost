@@ -53,9 +53,10 @@ fn registration_server(environment: String, reject: bool) -> (String, thread::Jo
                     ed25519_dalek::Signature::from_slice(&STANDARD.decode(signature).unwrap())
                         .unwrap();
                 let body = &bytes[body_start..body_start + length];
+                let signed = http_request_signing_payload("POST", "/v2/query", body);
                 SigningKey::from_bytes(&[7; 32])
                     .verifying_key()
-                    .verify_strict(body, &signature)
+                    .verify_strict(&signed, &signature)
                     .unwrap();
                 let packet: Value = serde_json::from_slice(body).unwrap();
                 assert_eq!(packet["type"], "environment");

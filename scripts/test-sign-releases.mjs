@@ -8,15 +8,42 @@ import { join } from 'node:path';
 import { inspectArchive, requiredTools, signArtifact } from './sign-releases.mjs';
 
 const { privateKey } = generateKeyPairSync('ed25519');
-const manifest = { schema: 2, id: 'host-12345678901234567890', protocolVersion: 2, layoutVersion: 1, compatibility: 'native-v1', sequence: 6,
-  rollback: true, piVersion: '1.5.2', extensions: [{ name: 'pi-ollama-cloud', version: '0.13.1' }, { name: 'pi-subagents', version: '0.88.1' }] };
-const files = ['package.json', 'package-lock.json', 'server/main.ts', 'server/pi-worker/main.ts', 'deploy/agent/host-executor.mjs',
-  'server/environment/update-checkpoint.ts', 'server/environment/qualify-runtime.ts', 'server/gateway/coordinator.ts',
-  'server/gateway/http.ts', 'server/artifacts/workspace-review.ts', 'server/policy/trust.ts',
-  'server/core/ledger.ts', 'server/scheduler/tools.ts', 'deploy/environment/auto_update.py'];
+const manifest = {
+  schema: 2,
+  id: 'host-12345678901234567890',
+  protocolVersion: 2,
+  layoutVersion: 1,
+  compatibility: 'native-v1',
+  sequence: 10,
+  rollback: true,
+  piVersion: '1.5.2',
+  extensions: [{ name: 'pi-ollama-cloud', version: '0.13.1' }, { name: 'pi-subagents', version: '0.88.1' }],
+};
+const files = [
+  'package.json',
+  'package-lock.json',
+  'server/main.js',
+  'server/pi-worker/main.js',
+  'deploy/agent/host-executor.mjs',
+  'deploy/environment/outpost-ctl.mjs',
+  'server/gateway/coordinator.js',
+  'server/gateway/http.js',
+  'server/artifacts/workspace-review.js',
+  'server/policy/trust.js',
+  'server/core/ledger.js',
+  'server/scheduler/tools.js',
+];
 const bytes = Buffer.from('fixture archive');
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-const metadata = () => ({ schema: 1, id: manifest.id, manifest: structuredClone(manifest), sha256: hash(bytes), size: bytes.length, runtimePinsSha256: 'a'.repeat(64), requiredTools: [...requiredTools] });
+const hash = data => createHash('sha256').update(data).digest('hex');
+const metadata = () => ({
+  schema: 1,
+  id: manifest.id,
+  manifest: structuredClone(manifest),
+  sha256: hash(bytes),
+  size: bytes.length,
+  runtimePinsSha256: 'a'.repeat(64),
+  requiredTools: [...requiredTools],
+});
 const contents = () => ({ manifest: structuredClone(manifest), files: [...files], runtimePinsSha256: 'a'.repeat(64) });
 
 test('publisher authorization signs exact bounded release contents and required capabilities', () => {
@@ -26,7 +53,8 @@ test('publisher authorization signs exact bounded release contents and required 
   assert.deepEqual(JSON.parse(payload), { schema: 1, manifest, sha256: hash(bytes), size: bytes.length, runtimePinsSha256: 'a'.repeat(64), requiredTools });
   assert.equal(Buffer.from(artifact.authorization.publisherPublicKey, 'base64').length, 32);
   assert.equal(Buffer.from(artifact.authorization.signature, 'base64').length, 64);
-  const changed = Buffer.from(payload); changed[0] ^= 1;
+  const changed = Buffer.from(payload);
+  changed[0] ^= 1;
   assert.equal(verify(null, changed, createPublicKey(privateKey), Buffer.from(artifact.authorization.signature, 'base64')), false);
   const other = generateKeyPairSync('ed25519');
   assert.equal(verify(null, payload, other.publicKey, Buffer.from(artifact.authorization.signature, 'base64')), false);
@@ -40,12 +68,16 @@ test('refuses archive hash, size, pins and manifest mismatches before signing', 
     const changed = { ...manifest, ...patch };
     assert.throws(() => signArtifact({ ...metadata(), manifest: changed }, bytes, privateKey, { ...contents(), manifest: changed }));
   }
-  assert.throws(() => signArtifact(metadata(), bytes, privateKey, { ...contents(), manifest: { ...manifest, sequence: 7 } }));
+  assert.throws(() => signArtifact(metadata(), bytes, privateKey, { ...contents(), manifest: { ...manifest, sequence: 11 } }));
 });
 
-test('service entrypoints, workspace review API modules and automation schemas must be packaged', () => {
-  for (const name of files) assert.throws(() => signArtifact(metadata(), bytes, privateKey, { ...contents(), files: files.filter(path => path !== name) }), /Incomplete release/);
-  for (const tools of [[], requiredTools.slice(1), [...requiredTools, 'unknown.tool']]) assert.throws(() => signArtifact({ ...metadata(), requiredTools: tools }, bytes, privateKey, contents()));
+test('prebuilt service entrypoints, outpost-ctl, and core modules must be packaged', () => {
+  for (const name of files) {
+    assert.throws(() => signArtifact(metadata(), bytes, privateKey, { ...contents(), files: files.filter(path => path !== name) }), /Incomplete release/);
+  }
+  for (const tools of [[], requiredTools.slice(1), [...requiredTools, 'unknown.tool']]) {
+    assert.throws(() => signArtifact({ ...metadata(), requiredTools: tools }, bytes, privateKey, contents()));
+  }
 });
 
 function archiveFixture(extra = []) {
@@ -56,7 +88,7 @@ p=json.load(sys.stdin)
 with tarfile.open(sys.argv[1],'w:gz') as archive:
  for entry in p:
   info=tarfile.TarInfo(entry['name'])
-  if entry.get('type')=='symlink': info.type=tarfile.SYMTYPE;info.linkname='/etc/passwd';archive.addfile(info)
+  if entry.get('type')=='symlink': info.type=tarfile.SYMTYPE;info.linkname=entry.get('linkname','/etc/passwd');archive.addfile(info)
   elif entry.get('type')=='hardlink': info.type=tarfile.LNKTYPE;info.linkname='host-manifest.json';archive.addfile(info)
   else:
    data=entry.get('data','fixture').encode();info.size=len(data);archive.addfile(info,io.BytesIO(data))
@@ -64,19 +96,18 @@ with tarfile.open(sys.argv[1],'w:gz') as archive:
   return { path, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-test('archive inspection binds actual manifest and pins without executing source', () => {
-  const fixture = archiveFixture([{ name: './server/main.ts', data: 'throw Error("MUST NOT RUN")' }]);
+test('archive inspection binds manifest/pins and permits internal node_modules/.bin symlinks only', () => {
+  const fixture = archiveFixture([
+    { name: './server/main.js', data: 'throw Error("MUST NOT RUN")' },
+    { name: './node_modules/pkg/bin.js', data: '#!/usr/bin/env node\n' },
+    { name: './node_modules/.bin/pkg', type: 'symlink', linkname: '../pkg/bin.js' },
+  ]);
   try {
-    assert.deepEqual(inspectArchive(fixture.path), { manifest, runtimePinsSha256: hash(Buffer.from('{}')), files: ['deploy/environment/runtime-pins.json', 'host-manifest.json', 'server/main.ts'] });
-  } finally { fixture.cleanup(); }
-});
-
-test('a complete-looking archive without the workspace review module cannot be signed', () => {
-  const fixture = archiveFixture(files.filter(name => name !== 'server/artifacts/workspace-review.ts').map(name => ({ name })));
-  try {
-    const snapshot = readFileSync(fixture.path), inspected = inspectArchive(snapshot);
-    const value = { ...metadata(), sha256: hash(snapshot), size: snapshot.length, runtimePinsSha256: inspected.runtimePinsSha256 };
-    assert.throws(() => signArtifact(value, snapshot, privateKey, inspected), /Incomplete release: server\/artifacts\/workspace-review\.ts/);
+    assert.deepEqual(inspectArchive(fixture.path), {
+      manifest,
+      runtimePinsSha256: hash(Buffer.from('{}')),
+      files: ['deploy/environment/runtime-pins.json', 'host-manifest.json', 'server/main.js'],
+    });
   } finally { fixture.cleanup(); }
 });
 
@@ -94,9 +125,13 @@ test('signing inspects the captured bytes even when the archive pathname is repl
 });
 
 for (const [label, entries] of [
-  ['path traversal', [{ name: '../escape' }]], ['absolute paths', [{ name: '/etc/passwd' }]],
-  ['symlinks', [{ name: 'link', type: 'symlink' }]], ['hardlinks', [{ name: 'link', type: 'hardlink' }]],
-  ['normalized duplicates', [{ name: 'host-manifest.json' }]], ['parent file conflicts', [{ name: 'deploy' }]],
+  ['path traversal', [{ name: '../escape' }]],
+  ['absolute paths', [{ name: '/etc/passwd' }]],
+  ['symlinks outside node_modules', [{ name: 'link', type: 'symlink', linkname: '/etc/passwd' }]],
+  ['escaping node_modules symlink', [{ name: 'node_modules/.bin/escape', type: 'symlink', linkname: '../../../etc/passwd' }]],
+  ['hardlinks', [{ name: 'link', type: 'hardlink' }]],
+  ['normalized duplicates', [{ name: 'host-manifest.json' }]],
+  ['parent file conflicts', [{ name: 'deploy' }]],
 ]) test(`archive inspection rejects ${label}`, () => {
   const fixture = archiveFixture(entries);
   try { assert.throws(() => inspectArchive(fixture.path)); } finally { fixture.cleanup(); }

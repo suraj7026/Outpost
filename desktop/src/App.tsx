@@ -41,6 +41,7 @@ import ComposerContext from "./ComposerContext";
 import { ComposerModelSelect, ControlMode } from './ComposerControls';
 import { modeBlocker, type ControlMode as Mode } from './control-mode';
 import TerminalPane from './server-terminal/TerminalPane';
+import ErrorBoundary from './ErrorBoundary';
 import WorkspaceView, { isWorkspaceSection } from "./WorkspaceViews";
 
 const navigation = [
@@ -253,9 +254,11 @@ export default function App({ connection, initialTask, initialPage = "home", ini
     window.addEventListener("hashchange", update);
     return () => window.removeEventListener("hashchange", update);
   }, []);
-  const sidebar = useSidebar(appearance, narrow);
+  const [browserFullWindow, setBrowserFullWindow] = useState(false);
+  const sidebar = useSidebar(appearance, narrow, browserFullWindow);
   const showingHistory = !!history;
   useEffect(() => { if (showingHistory) sidebar.dismiss(); }, [showingHistory]);
+  useEffect(() => { setBrowserFullWindow(false); }, [selection, showingHistory]);
   const tasks = useMemo(
     () =>
       connection.records
@@ -281,7 +284,14 @@ export default function App({ connection, initialTask, initialPage = "home", ini
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
       if (document.querySelector("dialog[open]")) return;
-      if (event.key === "Escape") sidebar.dismiss();
+      if (event.key === "Escape") {
+        if (browserFullWindow) {
+          event.preventDefault();
+          setBrowserFullWindow(false);
+          return;
+        }
+        sidebar.dismiss();
+      }
       if (!(event.metaKey || event.ctrlKey)) return;
       if (event.key.toLowerCase() === "n") {
         event.preventDefault();
@@ -293,6 +303,7 @@ export default function App({ connection, initialTask, initialPage = "home", ini
       }
       if (event.key.toLowerCase() === "b" && !event.altKey && !event.shiftKey) {
         event.preventDefault();
+        if (browserFullWindow) setBrowserFullWindow(false);
         sidebar.toggle();
       }
       if (event.key.toLowerCase() === "k") {
@@ -304,7 +315,7 @@ export default function App({ connection, initialTask, initialPage = "home", ini
     };
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [sidebar.visible, sidebar.pinned, narrow]);
+  }, [sidebar.visible, sidebar.pinned, narrow, browserFullWindow]);
   const select = (id: string, settingsPath?: string) => {
     if (!mounted.current) return;
     dismissHistory();
@@ -330,9 +341,10 @@ export default function App({ connection, initialTask, initialPage = "home", ini
     <ConversationDetailContext.Provider value={appearance.conversationDetail}>
     <div
       data-tauri-drag-region
+      data-browser-full={browserFullWindow ? "true" : undefined}
       className={`app-shell web-shell ${nativeApp() && navigator.userAgent.includes("Macintosh") ? "desktop-window" : ""} ${narrow ? "sidebar-overlay" : "sidebar-push"} ${sidebar.present ? "sidebar-present" : ""} ${sidebar.visible ? "sidebar-visible" : "sidebar-hidden"}`}
     >
-        {!sidebar.docked && <button className="sidebar-edge" aria-label="Show sidebar" aria-controls="app-sidebar" aria-expanded={sidebar.visible} onPointerEnter={() => { sidebar.enter(); sidebar.reveal(); }} onPointerLeave={sidebar.leave} onClick={() => sidebar.reveal(true)} onFocus={() => sidebar.reveal(true)} />}
+        {!sidebar.docked && !browserFullWindow && <button className="sidebar-edge" aria-label="Show sidebar" aria-controls="app-sidebar" aria-expanded={sidebar.visible} onPointerEnter={() => { sidebar.enter(); sidebar.reveal(); }} onPointerLeave={sidebar.leave} onClick={() => sidebar.reveal(true)} onFocus={() => sidebar.reveal(true)} />}
         <aside className="web-sidebar" id="app-sidebar" ref={sidebar.panel} inert={!sidebar.visible} aria-hidden={!sidebar.visible} data-motion={sidebar.settled && sidebar.visible ? "open" : sidebar.visible ? "opening" : sidebar.present ? "closing" : "closed"} onPointerEnter={sidebar.enter} onPointerLeave={sidebar.leave} onPointerDownCapture={sidebar.pointerInteraction} onFocusCapture={sidebar.focus} onBlurCapture={() => requestAnimationFrame(sidebar.blur)}>
           <div className="sidebar-chrome" data-tauri-drag-region>
             <button className="icon-button" aria-label={sidebar.pinned ? "Collapse sidebar" : "Pin sidebar"} aria-controls="app-sidebar" title={sidebar.pinned ? "Collapse sidebar (⌘B)" : "Pin sidebar · keep open"} onClick={sidebar.pinned ? sidebar.close : sidebar.pin}>{sidebar.pinned ? <PanelLeftClose size={16} /> : <Pin size={15} />}</button>
@@ -376,6 +388,11 @@ export default function App({ connection, initialTask, initialPage = "home", ini
         {status?.error && (
           <div className="connection-error" role="alert">
             <span>{status.error}</span>
+            {status.environmentId && status.updateRequired && (
+              <button onClick={() => select("servers", `settings/servers/${status.environmentId}/runtime`)}>
+                Update server
+              </button>
+            )}
             <button onClick={() => void status.connect()}>
               Retry connection
             </button>
@@ -396,15 +413,19 @@ export default function App({ connection, initialTask, initialPage = "home", ini
           </div>
         )}
         {history ? history : selectedTask ? (
-          <ImageViewerProvider key={connection.info?.deviceId} records={connection.records}>
-            <TaskView
-              key={`${connection.environmentId ?? 'legacy'}:${selectedTask.id}`}
-              task={selectedTask}
-              ownerLabel={ownerLabel}
-              contextBar={composerContext}
-              connection={connection}
-            />
-          </ImageViewerProvider>
+          <ErrorBoundary scope="pane" paneName="Task" resetKey={`${connection.environmentId ?? 'legacy'}:${selectedTask.id}`} onSafeStart={() => select("home")} onSwitchServer={() => select("machines")}>
+            <ImageViewerProvider key={connection.info?.deviceId} records={connection.records}>
+              <TaskView
+                key={`${connection.environmentId ?? 'legacy'}:${selectedTask.id}`}
+                task={selectedTask}
+                ownerLabel={ownerLabel}
+                contextBar={composerContext}
+                connection={connection}
+                browserFullWindow={browserFullWindow}
+                onBrowserFullWindowChange={setBrowserFullWindow}
+              />
+            </ImageViewerProvider>
+          </ErrorBoundary>
         ) : selection === "home" || selection === null ? (
           <><main className="home">
             <div className="home-content">
@@ -416,12 +437,22 @@ export default function App({ connection, initialTask, initialPage = "home", ini
 
             </div>
           </main>
-          {draftTerminalOpen && draftConnection && <TerminalPane key={draftConnection.environmentId ?? 'legacy'} id="draft-server-terminal" environmentId={draftConnection.environmentId} label={draftLabel} onCollapse={() => { setDraftTerminalOpen(false); draftTerminalButton.current?.focus({ preventScroll: true }); }} />}
+          {draftTerminalOpen && draftConnection && (
+            <ErrorBoundary scope="pane" paneName="Terminal" resetKey={`draft:${draftConnection.environmentId ?? 'legacy'}`}>
+              <TerminalPane key={draftConnection.environmentId ?? 'legacy'} id="draft-server-terminal" environmentId={draftConnection.environmentId} label={draftLabel} onCollapse={() => { setDraftTerminalOpen(false); draftTerminalButton.current?.focus({ preventScroll: true }); }} />
+            </ErrorBoundary>
+          )}
           </>
         ) : selection === "machines" ? (
-          showingMachineSettings ? renderSettings(appearance) : <Machines groups={groups} />
+          showingMachineSettings ? (
+            <ErrorBoundary scope="pane" paneName="Settings" resetKey={`${selection}:${locationHash}`} onSafeStart={() => select("home")} onSwitchServer={() => select("machines")}>
+              {renderSettings(appearance)}
+            </ErrorBoundary>
+          ) : <Machines groups={groups} />
         ) : showingSettings ? (
-          renderSettings(appearance)
+          <ErrorBoundary scope="pane" paneName="Settings" resetKey={`${selection}:${locationHash}`} onSafeStart={() => select("home")} onSwitchServer={() => select("machines")}>
+            {renderSettings(appearance)}
+          </ErrorBoundary>
         ) : isWorkspaceSection(selection) ? (
           <WorkspaceView section={selection} groups={groups} connections={connections} sharedMemory={sharedMemory} openChat={openChat} />
         ) : (

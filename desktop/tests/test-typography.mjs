@@ -121,7 +121,7 @@ try {
     await alignment(page, 'fallback');
     await page.screenshot({ path: `${out}/fallback-${engine.name()}.png` });
     await page.close();
-    for (const family of ['GoogleSansFlex', 'GoogleSans']) check(readFileSync(`desktop/dist/font-licenses/${family}-OFL.txt`, 'utf8').includes('SIL OPEN FONT LICENSE'), `${family}: redistribution license included in the built app`);
+    for (const family of ['GoogleSansFlex', 'GoogleSans', 'Selawik']) check(readFileSync(`desktop/dist/font-licenses/${family}-OFL.txt`, 'utf8').includes('SIL OPEN FONT LICENSE'), `${family}: redistribution license included in the built app`);
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
   }

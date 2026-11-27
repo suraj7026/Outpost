@@ -14,6 +14,12 @@ pub(super) struct RestartFences {
 }
 impl RestartFences {
     pub(super) fn load(root: &std::path::Path) -> Result<Self, String> {
+        Self::load_inner(root, true)
+    }
+    fn load_strict(root: &std::path::Path) -> Result<Self, String> {
+        Self::load_inner(root, false)
+    }
+    fn load_inner(root: &std::path::Path, allow_uninitialized_dir: bool) -> Result<Self, String> {
         let directory = root.join("restart-fences");
         match fs::symlink_metadata(&directory) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -26,7 +32,20 @@ impl RestartFences {
             _ => return Err("Unsafe restart fence directory".into()),
         }
         let path = directory.join("journal.json");
-        let meta = fs::symlink_metadata(&path).map_err(|_| "Restart fence journal missing")?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error)
+                if allow_uninitialized_dir
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && recover_uninitialized_dir(&directory)? =>
+            {
+                return Ok(Self {
+                    schema_version: 1,
+                    environments: BTreeSet::new(),
+                });
+            }
+            Err(_) => return Err("Restart fence journal missing".into()),
+        };
         if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 256 * 1024 {
             return Err("Unsafe restart fence journal".into());
         }
@@ -195,7 +214,6 @@ impl Registry {
         }
         Ok(())
     }
-    #[cfg(test)]
     pub(crate) fn restart_recovery_snapshot(
         &self,
         fence: &RestartFence,
@@ -222,7 +240,7 @@ impl Registry {
                 return Err("Recovery fences must be private and owned".into());
             }
         }
-        let disk = RestartFences::load(&root)?;
+        let disk = RestartFences::load_strict(&root)?;
         if !inner.restart_fences.contains(&fence.environment)
             || disk.environments != inner.restart_fences.environments
         {

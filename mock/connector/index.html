@@ -1,0 +1,3101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Outpost — Tailscale &amp; User Login Connector Explorer</title>
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("outpost-connector-scheme");
+      document.querySelector('meta[name="color-scheme"]').content =
+        saved === "light" || saved === "dark" ? saved : "light dark";
+    } catch {}
+  </script>
+  <style>
+    @font-face {
+      font-family: "Google Sans Flex";
+      src: url("../../desktop/src/assets/fonts/GoogleSansFlex.woff2") format("woff2");
+      font-style: normal;
+      font-weight: 1 1000;
+      font-stretch: 25% 151%;
+      font-display: swap;
+    }
+
+    @property --fade-start {
+      syntax: "<length>";
+      inherits: false;
+      initial-value: 0px;
+    }
+
+    @property --fade-end {
+      syntax: "<length>";
+      inherits: false;
+      initial-value: 0px;
+    }
+
+    :root {
+      color-scheme: light dark;
+
+      &:has(> head > meta[name="color-scheme"][content="dark"]) {
+        color-scheme: dark;
+      }
+      &:has(> head > meta[name="color-scheme"][content="light"]) {
+        color-scheme: light;
+      }
+
+      --font-sans: "Google Sans Flex", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+      /* Outpost Monochrome Neutral Palette */
+      --bg: light-dark(#f1f2f4, #0f0f0f);
+      --surface: light-dark(#ffffff, #1b1b1b);
+      --card: light-dark(#ffffff, #222222);
+      --raised: light-dark(#f4f5f7, #292929);
+      --active: light-dark(#e4e6ea, #353535);
+      --track: light-dark(#e7e9ed, #181818);
+      --line: light-dark(#dcdfe5, #343434);
+      --line-strong: light-dark(#c5cad3, #4a4a4a);
+
+      --text: light-dark(#1d2025, #efefef);
+      --muted: light-dark(#59606b, #ababab);
+      --subtle: light-dark(#6d7480, #8a8a8a);
+
+      --ink: light-dark(#1d2025, #efefef);
+      --ink-fg: light-dark(#ffffff, #141414);
+
+      /* Semantic Accents (subtle, Outpost-authentic) */
+      --ts: light-dark(#2a5ea8, #8ab4f8);
+      --ts-bg: light-dark(#eaf1fc, #1d2838);
+      --ts-line: light-dark(#bfd3f2, #314663);
+
+      --auth: light-dark(#6c46a8, #c4a7f7);
+      --auth-bg: light-dark(#f3eefc, #272034);
+      --auth-line: light-dark(#d7c7f5, #473861);
+
+      --good: light-dark(#2e6b48, #94c4a2);
+      --good-bg: light-dark(#eaf5ee, #1c2c22);
+      --good-line: light-dark(#b9dec6, #324f3c);
+
+      --warn: light-dark(#8a5d14, #dfc08a);
+      --warn-bg: light-dark(#fbf4e6, #2d2518);
+      --warn-line: light-dark(#e6cfa2, #54442a);
+
+      --danger: light-dark(#a83832, #f29d97);
+      --danger-bg: light-dark(#fceeed, #301d1c);
+      --danger-line: light-dark(#ebc0bd, #5b3432);
+
+      --shadow-sm: light-dark(
+        0 1px 2px rgba(20, 24, 31, 0.05),
+        0 1px 2px rgba(0, 0, 0, 0.35)
+      );
+      --shadow-md: light-dark(
+        0 10px 28px rgba(20, 24, 31, 0.08),
+        0 12px 32px rgba(0, 0, 0, 0.45)
+      );
+      --radius-sm: 8px;
+      --radius-md: 14px;
+      --radius-lg: 20px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      margin: 0;
+      min-block-size: 100svh;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    button, input {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--ts);
+      outline-offset: 2px;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* Top Chrome */
+    .topbar {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 20;
+      background: color-mix(in oklab, var(--bg) 88%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-block-end: 1px solid var(--line);
+    }
+
+    .topbar-inner {
+      max-inline-size: 1280px;
+      margin-inline: auto;
+      padding: 12px clamp(16px, 3vw, 28px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-inline-size: 0;
+    }
+
+    .brand-icon {
+      inline-size: 34px;
+      block-size: 34px;
+      border-radius: 10px;
+      background: var(--ink);
+      color: var(--ink-fg);
+      display: grid;
+      place-items: center;
+      flex: none;
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      min-inline-size: 0;
+    }
+
+    .brand-text strong {
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+    }
+
+    .brand-text span {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .topbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .segmented {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--track);
+      border: 1px solid var(--line);
+      gap: 2px;
+    }
+
+    .segmented button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 550;
+      padding: 5px 10px;
+      border-radius: 7px;
+      white-space: nowrap;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .segmented button[aria-pressed="true"] {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .btn-ghost {
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 550;
+      padding: 7px 12px;
+      border-radius: 9px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.15s, border-color 0.15s;
+    }
+
+    .btn-ghost:hover {
+      background: var(--raised);
+      border-color: var(--line-strong);
+    }
+
+    .btn-primary {
+      border: 1px solid transparent;
+      background: var(--ink);
+      color: var(--ink-fg);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 9px 14px;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      transition: opacity 0.15s, transform 0.12s;
+    }
+
+    .btn-primary:hover {
+      opacity: 0.9;
+    }
+
+    .btn-primary:active {
+      transform: translateY(1px);
+    }
+
+    /* Page Shell */
+    .shell {
+      max-inline-size: 1280px;
+      margin-inline: auto;
+      padding: 24px clamp(16px, 3vw, 28px) 64px;
+    }
+
+    .hero {
+      display: grid;
+      gap: 12px;
+      margin-block-end: 22px;
+    }
+
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    .pill.ts {
+      background: var(--ts-bg);
+      color: var(--ts);
+      border-color: var(--ts-line);
+    }
+
+    .pill.auth {
+      background: var(--auth-bg);
+      color: var(--auth);
+      border-color: var(--auth-line);
+    }
+
+    .pill.good {
+      background: var(--good-bg);
+      color: var(--good);
+      border-color: var(--good-line);
+    }
+
+    .pill.warn {
+      background: var(--warn-bg);
+      color: var(--warn);
+      border-color: var(--warn-line);
+    }
+
+    .pill.danger {
+      background: var(--danger-bg);
+      color: var(--danger);
+      border-color: var(--danger-line);
+    }
+
+    .dot {
+      inline-size: 7px;
+      block-size: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      flex: none;
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-size: clamp(24px, 3.2vw, 34px);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.16;
+    }
+
+    .hero p {
+      margin: 0;
+      max-inline-size: 78ch;
+      color: var(--muted);
+      font-size: 14.5px;
+    }
+
+    /* Tabs (following modern-web-guidance `tabs`) */
+    .tabs-shell {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 20px;
+    }
+
+    .tablist-wrap {
+      border-block-end: 1px solid var(--line);
+    }
+
+    .tablist {
+      display: flex;
+      align-items: stretch;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      scroll-snap-type: inline proximity;
+      scroll-padding-inline: 2.5rem;
+      --fade-size: 2.5rem;
+      --fade-dir: right;
+      --fade-start-pos: 0;
+      --fade-end-pos: 100%;
+      mask:
+        linear-gradient(black, black) no-clip subtract,
+        linear-gradient(to var(--fade-dir), black, transparent) var(--fade-start-pos) 0 / var(--fade-start) 100% no-repeat no-clip,
+        linear-gradient(to var(--fade-dir), transparent, black) var(--fade-end-pos) 0 / var(--fade-end) 100% no-repeat no-clip;
+      animation: reveal-fade-start linear both, hide-fade-end linear both;
+      animation-timeline: scroll(self inline);
+      animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+    }
+
+    .tablist::-webkit-scrollbar {
+      display: none;
+    }
+
+    .tablist.fallback-fade {
+      transition: --fade-start 0.2s, --fade-end 0.2s;
+    }
+    .tablist.fallback-fade.more-start {
+      --fade-start: var(--fade-size);
+    }
+    .tablist.fallback-fade.more-end {
+      --fade-end: var(--fade-size);
+    }
+
+    @keyframes reveal-fade-start {
+      to { --fade-start: var(--fade-size); }
+    }
+
+    @keyframes hide-fade-end {
+      from { --fade-end: var(--fade-size); }
+    }
+
+    .tablist [role="tab"] {
+      position: relative;
+      flex: none;
+      scroll-snap-align: start;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 11px 14px 13px;
+      font-size: 13.5px;
+      font-weight: 550;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      border-radius: 8px 8px 0 0;
+      transition: color 0.15s, background 0.15s;
+    }
+
+    .tablist [role="tab"]:hover {
+      color: var(--text);
+      background: color-mix(in oklab, var(--active) 45%, transparent);
+    }
+
+    /* Style selected tab from aria-selected with border on ::after (survives Forced Colors Mode) */
+    .tablist [role="tab"][aria-selected="true"] {
+      color: var(--text);
+
+      &::after {
+        content: "";
+        position: absolute;
+        inset: auto 10px 0 10px;
+        border-block-end: 2.5px solid currentColor;
+        border-radius: 2px;
+      }
+    }
+
+    .tab-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--raised);
+      color: var(--muted);
+      border: 1px solid var(--line);
+    }
+
+    /* Tab panels share one grid cell; NO padding/border/bg on [role="tabpanel"] itself */
+    .panels-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .panels-grid > [role="tabpanel"] {
+      grid-area: 1 / 1;
+      min-inline-size: 0;
+    }
+
+    /* hidden="until-found" uses content-visibility:hidden, so prevent stretched grid cell from intercepting clicks */
+    .panels-grid > [role="tabpanel"][hidden] {
+      align-self: start;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .panels-grid > [role="tabpanel"]:not([hidden]) {
+      position: relative;
+      z-index: 1;
+    }
+
+    .panel-inner {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 20px;
+      min-inline-size: 0;
+    }
+
+    /* Cards & Layouts */
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: clamp(16px, 2.2vw, 24px);
+      box-shadow: var(--shadow-sm);
+      min-inline-size: 0;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-block-end: 16px;
+    }
+
+    .card-head h2, .card-head h3 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+
+    .card-head p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    /* Architecture Picker Grid */
+    .idea-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(235px, 1fr));
+      gap: 12px;
+    }
+
+    .idea-btn {
+      text-align: left;
+      background: var(--surface);
+      border: 1.5px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.15s, background 0.15s, transform 0.12s;
+    }
+
+    .idea-btn:hover {
+      border-color: var(--line-strong);
+      background: var(--raised);
+    }
+
+    .idea-btn[aria-pressed="true"] {
+      border-color: var(--ink);
+      background: var(--raised);
+      box-shadow: inset 0 0 0 1px var(--ink);
+    }
+
+    .idea-btn-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      inline-size: 100%;
+    }
+
+    .idea-btn strong {
+      font-size: 14px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .idea-btn p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.42;
+    }
+
+    /* Architecture Stage */
+    .arch-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 980px) {
+      .arch-layout {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .diagram-box {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      overflow-x: auto;
+    }
+
+    .diagram-svg {
+      display: block;
+      inline-size: 100%;
+      min-inline-size: 560px;
+      block-size: auto;
+    }
+
+    .svg-node {
+      transition: opacity 0.25s, transform 0.25s;
+    }
+
+    .svg-node.dim {
+      opacity: 0.34;
+    }
+
+    .svg-box {
+      fill: var(--card);
+      stroke: var(--line-strong);
+      stroke-width: 1.4;
+      rx: 12;
+      transition: stroke 0.2s, fill 0.2s, stroke-width 0.2s;
+    }
+
+    .svg-node.active .svg-box {
+      stroke: var(--ink);
+      stroke-width: 2.2;
+    }
+
+    .svg-node.ts-accent.active .svg-box {
+      stroke: var(--ts);
+      fill: var(--ts-bg);
+    }
+
+    .svg-node.auth-accent.active .svg-box {
+      stroke: var(--auth);
+      fill: var(--auth-bg);
+    }
+
+    .svg-node.good-accent.active .svg-box {
+      stroke: var(--good);
+      fill: var(--good-bg);
+    }
+
+    .svg-title {
+      fill: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 650;
+    }
+
+    .svg-sub {
+      fill: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 9.8px;
+    }
+
+    .svg-zone {
+      fill: none;
+      stroke: var(--line);
+      stroke-width: 1.2;
+      stroke-dasharray: 5 5;
+      rx: 14;
+    }
+
+    .svg-zone-label {
+      fill: var(--subtle);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    .svg-edge {
+      fill: none;
+      stroke: var(--line-strong);
+      stroke-width: 1.7;
+      opacity: 0.35;
+      transition: opacity 0.25s, stroke 0.25s, stroke-width 0.25s;
+    }
+
+    .svg-edge.enabled {
+      opacity: 0.8;
+    }
+
+    .svg-edge.ts {
+      stroke: var(--ts);
+    }
+
+    .svg-edge.auth {
+      stroke: var(--auth);
+    }
+
+    .svg-edge.good {
+      stroke: var(--good);
+    }
+
+    .svg-edge.lit {
+      opacity: 1;
+      stroke-width: 2.8;
+      stroke-dasharray: 7 6;
+      animation: flowDash 1s linear infinite;
+    }
+
+    @keyframes flowDash {
+      to { stroke-dashoffset: -26; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .svg-edge.lit {
+        animation: none;
+        stroke-dasharray: none;
+      }
+    }
+
+    /* Stepper Panel */
+    .stepper {
+      display: grid;
+      gap: 10px;
+    }
+
+    .stepper-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-block-end: 4px;
+    }
+
+    .step-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 8px;
+    }
+
+    .step-item button {
+      inline-size: 100%;
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 11px 13px;
+      display: grid;
+      grid-template-columns: 24px 1fr;
+      gap: 10px;
+      align-items: start;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .step-item button:hover {
+      background: var(--raised);
+    }
+
+    .step-item button[aria-current="step"] {
+      border-color: var(--ink);
+      background: var(--raised);
+    }
+
+    .step-badge {
+      inline-size: 24px;
+      block-size: 24px;
+      border-radius: 7px;
+      background: var(--track);
+      border: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 650;
+      display: grid;
+      place-items: center;
+      color: var(--muted);
+    }
+
+    .step-item button[aria-current="step"] .step-badge {
+      background: var(--ink);
+      color: var(--ink-fg);
+      border-color: var(--ink);
+    }
+
+    .step-copy strong {
+      display: block;
+      font-size: 13px;
+      font-weight: 650;
+      line-height: 1.3;
+    }
+
+    .step-copy span {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-block-start: 2px;
+    }
+
+    .packet-box {
+      background: var(--track);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      overflow-x: auto;
+    }
+
+    .packet-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-block-end: 8px;
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .packet-box pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text);
+    }
+
+    .meta-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 10px;
+      margin-block-start: 14px;
+    }
+
+    .meta-tile {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+
+    .meta-tile span {
+      display: block;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--subtle);
+      font-weight: 650;
+      margin-block-end: 4px;
+    }
+
+    .meta-tile strong {
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.35;
+      display: block;
+    }
+
+    /* Tab 2: Interactive Mockups */
+    .mockup-split {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
+      gap: 20px;
+      align-items: start;
+    }
+
+    .device-stage {
+      background: var(--track);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 18px;
+      display: grid;
+      gap: 14px;
+    }
+
+    .device-pair {
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+      gap: 14px;
+      align-items: stretch;
+    }
+
+    @media (max-width: 640px) {
+      .device-pair {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Mac / Browser Window Frame */
+    .win-frame {
+      background: var(--surface);
+      border: 1px solid var(--line-strong);
+      border-radius: 14px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      box-shadow: var(--shadow-md);
+    }
+
+    .win-bar {
+      background: var(--raised);
+      border-block-end: 1px solid var(--line);
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .traffic {
+      display: inline-flex;
+      gap: 5px;
+      flex: none;
+    }
+
+    .traffic i {
+      inline-size: 9px;
+      block-size: 9px;
+      border-radius: 50%;
+      background: var(--line-strong);
+      display: block;
+    }
+
+    .url-pill {
+      flex: 1;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 3px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .win-body {
+      padding: 16px;
+      display: grid;
+      gap: 12px;
+      flex: 1;
+      align-content: start;
+    }
+
+    /* Phone Frame */
+    .phone-frame {
+      background: var(--surface);
+      border: 2px solid var(--line-strong);
+      border-radius: 26px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      box-shadow: var(--shadow-md);
+    }
+
+    .phone-notch {
+      padding: 8px 14px 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      border-block-end: 1px solid var(--line);
+      background: var(--raised);
+    }
+
+    .phone-pill {
+      inline-size: 56px;
+      block-size: 14px;
+      border-radius: 999px;
+      background: var(--ink);
+      opacity: 0.85;
+    }
+
+    .phone-body {
+      padding: 15px 14px;
+      display: grid;
+      gap: 11px;
+      flex: 1;
+      align-content: start;
+    }
+
+    /* QR Box */
+    .qr-wrap {
+      display: grid;
+      place-items: center;
+      gap: 8px;
+      padding: 14px;
+      border-radius: 12px;
+      background: var(--raised);
+      border: 1px solid var(--line);
+    }
+
+    .qr-plate {
+      background: #ffffff;
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid #dcdfe5;
+      display: grid;
+      place-items: center;
+    }
+
+    .qr-code-meta {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    .qr-code-meta strong {
+      color: var(--text);
+      letter-spacing: 0.08em;
+    }
+
+    .mini-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: var(--raised);
+      border: 1px solid var(--line);
+      font-size: 12px;
+    }
+
+    .mini-row strong {
+      display: block;
+      font-size: 12.5px;
+    }
+
+    .mini-row small {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+    }
+
+    /* Best-Practice Sign-In Form (following `autofill-sign-in-form`) */
+    .signin-form {
+      display: grid;
+      gap: 11px;
+    }
+
+    .field {
+      display: grid;
+      gap: 4px;
+    }
+
+    .field-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .field a {
+      font-size: 11.5px;
+      color: var(--ts);
+      text-decoration: none;
+    }
+
+    .field a:hover {
+      text-decoration: underline;
+    }
+
+    .input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .field input {
+      inline-size: 100%;
+      padding: 9px 11px;
+      border-radius: 9px;
+      border: 1px solid var(--line-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13.5px;
+    }
+
+    .field input.has-toggle {
+      padding-inline-end: 62px;
+    }
+
+    .pw-toggle {
+      position: absolute;
+      inset-inline-end: 6px;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 7px;
+      border-radius: 6px;
+    }
+
+    .pw-toggle:hover {
+      color: var(--text);
+      background: var(--active);
+    }
+
+    .divider-or {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--subtle);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .divider-or::before, .divider-or::after {
+      content: "";
+      flex: 1;
+      block-size: 1px;
+      background: var(--line);
+    }
+
+    .sso-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .notice-banner {
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 12px;
+      border: 1px solid var(--warn-line);
+      background: var(--warn-bg);
+      color: var(--warn);
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+
+    .notice-banner.good {
+      border-color: var(--good-line);
+      background: var(--good-bg);
+      color: var(--good);
+    }
+
+    /* Tab 3: Trust Tiers & Action Simulator */
+    .tiers-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+    }
+
+    .tier-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      display: grid;
+      gap: 10px;
+      align-content: start;
+    }
+
+    .tier-card h3 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+    }
+
+    .tier-card p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .tier-list {
+      margin: 0;
+      padding-inline-start: 18px;
+      font-size: 12.5px;
+      color: var(--text);
+      display: grid;
+      gap: 5px;
+    }
+
+    .sim-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-block-end: 16px;
+    }
+
+    .sim-actions button {
+      border: 1px solid var(--line);
+      background: var(--surface);
+      padding: 8px 12px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      font-weight: 550;
+    }
+
+    .sim-actions button[aria-pressed="true"] {
+      background: var(--ink);
+      color: var(--ink-fg);
+      border-color: var(--ink);
+    }
+
+    .sim-results {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 12px;
+    }
+
+    .sim-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 14px;
+      display: grid;
+      gap: 8px;
+    }
+
+    .sim-card h4 {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 650;
+    }
+
+    .sim-card p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    /* Tab 4: Responsive Comparison Table (following `responsive-table`) */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(560px, 78vh);
+      container-type: inline-size;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+    }
+
+    .compare-table {
+      inline-size: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 13px;
+      text-align: left;
+      --label-1: "Architecture";
+      --label-2: "Network Path";
+      --label-3: "Works without Tailscale?";
+      --label-4: "Identity & Key Model";
+      --label-5: "Root Executor Safety";
+      --label-6: "Setup Effort";
+    }
+
+    .compare-table caption {
+      caption-side: top;
+      text-align: left;
+      padding: 12px 16px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      border-block-end: 1px solid var(--line);
+      background: var(--raised);
+    }
+
+    .compare-table thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+    }
+
+    .compare-table thead th {
+      background: var(--raised);
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 11px 14px;
+      border-block-end: 1px solid var(--line);
+      white-space: nowrap;
+    }
+
+    .compare-table tbody th,
+    .compare-table tbody td {
+      padding: 13px 14px;
+      border-block-end: 1px solid var(--line);
+      vertical-align: top;
+    }
+
+    .compare-table tbody tr:last-child th,
+    .compare-table tbody tr:last-child td {
+      border-block-end: 0;
+    }
+
+    .compare-table tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      z-index: 1;
+      background: var(--surface);
+      font-weight: 650;
+      min-inline-size: 170px;
+      border-inline-end: 1px solid var(--line);
+    }
+
+    .compare-table tbody tr.recommended-row th,
+    .compare-table tbody tr.recommended-row td {
+      background: color-mix(in oklab, var(--good-bg) 55%, var(--surface));
+    }
+
+    @container (width < 680px) {
+      .compare-table,
+      .compare-table caption,
+      .compare-table thead,
+      .compare-table tbody,
+      .compare-table tr,
+      .compare-table th,
+      .compare-table td {
+        display: block;
+      }
+
+      .compare-table thead {
+        display: none;
+      }
+
+      .compare-table tbody {
+        padding: 12px;
+        display: grid;
+        gap: 14px;
+      }
+
+      .compare-table tbody tr {
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        overflow: hidden;
+      }
+
+      .compare-table tbody th {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 2;
+        border-inline-end: 0;
+        background: var(--raised);
+        border-block-end: 1px solid var(--line);
+      }
+
+      .compare-table tbody td {
+        padding: 10px 14px;
+      }
+
+      .compare-table td::before {
+        display: block;
+        margin-block-end: 3px;
+        font-size: 11px;
+        font-weight: 650;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--subtle);
+      }
+
+      .compare-table td:nth-child(2)::before {
+        content: var(--label-2) ": ";
+      }
+      .compare-table td:nth-child(3)::before {
+        content: var(--label-3) ": ";
+      }
+      .compare-table td:nth-child(4)::before {
+        content: var(--label-4) ": ";
+      }
+      .compare-table td:nth-child(5)::before {
+        content: var(--label-5) ": ";
+      }
+      .compare-table td:nth-child(6)::before {
+        content: var(--label-6) ": ";
+      }
+    }
+
+    /* Roadmap */
+    .roadmap {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 14px;
+    }
+
+    .phase {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      display: grid;
+      gap: 8px;
+      align-content: start;
+    }
+
+    .phase h3 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 650;
+    }
+
+    .phase p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .code-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--track);
+      border: 1px solid var(--line);
+      color: var(--text);
+    }
+
+    /* Native Modal Dialog (`declarative-dialog-popover-control`) */
+    dialog.contract-dialog {
+      inline-size: min(720px, calc(100vw - 32px));
+      max-block-size: min(82vh, 720px);
+      padding: 0;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-lg);
+      background: var(--card);
+      color: var(--text);
+      box-shadow: var(--shadow-md);
+      overflow: hidden;
+    }
+
+    dialog.contract-dialog::backdrop {
+      background: rgba(0, 0, 0, 0.56);
+      backdrop-filter: blur(4px);
+    }
+
+    .dialog-shell {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      max-block-size: min(82vh, 720px);
+    }
+
+    .dialog-head {
+      padding: 16px 20px;
+      border-block-end: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .dialog-head h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+    }
+
+    .dialog-body {
+      padding: 18px 20px;
+      overflow: auto;
+      display: grid;
+      gap: 14px;
+    }
+
+    .dialog-foot {
+      padding: 12px 20px;
+      border-block-start: 1px solid var(--line);
+      display: flex;
+      justify-content: flex-end;
+      background: var(--raised);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="145 126 222 243" fill="currentColor">
+            <path d="M151 210 199 194V347L151 363Z" />
+            <path d="M232 148 280 132V322L232 338Z" />
+            <path d="M313 234 361 218V296L313 312Z" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <strong>Outpost Connector Studio</strong>
+          <span>Tailscale Mesh + User Login Architecture Explorer</span>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <button type="button" class="btn-ghost" commandfor="protocol-dialog" command="show-modal">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="16 18 22 12 16 6"></polyline>
+            <polyline points="8 6 2 12 8 18"></polyline>
+          </svg>
+          API &amp; Wire Contract
+        </button>
+
+        <div class="segmented" role="group" aria-label="Color theme">
+          <button type="button" data-theme="system" aria-pressed="true" id="theme-system-btn">Auto</button>
+          <button type="button" data-theme="light" aria-pressed="false">Light</button>
+          <button type="button" data-theme="dark" aria-pressed="false">Dark</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="hero">
+      <div class="hero-eyebrow">
+        <span class="pill ts"><span class="dot"></span>Tailscale Private Mesh</span>
+        <span class="pill auth"><span class="dot"></span>User Login Anywhere</span>
+        <span class="pill good"><span class="dot"></span>Outpost Ed25519 /v2 Ready</span>
+      </div>
+      <h1>Two doors into one Outpost server: Tailscale Direct + User Login</h1>
+      <p>
+        Outpost already keeps all state on the server and authenticates devices with per-device Ed25519 keys bound to an immutable
+        <code class="code-chip">environmentId</code>. Explore four connector designs below — including a <strong>Hybrid Dual-Route</strong>
+        architecture where your phone &amp; Mac use Tailscale directly, while any browser can still sign in from anywhere with scoped trust.
+      </p>
+    </section>
+
+    <div class="tabs-shell">
+      <div class="tablist-wrap">
+        <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Connector design views" id="main-tablist">
+          <button type="button" role="tab" id="tab-arch" aria-selected="true" focusgroupstart>
+            <span class="tab-num">01</span> Architecture &amp; Live Flow
+          </button>
+          <button type="button" role="tab" id="tab-mockups" aria-selected="false">
+            <span class="tab-num">02</span> Interactive UI Mockups
+          </button>
+          <button type="button" role="tab" id="tab-trust" aria-selected="false">
+            <span class="tab-num">03</span> Trust Tiers &amp; Root Safety
+          </button>
+          <button type="button" role="tab" id="tab-compare" aria-selected="false">
+            <span class="tab-num">04</span> Comparison &amp; Build Plan
+          </button>
+        </div>
+      </div>
+
+      <div class="panels-grid">
+        <!-- PANEL 1: ARCHITECTURE & LIVE FLOW -->
+        <div role="tabpanel" aria-labelledby="tab-arch" tabindex="0" id="panel-arch">
+          <div class="panel-inner">
+            <div class="idea-grid" role="group" aria-label="Select connector architecture">
+              <button type="button" class="idea-btn" data-arch="hybrid" aria-pressed="true">
+                <div class="idea-btn-top">
+                  <strong>Hybrid Dual-Route</strong>
+                  <span class="pill good">Recommended</span>
+                </div>
+                <p>Mac &amp; Phone talk directly over Tailscale with hardware Ed25519 keys. Any browser signs in via Passkey/OIDC through a lightweight gateway.</p>
+              </button>
+
+              <button type="button" class="idea-btn" data-arch="tailscale-qr" aria-pressed="false">
+                <div class="idea-btn-top">
+                  <strong>Tailscale Direct + QR</strong>
+                  <span class="pill ts">Zero Cloud</span>
+                </div>
+                <p>Server runs <code class="code-chip">tailscale serve</code>. Mac displays a short-lived QR invite; phone scans and mints its own Ed25519 keypair.</p>
+              </button>
+
+              <button type="button" class="idea-btn" data-arch="tailscale-sso" aria-pressed="false">
+                <div class="idea-btn-top">
+                  <strong>Tailscale Identity SSO</strong>
+                  <span class="pill ts">Auto Sign-In</span>
+                </div>
+                <p>Coordinator verifies Tailscale's local <code class="code-chip">WhoIs</code> peer identity automatically, letting you tap "Trust this device" with no passwords.</p>
+              </button>
+
+              <button type="button" class="idea-btn" data-arch="web-login" aria-pressed="false">
+                <div class="idea-btn-top">
+                  <strong>Web Login Portal</strong>
+                  <span class="pill auth">Any Browser</span>
+                </div>
+                <p>Open <code class="code-chip">outpost.yourdomain.com</code> anywhere, sign in with Passkey or Email + 2FA, and approve elevated commands on your phone.</p>
+              </button>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 id="arch-title">Hybrid Dual-Route ("One Server, Two Doors")</h2>
+                  <p id="arch-subtitle">Private WireGuard lane for your Mac &amp; Phone + User Login gateway when you're on another computer.</p>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button type="button" class="btn-ghost" id="btn-prev-step">← Prev</button>
+                  <button type="button" class="btn-primary" id="btn-play-flow">Play trace</button>
+                  <button type="button" class="btn-ghost" id="btn-next-step">Next →</button>
+                </div>
+              </div>
+
+              <div class="arch-layout">
+                <div>
+                  <div class="diagram-box">
+                    <svg class="diagram-svg" viewBox="0 0 760 410" role="img" aria-label="Interactive network and authentication topology diagram">
+                      <defs>
+                        <marker id="arrow-ts" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--ts)"></path>
+                        </marker>
+                        <marker id="arrow-auth" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--auth)"></path>
+                        </marker>
+                        <marker id="arrow-good" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--good)"></path>
+                        </marker>
+                      </defs>
+
+                      <!-- Zones -->
+                      <rect class="svg-zone" x="12" y="14" width="206" height="382"></rect>
+                      <text class="svg-zone-label" x="24" y="34">1 · Client Devices</text>
+
+                      <rect class="svg-zone" x="246" y="14" width="234" height="382"></rect>
+                      <text class="svg-zone-label" x="258" y="34">2 · Transport &amp; Auth Layer</text>
+
+                      <rect class="svg-zone" x="508" y="14" width="240" height="382"></rect>
+                      <text class="svg-zone-label" x="520" y="34">3 · Homelab (127.0.0.1)</text>
+
+                      <!-- Edges -->
+                      <!-- Mac <-> Tailscale -->
+                      <path id="edge-mac-ts" class="svg-edge ts" d="M 206 96 C 234 96, 236 116, 260 116" marker-end="url(#arrow-ts)"></path>
+                      <!-- Phone <-> Tailscale -->
+                      <path id="edge-phone-ts" class="svg-edge ts" d="M 206 206 C 234 206, 236 138, 260 138" marker-end="url(#arrow-ts)"></path>
+                      <!-- Mac -> Phone QR (local visual) -->
+                      <path id="edge-qr" class="svg-edge good" d="M 115 136 L 115 166" marker-end="url(#arrow-good)"></path>
+                      <!-- Web -> Auth Gateway -->
+                      <path id="edge-web-gw" class="svg-edge auth" d="M 206 322 C 236 322, 236 300, 260 300" marker-end="url(#arrow-auth)"></path>
+                      <!-- Phone -> Auth Gateway (push approval / off-tailnet) -->
+                      <path id="edge-phone-gw" class="svg-edge auth" d="M 206 226 C 238 226, 236 276, 260 276" marker-end="url(#arrow-auth)"></path>
+                      <!-- Tailscale -> Coordinator -->
+                      <path id="edge-ts-coord" class="svg-edge ts" d="M 466 126 C 490 126, 492 152, 522 152" marker-end="url(#arrow-ts)"></path>
+                      <!-- Gateway -> Coordinator -->
+                      <path id="edge-gw-coord" class="svg-edge auth" d="M 466 288 C 492 288, 492 192, 522 192" marker-end="url(#arrow-auth)"></path>
+                      <!-- Coordinator -> Ledger -->
+                      <path id="edge-coord-ledger" class="svg-edge good" d="M 628 228 L 628 258" marker-end="url(#arrow-good)"></path>
+                      <!-- Coordinator -> Pi/Root -->
+                      <path id="edge-coord-exec" class="svg-edge good" d="M 628 326 L 628 344" marker-end="url(#arrow-good)"></path>
+
+                      <!-- Nodes: Clients -->
+                      <g id="node-mac" class="svg-node ts-accent">
+                        <rect class="svg-box" x="24" y="56" width="182" height="78"></rect>
+                        <text class="svg-title" x="38" y="81">Mac (Tauri App)</text>
+                        <text class="svg-sub" x="38" y="100">Keychain Ed25519 key</text>
+                        <text class="svg-sub" x="38" y="116">SSH / Tailscale direct</text>
+                      </g>
+
+                      <g id="node-phone" class="svg-node ts-accent">
+                        <rect class="svg-box" x="24" y="168" width="182" height="84"></rect>
+                        <text class="svg-title" x="38" y="193">iPhone / Android</text>
+                        <text class="svg-sub" x="38" y="212">Secure Enclave Ed25519</text>
+                        <text class="svg-sub" x="38" y="228">Tailscale + Push Approve</text>
+                      </g>
+
+                      <g id="node-web" class="svg-node auth-accent">
+                        <rect class="svg-box" x="24" y="284" width="182" height="84"></rect>
+                        <text class="svg-title" x="38" y="309">Any Browser ("Away")</text>
+                        <text class="svg-sub" x="38" y="328">Passkey / Email + 2FA</text>
+                        <text class="svg-sub" x="38" y="344">Scoped 30m web session</text>
+                      </g>
+
+                      <!-- Nodes: Transport -->
+                      <g id="node-ts" class="svg-node ts-accent">
+                        <rect class="svg-box" x="260" y="76" width="206" height="102"></rect>
+                        <text class="svg-title" x="274" y="101">Tailscale Serve</text>
+                        <text class="svg-sub" x="274" y="120">outpost-1.tailnet.ts.net</text>
+                        <text class="svg-sub" x="274" y="137">WireGuard E2E · Auto TLS</text>
+                        <text class="svg-sub" x="274" y="154">WhoIs header verified</text>
+                      </g>
+
+                      <g id="node-gw" class="svg-node auth-accent">
+                        <rect class="svg-box" x="260" y="236" width="206" height="106"></rect>
+                        <text class="svg-title" x="274" y="261">Login Gateway / Tunnel</text>
+                        <text class="svg-sub" x="274" y="280">outpost.yourdomain.com</text>
+                        <text class="svg-sub" x="274" y="297">Passkey / OIDC · No open port</text>
+                        <text class="svg-sub" x="274" y="314">Cloudflared or VPS Relay</text>
+                      </g>
+
+                      <!-- Nodes: Server -->
+                      <g id="node-coord" class="svg-node good-accent">
+                        <rect class="svg-box" x="522" y="114" width="212" height="114"></rect>
+                        <text class="svg-title" x="536" y="139">Outpost Coordinator</text>
+                        <text class="svg-sub" x="536" y="158">http://127.0.0.1:4318</text>
+                        <text class="svg-sub" x="536" y="175">/v2/commands · /v2/stream</text>
+                        <text class="svg-sub" x="536" y="192">Verifies Ed25519 OR Web JWT</text>
+                        <text class="svg-sub" x="536" y="209">Enforces Trust Tier policy</text>
+                      </g>
+
+                      <g id="node-ledger" class="svg-node good-accent">
+                        <rect class="svg-box" x="522" y="260" width="212" height="66"></rect>
+                        <text class="svg-title" x="536" y="284">SQLite WAL Ledger</text>
+                        <text class="svg-sub" x="536" y="302">environmentId · devices · tasks</text>
+                        <text class="svg-sub" x="536" y="316">Single source of truth</text>
+                      </g>
+
+                      <g id="node-exec" class="svg-node">
+                        <rect class="svg-box" x="522" y="346" width="212" height="38"></rect>
+                        <text class="svg-title" x="536" y="370" style="font-size:12px;">Pi Worker &amp; Root Executors</text>
+                      </g>
+                    </svg>
+                  </div>
+
+                  <div class="meta-strip" id="arch-meta"></div>
+                </div>
+
+                <div class="stepper">
+                  <div class="stepper-controls">
+                    <span class="pill" id="step-counter">Step 1 of 5</span>
+                    <span class="pill" id="step-trust-badge">Tier 1 · Full Control</span>
+                  </div>
+                  <ol class="step-list" id="step-list"></ol>
+                  <div class="packet-box">
+                    <div class="packet-head">
+                      <span>Wire payload / headers at this hop</span>
+                      <span id="packet-proto">HTTPS · /v2</span>
+                    </div>
+                    <pre id="packet-code"></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- PANEL 2: INTERACTIVE UI MOCKUPS -->
+        <div role="tabpanel" aria-labelledby="tab-mockups" hidden="until-found" id="panel-mockups">
+          <div class="panel-inner">
+            <div class="mockup-split">
+              <!-- LEFT: TAILSCALE + QR LINKING FLOW -->
+              <section class="card" aria-labelledby="mock-ts-heading">
+                <div class="card-head">
+                  <div>
+                    <h2 id="mock-ts-heading">Flow A · Tailscale Direct + QR Link</h2>
+                    <p>Zero passwords. Scan once on your phone to bind a hardware Ed25519 key over your Tailnet.</p>
+                  </div>
+                  <span class="pill ts"><span class="dot"></span>Private Mesh</span>
+                </div>
+
+                <div class="device-stage">
+                  <div class="device-pair">
+                    <!-- Mac Window -->
+                    <div class="win-frame">
+                      <div class="win-bar">
+                        <span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span>
+                        <span class="url-pill">Outpost · Settings → Devices</span>
+                      </div>
+                      <div class="win-body" id="mac-qr-body">
+                        <!-- Rendered by JS -->
+                      </div>
+                    </div>
+
+                    <!-- Phone Window -->
+                    <div class="phone-frame">
+                      <div class="phone-notch">
+                        <span>9:41</span>
+                        <span class="phone-pill" aria-hidden="true"></span>
+                        <span>5G · TS</span>
+                      </div>
+                      <div class="phone-body" id="phone-qr-body">
+                        <!-- Rendered by JS -->
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span style="font-size:12px;color:var(--muted);" id="qr-status-note">Step 1: Mac requests a 120s single-use invite token from Outpost 1.</span>
+                    <button type="button" class="btn-ghost" id="btn-reset-qr">Reset QR flow</button>
+                  </div>
+                </div>
+              </section>
+
+              <!-- RIGHT: USER LOGIN ANYWHERE + PHONE PUSH APPROVAL -->
+              <section class="card" aria-labelledby="mock-login-heading">
+                <div class="card-head">
+                  <div>
+                    <h2 id="mock-login-heading">Flow B · User Login ("Anywhere")</h2>
+                    <p>Log in on any browser or new device without Tailscale. Sensitive actions step up to your phone.</p>
+                  </div>
+                  <span class="pill auth"><span class="dot"></span>Web Portal</span>
+                </div>
+
+                <div class="device-stage">
+                  <div class="device-pair">
+                    <!-- Browser Window -->
+                    <div class="win-frame">
+                      <div class="win-bar">
+                        <span class="traffic" aria-hidden="true"><i></i><i></i><i></i></span>
+                        <span class="url-pill" id="web-url-bar">https://outpost.yourdomain.com/login</span>
+                      </div>
+                      <div class="win-body" id="web-login-body">
+                        <!-- Default Sign-in Form rendered inline for instant semantic HTML -->
+                        <div id="web-stage-signin">
+                          <div style="margin-block-end:10px;">
+                            <strong style="font-size:15px;display:block;">Sign in to Outpost</strong>
+                            <span style="font-size:12px;color:var(--muted);">Access your homelab servers from any browser.</span>
+                          </div>
+
+                          <form class="signin-form" id="demo-signin-form">
+                            <div class="field">
+                              <label for="login-email">Email</label>
+                              <input
+                                type="email"
+                                id="login-email"
+                                name="email"
+                                autocomplete="username"
+                                spellcheck="false"
+                                enterkeyhint="next"
+                                value="sudarshan@yourdomain.com"
+                                required
+                              >
+                            </div>
+
+                            <div class="field">
+                              <div class="field-label-row">
+                                <label for="login-password">Password</label>
+                                <a href="#forgot" id="forgot-pw-link">Forgot password?</a>
+                              </div>
+                              <div class="input-wrap">
+                                <input
+                                  type="password"
+                                  id="login-password"
+                                  name="password"
+                                  class="has-toggle"
+                                  autocomplete="current-password"
+                                  enterkeyhint="done"
+                                  value="outpost-demo-pass"
+                                  required
+                                >
+                                <button type="button" class="pw-toggle" id="toggle-pw-btn" aria-pressed="false" aria-label="Show password">Show</button>
+                              </div>
+                            </div>
+
+                            <button type="submit" class="btn-primary">Sign In</button>
+                          </form>
+
+                          <div class="divider-or" style="margin-block:10px;">or passwordless</div>
+
+                          <div class="sso-row">
+                            <button type="button" class="btn-ghost" id="btn-passkey-login" style="justify-content:center;">Passkey</button>
+                            <button type="button" class="btn-ghost" id="btn-ts-oidc" style="justify-content:center;">Tailscale ID</button>
+                          </div>
+                        </div>
+
+                        <div id="web-stage-waiting" hidden></div>
+                        <div id="web-stage-app" hidden></div>
+                      </div>
+                    </div>
+
+                    <!-- Phone Companion Approval -->
+                    <div class="phone-frame">
+                      <div class="phone-notch">
+                        <span>9:41</span>
+                        <span class="phone-pill" aria-hidden="true"></span>
+                        <span>Face ID</span>
+                      </div>
+                      <div class="phone-body" id="phone-login-body">
+                        <!-- Rendered by JS -->
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span style="font-size:12px;color:var(--muted);" id="login-status-note">Try clicking Sign In or Passkey — your phone receives a live approval prompt.</span>
+                    <button type="button" class="btn-ghost" id="btn-reset-login">Reset Login flow</button>
+                  </div>
+                </div>
+              </section>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h3>How your mobile app smoothly supports BOTH</h3>
+                  <p>One server registry entry (<code class="code-chip">environmentId</code>), multiple verified routes — matching Outpost's existing multi-route design.</p>
+                </div>
+              </div>
+              <div class="meta-strip" style="margin-block-start:0;">
+                <div class="meta-tile">
+                  <span>1 · Auto-Route Discovery</span>
+                  <strong>Phone pings <code class="code-chip">outpost-1.tailnet.ts.net</code> first (300ms timeout). If Tailscale is off, it seamlessly falls back to <code class="code-chip">outpost.yourdomain.com</code>.</strong>
+                </div>
+                <div class="meta-tile">
+                  <span>2 · Zero Data Transfer</span>
+                  <strong>Neither QR nor login copies chats from your Mac. Both devices sync directly against the server's SQLite ledger + <code class="code-chip">/v2/stream</code> SSE.</strong>
+                </div>
+                <div class="meta-tile">
+                  <span>3 · Multi-Server Directory</span>
+                  <strong>Signing into your account portal can return your saved servers (<code class="code-chip">Outpost 1</code>, <code class="code-chip">Outpost 2</code>) and their Tailscale + Gateway routes in one shot.</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- PANEL 3: TRUST TIERS & ROOT SAFETY -->
+        <div role="tabpanel" aria-labelledby="tab-trust" hidden="until-found" id="panel-trust">
+          <div class="panel-inner">
+            <div class="tiers-grid">
+              <article class="tier-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <span class="pill ts">Tier 1 · Full Authority</span>
+                  <span style="font-size:11.5px;color:var(--muted);font-family:var(--font-mono);">Ed25519 + Tailnet</span>
+                </div>
+                <h3>Enrolled Mac &amp; Phone (Tailscale)</h3>
+                <p>Device holds a non-exportable Ed25519 key in macOS Keychain / iOS Secure Enclave AND connects over private WireGuard.</p>
+                <ul class="tier-list">
+                  <li>Full control tasks &amp; root host executors</li>
+                  <li>Enroll / revoke other devices &amp; approve web logins</li>
+                  <li>Server updates, restarts &amp; recovery holds</li>
+                  <li>Direct LAN/Tailnet latency — no cloud proxy</li>
+                </ul>
+              </article>
+
+              <article class="tier-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <span class="pill auth">Tier 2 · Trusted Remote</span>
+                  <span style="font-size:11.5px;color:var(--muted);font-family:var(--font-mono);">Ed25519 + Gateway</span>
+                </div>
+                <h3>Enrolled Phone (Off-Tailscale)</h3>
+                <p>Same enrolled phone when Tailscale is toggled off or blocked on restrictive corporate Wi-Fi — routed through HTTPS gateway.</p>
+                <ul class="tier-list">
+                  <li>Every request is still Ed25519-signed end-to-end</li>
+                  <li>Start tasks, chat, view live browser &amp; artifacts</li>
+                  <li>Approve pending Auto-mode actions with Face ID</li>
+                  <li>Optional policy: gate SSH/server-install to Tier 1</li>
+                </ul>
+              </article>
+
+              <article class="tier-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <span class="pill warn">Tier 3 · Scoped Session</span>
+                  <span style="font-size:11.5px;color:var(--muted);font-family:var(--font-mono);">Passkey / OIDC · 30m</span>
+                </div>
+                <h3>Web Browser ("Login Somewhere")</h3>
+                <p>Signed in on a borrowed laptop or work browser. Short-lived session token; never receives a permanent device key.</p>
+                <ul class="tier-list">
+                  <li>Read chats, memory, automations &amp; artifacts</li>
+                  <li>Send prompts in <strong>Auto</strong> mode (safe actions run)</li>
+                  <li>Destructive / root actions send approval ping to Phone</li>
+                  <li>Cannot enroll new devices or disable Recovery Hold</li>
+                </ul>
+              </article>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Interactive Policy Simulator</h2>
+                  <p>Pick an action to see how Outpost's coordinator gates it across all 3 connection tiers.</p>
+                </div>
+              </div>
+
+              <div class="sim-actions" role="group" aria-label="Choose an action to test">
+                <button type="button" data-action="chat" aria-pressed="true">Read chats &amp; ask agent</button>
+                <button type="button" data-action="auto-task" aria-pressed="false">Run coding task (Auto mode)</button>
+                <button type="button" data-action="root-cmd" aria-pressed="false">Execute root Docker / host command</button>
+                <button type="button" data-action="revoke" aria-pressed="false">Enroll or revoke a device</button>
+                <button type="button" data-action="update" aria-pressed="false">Trigger server update / reboot</button>
+              </div>
+
+              <div class="sim-results" id="sim-results"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- PANEL 4: COMPARISON TABLE & ROADMAP -->
+        <div role="tabpanel" aria-labelledby="tab-compare" hidden="until-found" id="panel-compare">
+          <div class="panel-inner">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Architecture Comparison</h2>
+                  <p>Resize your window to see the responsive stacked-card view. Keyboard users can focus and scroll the table region.</p>
+                </div>
+              </div>
+
+              <div tabindex="0" role="region" aria-labelledby="compare-caption" class="table-wrapper">
+                <table class="compare-table">
+                  <caption id="compare-caption">Comparing Tailscale, User Login, and Hybrid connector options for Outpost</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Architecture</th>
+                      <th scope="col">Network Path</th>
+                      <th scope="col">Works without Tailscale?</th>
+                      <th scope="col">Identity &amp; Key Model</th>
+                      <th scope="col">Root Executor Safety</th>
+                      <th scope="col">Setup Effort</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="recommended-row">
+                      <th scope="row">Hybrid Dual-Route <span class="pill good" style="margin-inline-start:6px;">Best fit</span></th>
+                      <td>Tailscale Serve primary + Cloudflare Tunnel / VPS gateway fallback</td>
+                      <td><strong>Yes</strong> — web login works from any browser; phone prefers Tailscale</td>
+                      <td>Ed25519 device keys (Tier 1/2) + Passkey/OIDC ephemeral sessions (Tier 3)</td>
+                      <td><strong>Highest</strong> — root/admin stays gated to Tier 1 or phone step-up</td>
+                      <td>Medium (~2–3 small modules on top of <code class="code-chip">/v2</code>)</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Tailscale Direct + QR</th>
+                      <td><code class="code-chip">tailscale serve</code> → <code class="code-chip">127.0.0.1:4318</code></td>
+                      <td>No — device must be on your Tailnet</td>
+                      <td>Short-lived QR invite mints per-device Ed25519 key via <code class="code-chip">/v2/pair-device</code></td>
+                      <td>Very high — zero public endpoints, hardware keys only</td>
+                      <td><strong>Lowest</strong> — 1 new invite endpoint + QR UI</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Tailscale Identity SSO</th>
+                      <td>Tailscale Serve (+ optional Funnel)</td>
+                      <td>Only if Funnel + external IdP is added</td>
+                      <td>Tailscale local <code class="code-chip">WhoIs</code> peer check auto-authorizes device key enrollment</td>
+                      <td>High on private tailnet; careful scoping needed if Funnel is enabled</td>
+                      <td>Low — verify <code class="code-chip">Tailscale-User-Login</code> on loopback</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Web Login Portal Only</th>
+                      <td>Cloudflare Tunnel / Reverse Proxy (<code class="code-chip">outpost.yourdomain.com</code>)</td>
+                      <td><strong>Yes</strong> — works anywhere with a browser</td>
+                      <td>Passkey / OIDC (Pocket ID / Authelia / Clerk) + signed session cookies</td>
+                      <td>Medium — depends heavily on IdP MFA + step-up approval</td>
+                      <td>Medium — needs domain + OIDC provider + web client</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Practical 3-Phase Build Plan for Outpost</h2>
+                  <p>Ship value fast without rewriting your existing signed <code class="code-chip">/v2</code> coordinator or breaking the Mac app.</p>
+                </div>
+              </div>
+              <div class="roadmap">
+                <article class="phase">
+                  <span class="pill ts">Phase 1 · Weekend Win</span>
+                  <h3>Tailscale Serve + QR Device Pairing</h3>
+                  <p>Expose <code class="code-chip">127.0.0.1:4318</code> privately via <code class="code-chip">tailscale serve --bg 4318</code>. Add short-lived invite tokens (<code class="code-chip">POST /v2/invites</code>) to <code class="code-chip">server/gateway/http.ts</code> so Mac displays a QR code and the phone mints its own Ed25519 key in one scan.</p>
+                </article>
+
+                <article class="phase">
+                  <span class="pill auth">Phase 2 · Login Anywhere</span>
+                  <h3>Passkey / OIDC Web Login + Cloudflare Tunnel</h3>
+                  <p>Run <code class="code-chip">cloudflared</code> + self-hosted <strong>Pocket ID</strong> (Passkeys/OIDC) or Cloudflare Access in front of a lightweight web gateway. Add Tier 3 scoped web sessions with automatic push-approval requests sent to your Tier 1 phone/Mac for sensitive actions.</p>
+                </article>
+
+                <article class="phase">
+                  <span class="pill good">Phase 3 · Unified Connector</span>
+                  <h3>Smart Dual-Route Failover &amp; Directory</h3>
+                  <p>Store both routes (<code class="code-chip">tailscaleUrl</code> + <code class="code-chip">gatewayUrl</code>) per <code class="code-chip">environmentId</code>. Your phone &amp; Mac auto-pick Tailscale when reachable and fall back to the HTTPS gateway when away, keeping the exact same cryptographic server UUID verification.</p>
+                </article>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Native Declarative Modal Dialog (`declarative-dialog-popover-control`) -->
+  <dialog id="protocol-dialog" class="contract-dialog" aria-labelledby="protocol-dialog-title">
+    <div class="dialog-shell">
+      <div class="dialog-head">
+        <h2 id="protocol-dialog-title">Outpost /v2 Connector Wire Contract (Draft)</h2>
+        <button type="button" class="btn-ghost" commandfor="protocol-dialog" command="close" aria-label="Close modal">Close</button>
+      </div>
+      <div class="dialog-body">
+        <p style="margin:0;font-size:13px;color:var(--muted);">
+          Everything below layers cleanly onto Outpost's existing <code class="code-chip">server/gateway/http.ts</code> and
+          <code class="code-chip">server/policy/trust.ts</code> without weakening per-device Ed25519 signing or <code class="code-chip">environmentId</code> binding.
+        </p>
+
+        <div class="packet-box">
+          <div class="packet-head">
+            <span>1 · QR Pairing Invite (issued by trusted Mac, redeemed by Phone)</span>
+            <span>POST /v2/invites &amp; /v2/invites/redeem</span>
+          </div>
+<pre>// QR Code Payload (short-lived, single-use, 120s TTL — NO private key!)
+{
+  "v": 2,
+  "environmentId": "8f2a9c10-...",
+  "label": "Outpost 1",
+  "routes": [
+    "https://outpost-1.tail7a9.ts.net",
+    "https://outpost.yourdomain.com/env/outpost-1"
+  ],
+  "inviteToken": "inv_94a8f1c7... (32 bytes, SHA-256 hashed on server)",
+  "expiresAt": 1795318100000
+}
+
+// Phone generates Ed25519 keypair in Secure Enclave, sends ONLY publicKey:
+POST /v2/invites/redeem
+{
+  "protocolVersion": 2,
+  "environmentId": "8f2a9c10-...",
+  "inviteToken": "inv_94a8f1c7...",
+  "deviceId": "f41b2201-...",
+  "name": "Sudarshan's iPhone 16 Pro",
+  "publicKey": "base64-32-byte-ed25519-pub",
+  "trustTier": "device_full"
+}</pre>
+        </div>
+
+        <div class="packet-box">
+          <div class="packet-head">
+            <span>2 · User Login Gateway → Scoped Web Session (Tier 3)</span>
+            <span>POST /v2/sessions/web</span>
+          </div>
+<pre>// Gateway verifies Passkey / OIDC ID token, requests ephemeral session:
+{
+  "subject": "sudarshan@yourdomain.com",
+  "amr": ["hwk", "uv"],              // Hardware key + biometric verified
+  "requestedScope": "web_scoped",    // Auto-mode tasks &amp; read; no root
+  "ttlSeconds": 1800,                // 30 min rolling, revoked on sign-out
+  "requireDeviceApproval": true      // Pings Tier 1 Phone/Mac to confirm
+}
+
+// Coordinator enforces per-route authority ceiling:
+// - Tier 1 (Ed25519 + Tailscale/SSH): full_control + admin + root
+// - Tier 2 (Ed25519 + Gateway):       full_control (admin optional)
+// - Tier 3 (Web OIDC Session):        read + auto_mode (step-up for root)</pre>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="btn-primary" commandfor="protocol-dialog" command="close">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module">
+    // Feature-detect Invoker Commands (`declarative-dialog-popover-control`)
+    if (!('commandForElement' in HTMLButtonElement.prototype)) {
+      import('https://esm.run/invokers-polyfill').catch(() => {
+        document.addEventListener('click', (e) => {
+          const btn = e.target.closest('button[commandfor][command]');
+          if (!btn) return;
+          const target = document.getElementById(btn.getAttribute('commandfor'));
+          if (!target) return;
+          const cmd = btn.getAttribute('command');
+          if (cmd === 'show-modal' && typeof target.showModal === 'function') target.showModal();
+          else if (cmd === 'close' && typeof target.close === 'function') target.close();
+        });
+      });
+    }
+  </script>
+
+  <script>
+    (() => {
+      // =========================================================
+      // 1. DARK MODE TOGGLE (`dark-mode-toggle` guide)
+      // =========================================================
+      const THEME_KEY = 'outpost-connector-scheme';
+      const metaScheme = document.querySelector('meta[name="color-scheme"]');
+      const themeButtons = [...document.querySelectorAll('[data-theme]')];
+      const sysBtn = document.getElementById('theme-system-btn');
+      const mqlDark = window.matchMedia('(prefers-color-scheme: dark)');
+
+      function getStoredTheme() {
+        try {
+          const v = localStorage.getItem(THEME_KEY);
+          return v === 'light' || v === 'dark' ? v : 'system';
+        } catch {
+          return 'system';
+        }
+      }
+
+      function updateThemeUI() {
+        const current = getStoredTheme();
+        metaScheme.content = current === 'system' ? 'light dark' : current;
+        sysBtn.textContent = `Auto (${mqlDark.matches ? 'Dark' : 'Light'})`;
+        for (const btn of themeButtons) {
+          btn.setAttribute('aria-pressed', String(btn.dataset.theme === current));
+        }
+      }
+
+      for (const btn of themeButtons) {
+        btn.addEventListener('click', () => {
+          const choice = btn.dataset.theme;
+          try {
+            if (choice === 'system') localStorage.removeItem(THEME_KEY);
+            else localStorage.setItem(THEME_KEY, choice);
+          } catch {}
+          metaScheme.content = choice === 'system' ? 'light dark' : choice;
+          for (const b of themeButtons) b.setAttribute('aria-pressed', String(b === btn));
+        });
+      }
+
+      // Update system label only — NEVER delete stored value when OS changes!
+      mqlDark.addEventListener('change', () => {
+        sysBtn.textContent = `Auto (${mqlDark.matches ? 'Dark' : 'Light'})`;
+      });
+
+      window.addEventListener('storage', (e) => {
+        if (e.key === THEME_KEY) updateThemeUI();
+      });
+
+      updateThemeUI();
+
+      // =========================================================
+      // 2. ACCESSIBLE TABS (`tabs` guide)
+      // =========================================================
+      const tablist = document.getElementById('main-tablist');
+      const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+      const panels = tabs.map((t) => document.querySelector(`[role="tabpanel"][aria-labelledby="${t.id}"]`));
+
+      function selectTab(targetTab, { moveFocus = false } = {}) {
+        tabs.forEach((tab, idx) => {
+          const selected = tab === targetTab;
+          tab.setAttribute('aria-selected', String(selected));
+          tab.toggleAttribute('focusgroupstart', selected);
+          if (!Object.hasOwn(HTMLElement.prototype, 'focusGroup')) {
+            tab.tabIndex = selected ? 0 : -1;
+          }
+          const panel = panels[idx];
+          if (selected) {
+            panel.hidden = false;
+            panel.tabIndex = 0;
+          } else {
+            panel.hidden = 'until-found';
+            panel.removeAttribute('tabindex');
+          }
+        });
+        targetTab.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' });
+        if (moveFocus) targetTab.focus();
+      }
+
+      tabs.forEach((tab, idx) => {
+        tab.addEventListener('click', () => selectTab(tab));
+        tab.addEventListener('focus', () => selectTab(tab));
+        panels[idx].addEventListener('beforematch', () => selectTab(tab));
+      });
+
+      // Fallback keyboard roving tabindex when `focusgroup` is unsupported
+      if (!Object.hasOwn(HTMLElement.prototype, 'focusGroup')) {
+        tabs.forEach((t, i) => { t.tabIndex = i === 0 ? 0 : -1; });
+        tablist.addEventListener('keydown', (e) => {
+          const i = tabs.indexOf(document.activeElement);
+          if (i === -1) return;
+          let next = null;
+          if (e.key === 'ArrowRight') next = tabs[(i + 1) % tabs.length];
+          else if (e.key === 'ArrowLeft') next = tabs[(i - 1 + tabs.length) % tabs.length];
+          else if (e.key === 'Home') next = tabs[0];
+          else if (e.key === 'End') next = tabs[tabs.length - 1];
+          if (next) {
+            e.preventDefault();
+            selectTab(next, { moveFocus: true });
+          }
+        });
+      }
+
+      // Fallback edge-fade observer when scroll-driven animations aren't supported
+      if (!CSS.supports('animation-timeline', 'scroll()')) {
+        tablist.classList.add('fallback-fade');
+        const first = tabs[0];
+        const last = tabs[tabs.length - 1];
+        const obs = new IntersectionObserver((entries) => {
+          for (const { target, intersectionRatio } of entries) {
+            tablist.classList.toggle(target === first ? 'more-start' : 'more-end', intersectionRatio < 1);
+          }
+        }, { root: tablist, threshold: 1, rootMargin: '1px' });
+        obs.observe(first);
+        obs.observe(last);
+      }
+
+      // =========================================================
+      // 3. ARCHITECTURE EXPLORER & ANIMATED TOPOLOGY
+      // =========================================================
+      const ARCHITECTURES = {
+        hybrid: {
+          title: 'Hybrid Dual-Route ("One Server, Two Doors")',
+          subtitle: 'Private Tailscale WireGuard lane for your Mac & Phone + Passkey/OIDC Web Gateway when you log in from anywhere else.',
+          enabledNodes: ['node-mac', 'node-phone', 'node-web', 'node-ts', 'node-gw', 'node-coord', 'node-ledger', 'node-exec'],
+          enabledEdges: ['edge-mac-ts', 'edge-phone-ts', 'edge-qr', 'edge-web-gw', 'edge-phone-gw', 'edge-ts-coord', 'edge-gw-coord', 'edge-coord-ledger', 'edge-coord-exec'],
+          meta: [
+            { label: 'Phone on Tailscale', value: 'Direct WireGuard · Tier 1 Full Control' },
+            { label: 'Any Browser / Work PC', value: 'Passkey / Email Login · Tier 3 Scoped (30m)' },
+            { label: 'Server Port Exposure', value: 'Zero router port-forwarding (loopback only)' },
+          ],
+          steps: [
+            {
+              title: 'Mac & Phone pair once via QR over Tailscale',
+              desc: 'Mac requests a 120s invite token; phone scans QR and generates its own Ed25519 keypair in Secure Enclave.',
+              trust: 'Tier 1 · Hardware Key',
+              trustClass: 'ts',
+              proto: 'QR + POST /v2/invites/redeem',
+              nodes: ['node-mac', 'node-phone', 'node-ts', 'node-coord'],
+              edges: ['edge-qr', 'edge-phone-ts', 'edge-ts-coord'],
+              payload: `POST https://outpost-1.tail7a9.ts.net/v2/invites/redeem
+{
+  "environmentId": "8f2a9c10-...",
+  "inviteToken": "inv_94a8f1c7...",
+  "deviceId": "f41b2201-...",
+  "publicKey": "<32-byte Ed25519 pubkey>"
+}`
+            },
+            {
+              title: 'Phone & Mac stay synced directly over Tailnet',
+              desc: 'Both devices sign every /v2 request with their own key and stream live events from the same SQLite ledger.',
+              trust: 'Tier 1 · Full Control',
+              trustClass: 'good',
+              proto: 'SSE /v2/stream · WireGuard',
+              nodes: ['node-mac', 'node-phone', 'node-ts', 'node-coord', 'node-ledger'],
+              edges: ['edge-mac-ts', 'edge-phone-ts', 'edge-ts-coord', 'edge-coord-ledger'],
+              payload: `POST https://outpost-1.tail7a9.ts.net/v2/stream
+x-outpost-signature: base64(ed25519_sign(body))
+{
+  "protocolVersion": 2,
+  "environmentId": "8f2a9c10-...",
+  "deviceId": "f41b2201-...",
+  "issuedAt": 1795318142000
+}`
+            },
+            {
+              title: 'Away from home: Sign in on any browser',
+              desc: 'Open outpost.yourdomain.com on a borrowed laptop and sign in with Passkey or Email + Password.',
+              trust: 'Tier 3 · Verifying Identity',
+              trustClass: 'auth',
+              proto: 'HTTPS · WebAuthn / OIDC',
+              nodes: ['node-web', 'node-gw'],
+              edges: ['edge-web-gw'],
+              payload: `POST https://outpost.yourdomain.com/auth/passkey/verify
+{
+  "credentialId": "cred_82ab...",
+  "authenticatorData": "...",
+  "userVerification": true
+}`
+            },
+            {
+              title: 'Phone confirms the new browser session (Step-Up)',
+              desc: 'Coordinator sends a push challenge to your enrolled Phone. One tap approves a 30-minute scoped web session.',
+              trust: 'Tier 3 · Phone Confirmed',
+              trustClass: 'warn',
+              proto: 'APNs / SSE Challenge',
+              nodes: ['node-gw', 'node-coord', 'node-phone', 'node-ts'],
+              edges: ['edge-gw-coord', 'edge-ts-coord', 'edge-phone-ts'],
+              payload: `// Push to Sudarshan's iPhone (Tier 1)
+{
+  "type": "web_session_approval",
+  "client": "Chrome 138 · macOS",
+  "location": "Bengaluru, IN",
+  "scope": "read + auto_mode (30 min)"
+}`
+            },
+            {
+              title: 'Unified execution with strict authority ceilings',
+              desc: 'Web browser chats and launches Auto-mode tasks through the same coordinator, while root commands stay gated to Tier 1.',
+              trust: 'Tier 1 Full / Tier 3 Auto',
+              trustClass: 'good',
+              proto: 'Coordinator Policy Gate',
+              nodes: ['node-web', 'node-gw', 'node-coord', 'node-ledger', 'node-exec'],
+              edges: ['edge-web-gw', 'edge-gw-coord', 'edge-coord-ledger', 'edge-coord-exec'],
+              payload: `// Coordinator authority check
+if (caller.tier === 'web_scoped' && action.effects.includes('host.root')) {
+  return pauseForApproval({ notifyTier1Devices: true });
+}`
+            }
+          ]
+        },
+
+        'tailscale-qr': {
+          title: 'Tailscale Direct + QR Link (Zero Cloud Accounts)',
+          subtitle: 'Pure peer-to-peer WireGuard over Tailscale + Outpost’s native Ed25519 device keys. Zero passwords or public endpoints.',
+          enabledNodes: ['node-mac', 'node-phone', 'node-ts', 'node-coord', 'node-ledger', 'node-exec'],
+          enabledEdges: ['edge-mac-ts', 'edge-phone-ts', 'edge-qr', 'edge-ts-coord', 'edge-coord-ledger', 'edge-coord-exec'],
+          meta: [
+            { label: 'Public Attack Surface', value: 'Zero — invisible to the public internet' },
+            { label: 'Device Identity', value: 'Independent Ed25519 key per device (individually revocable)' },
+            { label: 'Tradeoff', value: 'Requires Tailscale installed on every client device' },
+          ],
+          steps: [
+            {
+              title: 'Expose loopback coordinator privately via Tailscale Serve',
+              desc: 'Coordinator keeps listening only on 127.0.0.1:4318; Tailscale terminates HTTPS on your MagicDNS hostname.',
+              trust: 'Private Tailnet TLS',
+              trustClass: 'ts',
+              proto: 'tailscale serve --bg 4318',
+              nodes: ['node-ts', 'node-coord'],
+              edges: ['edge-ts-coord'],
+              payload: `$ tailscale serve --bg http://127.0.0.1:4318
+Available within your tailnet:
+https://outpost-1.tail7a9.ts.net/`
+            },
+            {
+              title: 'Trusted Mac creates a 2-minute QR pairing ticket',
+              desc: 'Mac signs a POST /v2/invites request. QR contains server URL, UUID, and single-use ticket (never Mac’s private key).',
+              trust: 'Tier 1 · Signed Invite',
+              trustClass: 'ts',
+              proto: 'POST /v2/invites',
+              nodes: ['node-mac', 'node-ts', 'node-coord'],
+              edges: ['edge-mac-ts', 'edge-ts-coord'],
+              payload: `// Displayed as QR on Mac screen (TTL 120s)
+outpost://pair?env=8f2a9c10&url=https://outpost-1.tail7a9.ts.net&tok=inv_94a8f1c7`
+            },
+            {
+              title: 'Phone scans QR & mints local Secure Enclave keypair',
+              desc: 'Private key never leaves the phone. Phone posts its public key + invite token directly over Tailscale.',
+              trust: 'Tier 1 · Enrolling',
+              trustClass: 'good',
+              proto: 'POST /v2/invites/redeem',
+              nodes: ['node-mac', 'node-phone', 'node-ts', 'node-coord'],
+              edges: ['edge-qr', 'edge-phone-ts', 'edge-ts-coord'],
+              payload: `POST https://outpost-1.tail7a9.ts.net/v2/invites/redeem
+{
+  "deviceId": "f41b2201-...",
+  "name": "iPhone 16 Pro",
+  "publicKey": "<new Secure Enclave Ed25519 pubkey>"
+}`
+            },
+            {
+              title: 'Coordinator writes device to ledger & syncs both clients',
+              desc: 'Both Mac and Phone receive live updates from /v2/stream. Revoking a lost phone takes one click on Mac.',
+              trust: 'Tier 1 · Active',
+              trustClass: 'good',
+              proto: 'SQLite WAL + /v2/stream',
+              nodes: ['node-mac', 'node-phone', 'node-ts', 'node-coord', 'node-ledger', 'node-exec'],
+              edges: ['edge-mac-ts', 'edge-phone-ts', 'edge-ts-coord', 'edge-coord-ledger', 'edge-coord-exec'],
+              payload: `// SQLite devices table
+device_id: "f41b2201-..."
+name:      "iPhone 16 Pro"
+revoked:   false`
+            }
+          ]
+        },
+
+        'tailscale-sso': {
+          title: 'Tailscale Identity SSO (Local WhoIs Auto-Login)',
+          subtitle: 'Use Tailscale’s own authenticated user identity so any device on your Tailnet can sign in without passwords or QR codes.',
+          enabledNodes: ['node-mac', 'node-phone', 'node-ts', 'node-coord', 'node-ledger', 'node-exec'],
+          enabledEdges: ['edge-mac-ts', 'edge-phone-ts', 'edge-ts-coord', 'edge-coord-ledger', 'edge-coord-exec'],
+          meta: [
+            { label: 'Login Experience', value: 'One-tap "Continue as sudarshan@gmail.com"' },
+            { label: 'Trust Anchor', value: 'Tailscale daemon WhoIs API (127.0.0.1 loopback only)' },
+            { label: 'Bonus', value: 'Still upgrades phone to an Ed25519 device key after 1 tap' },
+          ],
+          steps: [
+            {
+              title: 'Open Outpost URL on your Tailscale-connected phone',
+              desc: 'Tailscale Serve forwards your request to 127.0.0.1:4318 and injects authenticated Tailscale identity headers.',
+              trust: 'Tailscale Peer Verified',
+              trustClass: 'ts',
+              proto: 'HTTPS · Tailscale Serve',
+              nodes: ['node-phone', 'node-ts', 'node-coord'],
+              edges: ['edge-phone-ts', 'edge-ts-coord'],
+              payload: `GET /v2/auth/tailscale-whoami
+Tailscale-User-Login: sudarshan@gmail.com
+Tailscale-User-Name: Sudarshan
+// Coordinator only trusts these headers on loopback from tailscaled`
+            },
+            {
+              title: 'Coordinator checks owner allowlist',
+              desc: 'Server confirms Tailscale-User-Login matches OUTPOST_OWNER_TAILSCALE_LOGIN before offering enrollment.',
+              trust: 'Owner Verified',
+              trustClass: 'good',
+              proto: 'Local Policy Check',
+              nodes: ['node-coord', 'node-ledger'],
+              edges: ['edge-coord-ledger'],
+              payload: `// Server config
+OUTPOST_OWNER_TAILSCALE_LOGIN="sudarshan@gmail.com"
+// Match -> allow self-enrollment of this phone's Ed25519 key`
+            },
+            {
+              title: 'One-tap "Trust this phone" mints permanent Ed25519 key',
+              desc: 'Phone registers its hardware key so future API calls still require end-to-end cryptographic signatures.',
+              trust: 'Tier 1 · Enrolled',
+              trustClass: 'good',
+              proto: 'POST /v2/pair-tailscale',
+              nodes: ['node-phone', 'node-ts', 'node-coord', 'node-ledger'],
+              edges: ['edge-phone-ts', 'edge-ts-coord', 'edge-coord-ledger'],
+              payload: `POST /v2/pair-tailscale
+{
+  "deviceId": "f41b2201-...",
+  "name": "iPhone 16 Pro",
+  "publicKey": "<Secure Enclave Ed25519 pubkey>"
+}`
+            }
+          ]
+        },
+
+        'web-login': {
+          title: 'Web Login Portal ("Log In Somewhere & Do It")',
+          subtitle: 'Access Outpost from any computer or browser via HTTPS tunnel + Passkey/OIDC authentication — zero VPN needed.',
+          enabledNodes: ['node-web', 'node-phone', 'node-gw', 'node-coord', 'node-ledger', 'node-exec'],
+          enabledEdges: ['edge-web-gw', 'edge-phone-gw', 'edge-gw-coord', 'edge-coord-ledger', 'edge-coord-exec'],
+          meta: [
+            { label: 'Best For', value: 'Work laptops, iPads, borrowed machines, phones without VPN' },
+            { label: 'Recommended IdP', value: 'Self-hosted Pocket ID (Passkeys) or Cloudflare Access' },
+            { label: 'Key Safeguard', value: 'Short TTL cookies + Phone approval for destructive/root ops' },
+          ],
+          steps: [
+            {
+              title: 'Outbound tunnel connects homelab to public HTTPS edge',
+              desc: 'cloudflared (or lightweight VPS relay) connects outbound from your homelab — no home router ports opened.',
+              trust: 'Encrypted Tunnel',
+              trustClass: 'auth',
+              proto: 'Outbound HTTPS/QUIC',
+              nodes: ['node-gw', 'node-coord'],
+              edges: ['edge-gw-coord'],
+              payload: `# Homelab server (outbound only)
+cloudflared tunnel run outpost-gateway
+# Routes https://outpost.yourdomain.com -> http://127.0.0.1:4318`
+            },
+            {
+              title: 'Sign in with Passkey or Email + Password + 2FA',
+              desc: 'Edge gateway validates your identity via WebAuthn / OIDC and sets a Strict HttpOnly session cookie.',
+              trust: 'Tier 3 · Authenticated',
+              trustClass: 'auth',
+              proto: 'OIDC + WebAuthn Passkey',
+              nodes: ['node-web', 'node-gw'],
+              edges: ['edge-web-gw'],
+              payload: `Set-Cookie: outpost_web_sid=...; HttpOnly; Secure; SameSite=Strict; Max-Age=1800`
+            },
+            {
+              title: 'Server directory lists all your Outpost machines',
+              desc: 'One sign-in unlocks Outpost 1, Outpost 2, unified task history, chats, and artifacts in the browser.',
+              trust: 'Tier 3 · Scoped Access',
+              trustClass: 'good',
+              proto: 'GET /v2/query + /v2/stream',
+              nodes: ['node-web', 'node-gw', 'node-coord', 'node-ledger'],
+              edges: ['edge-web-gw', 'edge-gw-coord', 'edge-coord-ledger'],
+              payload: `// Browser workspace receives real-time task feed
+{
+  "environments": ["Outpost 1 (online)", "Outpost 2 (online)"],
+  "sessionMode": "auto_only_unless_step_up"
+}`
+            },
+            {
+              title: 'High-risk action triggers step-up approval on Phone',
+              desc: 'If the agent proposes a root command or destructive change, your phone gets an exact-action approval card.',
+              trust: 'Step-Up Required',
+              trustClass: 'warn',
+              proto: 'Exact Action Digest Approval',
+              nodes: ['node-web', 'node-phone', 'node-gw', 'node-coord', 'node-exec'],
+              edges: ['edge-web-gw', 'edge-phone-gw', 'edge-gw-coord', 'edge-coord-exec'],
+              payload: `POST /v2/commands (signed by Phone Ed25519 key)
+{
+  "type": "action.approve",
+  "actionId": "act_8812",
+  "actionDigest": "sha256:4f1c9..."
+}`
+            }
+          ]
+        }
+      };
+
+      let currentArchKey = 'hybrid';
+      let currentStepIdx = 0;
+      let playTimer = null;
+
+      const archBtns = [...document.querySelectorAll('[data-arch]')];
+      const allNodeIds = ['node-mac', 'node-phone', 'node-web', 'node-ts', 'node-gw', 'node-coord', 'node-ledger', 'node-exec'];
+      const allEdgeIds = ['edge-mac-ts', 'edge-phone-ts', 'edge-qr', 'edge-web-gw', 'edge-phone-gw', 'edge-ts-coord', 'edge-gw-coord', 'edge-coord-ledger', 'edge-coord-exec'];
+
+      function stopPlayback() {
+        if (playTimer) {
+          clearInterval(playTimer);
+          playTimer = null;
+          document.getElementById('btn-play-flow').textContent = 'Play trace';
+        }
+      }
+
+      function renderArchitecture() {
+        const arch = ARCHITECTURES[currentArchKey];
+        const step = arch.steps[currentStepIdx];
+
+        document.getElementById('arch-title').textContent = arch.title;
+        document.getElementById('arch-subtitle').textContent = arch.subtitle;
+
+        // Meta tiles
+        document.getElementById('arch-meta').innerHTML = arch.meta.map((m) => `
+          <div class="meta-tile">
+            <span>${m.label}</span>
+            <strong>${m.value}</strong>
+          </div>
+        `).join('');
+
+        // Step list
+        const stepList = document.getElementById('step-list');
+        stepList.innerHTML = arch.steps.map((s, idx) => `
+          <li class="step-item">
+            <button type="button" data-step-idx="${idx}" ${idx === currentStepIdx ? 'aria-current="step"' : ''}>
+              <span class="step-badge">${idx + 1}</span>
+              <span class="step-copy">
+                <strong>${s.title}</strong>
+                <span>${s.desc}</span>
+              </span>
+            </button>
+          </li>
+        `).join('');
+
+        stepList.querySelectorAll('button').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            stopPlayback();
+            currentStepIdx = Number(btn.dataset.stepIdx);
+            renderArchitecture();
+          });
+        });
+
+        // Header badges & packet
+        document.getElementById('step-counter').textContent = `Step ${currentStepIdx + 1} of ${arch.steps.length}`;
+        const trustBadge = document.getElementById('step-trust-badge');
+        trustBadge.textContent = step.trust;
+        trustBadge.className = `pill ${step.trustClass}`;
+        document.getElementById('packet-proto').textContent = step.proto;
+        document.getElementById('packet-code').textContent = step.payload;
+
+        // Highlight SVG nodes & edges
+        for (const id of allNodeIds) {
+          const el = document.getElementById(id);
+          const enabled = arch.enabledNodes.includes(id);
+          const active = step.nodes.includes(id);
+          el.classList.toggle('dim', !enabled);
+          el.classList.toggle('active', active);
+        }
+        for (const id of allEdgeIds) {
+          const el = document.getElementById(id);
+          const enabled = arch.enabledEdges.includes(id);
+          const lit = step.edges.includes(id);
+          el.classList.toggle('enabled', enabled);
+          el.classList.toggle('lit', lit);
+        }
+      }
+
+      archBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          stopPlayback();
+          currentArchKey = btn.dataset.arch;
+          currentStepIdx = 0;
+          archBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+          renderArchitecture();
+        });
+      });
+
+      document.getElementById('btn-prev-step').addEventListener('click', () => {
+        stopPlayback();
+        const len = ARCHITECTURES[currentArchKey].steps.length;
+        currentStepIdx = (currentStepIdx - 1 + len) % len;
+        renderArchitecture();
+      });
+
+      document.getElementById('btn-next-step').addEventListener('click', () => {
+        stopPlayback();
+        const len = ARCHITECTURES[currentArchKey].steps.length;
+        currentStepIdx = (currentStepIdx + 1) % len;
+        renderArchitecture();
+      });
+
+      document.getElementById('btn-play-flow').addEventListener('click', () => {
+        if (playTimer) {
+          stopPlayback();
+          return;
+        }
+        document.getElementById('btn-play-flow').textContent = 'Pause trace';
+        playTimer = setInterval(() => {
+          const len = ARCHITECTURES[currentArchKey].steps.length;
+          currentStepIdx = (currentStepIdx + 1) % len;
+          renderArchitecture();
+        }, 2300);
+      });
+
+      renderArchitecture();
+
+      // =========================================================
+      // 4. INTERACTIVE MOCKUP A: TAILSCALE + QR LINK
+      // =========================================================
+      let qrStage = 0; // 0=QR Ready, 1=Scanned / Confirm on Mac, 2=Connected
+
+      const QR_SVG = `
+        <svg width="108" height="108" viewBox="0 0 29 29" shape-rendering="crispEdges" role="img" aria-label="Sample pairing QR code">
+          <rect width="29" height="29" fill="#fff"/>
+          <g fill="#111">
+            <!-- Top-left finder -->
+            <path d="M1,1h7v7h-7z M2,2v5h5v-5z M3,3h3v3h-3z"/>
+            <!-- Top-right finder -->
+            <path d="M21,1h7v7h-7z M22,2v5h5v-5z M23,3h3v3h-3z"/>
+            <!-- Bottom-left finder -->
+            <path d="M1,21h7v7h-7z M2,22v5h5v-5z M3,23h3v3h-3z"/>
+            <!-- Data modules -->
+            <rect x="10" y="1" width="2" height="2"/><rect x="14" y="1" width="3" height="2"/><rect x="18" y="2" width="2" height="3"/>
+            <rect x="10" y="5" width="4" height="2"/><rect x="16" y="6" width="3" height="2"/>
+            <rect x="1" y="10" width="3" height="2"/><rect x="6" y="10" width="4" height="2"/><rect x="12" y="10" width="2" height="4"/>
+            <rect x="16" y="10" width="4" height="2"/><rect x="22" y="10" width="3" height="2"/><rect x="26" y="10" width="2" height="4"/>
+            <rect x="2" y="14" width="2" height="4"/><rect x="6" y="14" width="3" height="3"/><rect x="11" y="15" width="5" height="2"/>
+            <rect x="18" y="14" width="3" height="3"/><rect x="23" y="14" width="2" height="3"/>
+            <rect x="1" y="18" width="4" height="2"/><rect x="10" y="18" width="2" height="4"/><rect x="14" y="19" width="4" height="2"/>
+            <rect x="20" y="19" width="3" height="3"/><rect x="25" y="18" width="3" height="2"/>
+            <rect x="10" y="24" width="3" height="3"/><rect x="15" y="23" width="2" height="4"/><rect x="19" y="24" width="4" height="2"/>
+            <rect x="24" y="22" width="4" height="3"/><rect x="25" y="26" width="3" height="2"/>
+          </g>
+        </svg>
+      `;
+
+      function renderQrMockup() {
+        const mac = document.getElementById('mac-qr-body');
+        const phone = document.getElementById('phone-qr-body');
+        const note = document.getElementById('qr-status-note');
+
+        if (qrStage === 0) {
+          mac.innerHTML = `
+            <div>
+              <strong style="font-size:14px;display:block;">Link a new device</strong>
+              <span style="font-size:12px;color:var(--muted);">Scan from Outpost on iOS or Android over Tailscale.</span>
+            </div>
+            <div class="qr-wrap">
+              <div class="qr-plate">${QR_SVG}</div>
+              <div class="qr-code-meta">Code <strong>482-917</strong> · expires in 01:54</div>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Route advertised</strong>
+                <small>outpost-1.tail7a9.ts.net</small>
+              </div>
+              <span class="pill ts">Tailscale</span>
+            </div>
+          `;
+          phone.innerHTML = `
+            <div style="text-align:center;padding-block:6px;">
+              <strong style="font-size:14px;display:block;">Connect to Outpost</strong>
+              <span style="font-size:11.5px;color:var(--muted);">Tailscale detected on this phone</span>
+            </div>
+            <div class="qr-wrap" style="padding:18px 12px;">
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M4 7V5a1 1 0 0 1 1-1h2M20 7V5a1 1 0 0 0-1-1h-2M4 17v2a1 1 0 0 0 1 1h2M20 17v2a1 1 0 0 1-1 1h-2"/>
+                <rect x="8" y="8" width="8" height="8" rx="1"/>
+              </svg>
+              <span style="font-size:11.5px;color:var(--muted);text-align:center;">Point camera at Mac’s Link Device QR</span>
+            </div>
+            <button type="button" class="btn-primary" id="btn-scan-qr">Scan Mac QR Code</button>
+            <button type="button" class="btn-ghost" id="btn-jump-login" style="justify-content:center;">Or sign in with account →</button>
+          `;
+          note.textContent = 'Step 1: Mac shows a 120s single-use invite QR (contains route + UUID + invite token — no private key).';
+          document.getElementById('btn-scan-qr').addEventListener('click', () => { qrStage = 1; renderQrMockup(); });
+          document.getElementById('btn-jump-login').addEventListener('click', () => {
+            document.getElementById('login-email').focus();
+          });
+        } else if (qrStage === 1) {
+          mac.innerHTML = `
+            <div class="notice-banner" style="border-color:var(--ts-line);background:var(--ts-bg);color:var(--ts);">
+              <div>
+                <strong>New device requesting access</strong><br>
+                Confirm fingerprint before adding to Outpost 1.
+              </div>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Sudarshan’s iPhone 16 Pro</strong>
+                <small>Key: ed25519:a9f2…41d8</small>
+              </div>
+              <span class="pill ts">Tier 1</span>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Verification code</strong>
+                <small>Matches phone: 84 · 19 · 62</small>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn-primary" style="flex:1;" id="btn-approve-qr">Approve iPhone</button>
+              <button type="button" class="btn-ghost" id="btn-deny-qr">Deny</button>
+            </div>
+          `;
+          phone.innerHTML = `
+            <div style="text-align:center;padding-block:8px;">
+              <span class="pill ts" style="margin-block-end:8px;">Waiting for Mac…</span>
+              <strong style="font-size:14px;display:block;">Key created in Secure Enclave</strong>
+              <span style="font-size:11.5px;color:var(--muted);">Verify code matches on your Mac:</span>
+            </div>
+            <div class="qr-wrap">
+              <strong style="font-family:var(--font-mono);font-size:20px;letter-spacing:0.12em;">84 · 19 · 62</strong>
+              <span style="font-size:11px;color:var(--muted);">Private key never left this device</span>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Outpost 1</strong>
+                <small>UUID 8f2a…9c10 verified</small>
+              </div>
+            </div>
+          `;
+          note.textContent = 'Step 2: Phone generated its own Ed25519 key locally and sent only its public key. Tap Approve on Mac.';
+          document.getElementById('btn-approve-qr').addEventListener('click', () => { qrStage = 2; renderQrMockup(); });
+          document.getElementById('btn-deny-qr').addEventListener('click', () => { qrStage = 0; renderQrMockup(); });
+        } else {
+          mac.innerHTML = `
+            <div class="notice-banner good">
+              <div><strong>iPhone enrolled</strong> · Syncing live via <code class="code-chip">/v2/stream</code></div>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>MacBook Pro (This Mac)</strong>
+                <small>Tier 1 · SSH + Tailscale</small>
+              </div>
+              <span class="pill good">Online</span>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Sudarshan’s iPhone 16 Pro</strong>
+                <small>Tier 1 · ed25519:a9f2…41d8</small>
+              </div>
+              <button type="button" class="btn-ghost" style="padding:4px 8px;font-size:11px;" id="btn-revoke-demo">Revoke</button>
+            </div>
+          `;
+          phone.innerHTML = `
+            <div class="notice-banner good">
+              <div><strong>Connected via Tailscale</strong> · 14ms direct</div>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Outpost 1</strong>
+                <small>outpost-1.tail7a9.ts.net</small>
+              </div>
+              <span class="pill good">Synced</span>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Outpost 2</strong>
+                <small>outpost-2.tail7a9.ts.net</small>
+              </div>
+              <span class="pill good">Synced</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--muted);padding:4px 2px;">
+              All chats, tasks, memory &amp; approvals now stream directly from the server.
+            </div>
+          `;
+          note.textContent = 'Done! Both Mac and iPhone share the exact same server ledger — each with its own independently revocable key.';
+          document.getElementById('btn-revoke-demo').addEventListener('click', () => { qrStage = 0; renderQrMockup(); });
+        }
+      }
+
+      document.getElementById('btn-reset-qr').addEventListener('click', () => {
+        qrStage = 0;
+        renderQrMockup();
+      });
+      renderQrMockup();
+
+      // =========================================================
+      // 5. INTERACTIVE MOCKUP B: USER LOGIN ANYWHERE
+      // =========================================================
+      let loginStage = 0; // 0=Sign-in form, 1=Waiting for Phone approval, 2=Signed in web workspace
+      let loginMethod = 'Email + Password';
+      let rootPending = false;
+
+      const stageSignin = document.getElementById('web-stage-signin');
+      const stageWaiting = document.getElementById('web-stage-waiting');
+      const stageApp = document.getElementById('web-stage-app');
+      const webUrlBar = document.getElementById('web-url-bar');
+      const phoneLoginBody = document.getElementById('phone-login-body');
+      const loginNote = document.getElementById('login-status-note');
+
+      // Show/Hide password toggle (`autofill-sign-in-form`)
+      const pwInput = document.getElementById('login-password');
+      const pwToggle = document.getElementById('toggle-pw-btn');
+      pwToggle.addEventListener('click', () => {
+        const showing = pwInput.type === 'text';
+        pwInput.type = showing ? 'password' : 'text';
+        pwToggle.textContent = showing ? 'Show' : 'Hide';
+        pwToggle.setAttribute('aria-pressed', String(!showing));
+        pwToggle.setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
+      });
+
+      document.getElementById('forgot-pw-link').addEventListener('click', (e) => {
+        e.preventDefault();
+        loginNote.textContent = 'Tip: With Passkeys or Tailscale SSO, there is no password to forget — recovery uses your enrolled Tier 1 Mac/Phone.';
+      });
+
+      document.getElementById('demo-signin-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        loginMethod = 'Email + Password';
+        loginStage = 1;
+        rootPending = false;
+        renderLoginMockup();
+      });
+
+      document.getElementById('btn-passkey-login').addEventListener('click', () => {
+        loginMethod = 'Passkey (Touch ID / Face ID)';
+        loginStage = 1;
+        rootPending = false;
+        renderLoginMockup();
+      });
+
+      document.getElementById('btn-ts-oidc').addEventListener('click', () => {
+        loginMethod = 'Tailscale OIDC';
+        loginStage = 1;
+        rootPending = false;
+        renderLoginMockup();
+      });
+
+      function renderLoginMockup() {
+        stageSignin.hidden = loginStage !== 0;
+        stageWaiting.hidden = loginStage !== 1;
+        stageApp.hidden = loginStage !== 2;
+
+        if (loginStage === 0) {
+          webUrlBar.textContent = 'https://outpost.yourdomain.com/login';
+          phoneLoginBody.innerHTML = `
+            <div style="text-align:center;padding-block:14px;">
+              <span class="pill good" style="margin-block-end:8px;">Tier 1 Guard Active</span>
+              <strong style="font-size:14px;display:block;">Outpost Companion</strong>
+              <span style="font-size:11.5px;color:var(--muted);">Ready to approve remote web logins &amp; high-risk actions.</span>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Active web sessions</strong>
+                <small>0 remote browsers</small>
+              </div>
+            </div>
+          `;
+          loginNote.textContent = 'Try clicking Sign In, Passkey, or Tailscale ID — your enrolled phone acts as the hardware approver.';
+        } else if (loginStage === 1) {
+          webUrlBar.textContent = 'https://outpost.yourdomain.com/verify';
+          stageWaiting.innerHTML = `
+            <div style="display:grid;gap:10px;padding-block:8px;">
+              <span class="pill auth" style="justify-self:start;">${loginMethod} verified</span>
+              <strong style="font-size:15px;">Approve on your phone</strong>
+              <p style="margin:0;font-size:12.5px;color:var(--muted);">
+                Because Outpost servers can run privileged tasks, confirm this browser sign-in on your enrolled iPhone or Mac.
+              </p>
+              <div class="mini-row">
+                <div>
+                  <strong>Session scope</strong>
+                  <small>Tier 3 · Read + Auto mode · 30 min TTL</small>
+                </div>
+              </div>
+            </div>
+          `;
+          phoneLoginBody.innerHTML = `
+            <div class="notice-banner" style="border-color:var(--auth-line);background:var(--auth-bg);color:var(--auth);">
+              <div><strong>Web sign-in request</strong><br>Chrome · macOS (${loginMethod})</div>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Requested access</strong>
+                <small>Scoped 30m · No root/admin</small>
+              </div>
+            </div>
+            <button type="button" class="btn-primary" id="btn-approve-web">Approve with Face ID</button>
+            <button type="button" class="btn-ghost" style="justify-content:center;" id="btn-deny-web">Deny &amp; lock</button>
+          `;
+          loginNote.textContent = 'Step 2: Identity verified at the gateway. Tap "Approve with Face ID" on the phone to unlock the browser.';
+          document.getElementById('btn-approve-web').addEventListener('click', () => {
+            loginStage = 2;
+            renderLoginMockup();
+          });
+          document.getElementById('btn-deny-web').addEventListener('click', () => {
+            loginStage = 0;
+            renderLoginMockup();
+          });
+        } else {
+          webUrlBar.textContent = 'https://outpost.yourdomain.com/workspace';
+          stageApp.innerHTML = `
+            <div class="notice-banner">
+              <div><strong>Temporary Web Session (29m left)</strong> · Auto mode enabled; root actions require phone approval.</div>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Outpost 1</strong>
+                <small>Via Gateway · 4 active chats</small>
+              </div>
+              <span class="pill good">Live</span>
+            </div>
+            <div class="mini-row">
+              <div>
+                <strong>Outpost 2</strong>
+                <small>Via Gateway · Idle</small>
+              </div>
+              <span class="pill good">Live</span>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn-primary" style="flex:1;" id="btn-try-root">${rootPending ? 'Waiting for phone…' : 'Test Root Command'}</button>
+              <button type="button" class="btn-ghost" id="btn-signout-web">Sign out</button>
+            </div>
+          `;
+
+          if (rootPending) {
+            phoneLoginBody.innerHTML = `
+              <div class="notice-banner" style="border-color:var(--danger-line);background:var(--danger-bg);color:var(--danger);">
+                <div><strong>Root Action Approval</strong><br><code style="font-size:11px;">docker restart ollama</code></div>
+              </div>
+              <div class="mini-row">
+                <div>
+                  <strong>Origin</strong>
+                  <small>Tier 3 Web · Chrome macOS</small>
+                </div>
+              </div>
+              <button type="button" class="btn-primary" id="btn-allow-root">Sign &amp; Approve Once</button>
+              <button type="button" class="btn-ghost" style="justify-content:center;" id="btn-reject-root">Reject</button>
+            `;
+            document.getElementById('btn-allow-root').addEventListener('click', () => {
+              rootPending = false;
+              loginNote.textContent = 'Approved! Phone signed the exact action digest with its Ed25519 key; browser session never got root access.';
+              renderLoginMockup();
+            });
+            document.getElementById('btn-reject-root').addEventListener('click', () => {
+              rootPending = false;
+              loginNote.textContent = 'Rejected on phone. Root command was blocked safely.';
+              renderLoginMockup();
+            });
+          } else {
+            phoneLoginBody.innerHTML = `
+              <div class="notice-banner good">
+                <div><strong>1 active web session</strong><br>Chrome · macOS · expires in 29m</div>
+              </div>
+              <div class="mini-row">
+                <div>
+                  <strong>Kill switch</strong>
+                  <small>Revoke browser instantly</small>
+                </div>
+                <button type="button" class="btn-ghost" style="padding:4px 8px;font-size:11px;" id="btn-kill-web">End</button>
+              </div>
+            `;
+            document.getElementById('btn-kill-web').addEventListener('click', () => {
+              loginStage = 0;
+              renderLoginMockup();
+            });
+          }
+
+          document.getElementById('btn-try-root').addEventListener('click', () => {
+            rootPending = true;
+            loginNote.textContent = 'Because this is a Tier 3 web session, the root command paused and pinged your Tier 1 phone!';
+            renderLoginMockup();
+          });
+          document.getElementById('btn-signout-web').addEventListener('click', () => {
+            loginStage = 0;
+            rootPending = false;
+            renderLoginMockup();
+          });
+        }
+      }
+
+      document.getElementById('btn-reset-login').addEventListener('click', () => {
+        loginStage = 0;
+        rootPending = false;
+        renderLoginMockup();
+      });
+      renderLoginMockup();
+
+      // =========================================================
+      // 6. POLICY SIMULATOR (TAB 3)
+      // =========================================================
+      const SIM_DATA = {
+        chat: [
+          { tier: 'Tier 1 · Mac / Phone on Tailscale', badge: 'Allowed', cls: 'good', text: 'Direct over WireGuard with Ed25519 signature. Zero prompts.' },
+          { tier: 'Tier 2 · Enrolled Phone (Gateway)', badge: 'Allowed', cls: 'good', text: 'Signed end-to-end with Secure Enclave key over HTTPS gateway.' },
+          { tier: 'Tier 3 · Web Browser Login', badge: 'Allowed', cls: 'good', text: 'Instant access to chat history, memory, and agent replies within 30m session.' },
+        ],
+        'auto-task': [
+          { tier: 'Tier 1 · Mac / Phone on Tailscale', badge: 'Allowed (Full / Auto)', cls: 'good', text: 'Can launch tasks in either Full Control or Auto mode directly.' },
+          { tier: 'Tier 2 · Enrolled Phone (Gateway)', badge: 'Allowed (Full / Auto)', cls: 'good', text: 'Runs with your device’s enrolled authority; exact approvals route to phone.' },
+          { tier: 'Tier 3 · Web Browser Login', badge: 'Allowed (Auto only)', cls: 'auth', text: 'Read/write workspace tools run smoothly; risky side effects pause for Tier 1 approval.' },
+        ],
+        'root-cmd': [
+          { tier: 'Tier 1 · Mac / Phone on Tailscale', badge: 'Allowed', cls: 'good', text: 'Authorized over private Tailnet + hardware Ed25519 signature.' },
+          { tier: 'Tier 2 · Enrolled Phone (Gateway)', badge: 'Face ID Confirm', cls: 'warn', text: 'Re-prompts biometric confirmation before signing the exact root action digest.' },
+          { tier: 'Tier 3 · Web Browser Login', badge: 'Phone Step-Up', cls: 'warn', text: 'Paused immediately; sends exact command digest to your Tier 1 Phone/Mac to approve or reject.' },
+        ],
+        revoke: [
+          { tier: 'Tier 1 · Mac / Phone on Tailscale', badge: 'Allowed', cls: 'good', text: 'Full device lifecycle control against displayed revision (already in Outpost).' },
+          { tier: 'Tier 2 · Enrolled Phone (Gateway)', badge: 'Revoke Only', cls: 'warn', text: 'Can emergency-revoke a lost device remotely; new enrollments require Tier 1.' },
+          { tier: 'Tier 3 · Web Browser Login', badge: 'Blocked', cls: 'danger', text: 'Ephemeral browsers can never enroll keys or alter trusted device records.' },
+        ],
+        update: [
+          { tier: 'Tier 1 · Mac / Phone on Tailscale', badge: 'Allowed', cls: 'good', text: 'Mac verifies pinned SSH route and authorizes signed release updates.' },
+          { tier: 'Tier 2 · Enrolled Phone (Gateway)', badge: 'View Status Only', cls: 'warn', text: 'Can inspect update progress and cancel pending reservations; install stays Tier 1.' },
+          { tier: 'Tier 3 · Web Browser Login', badge: 'Blocked', cls: 'danger', text: 'Server binary updates and reboots cannot be triggered from an untrusted browser.' },
+        ],
+      };
+
+      const simButtons = [...document.querySelectorAll('[data-action]')];
+      const simResults = document.getElementById('sim-results');
+
+      function renderSim(key) {
+        simResults.innerHTML = SIM_DATA[key].map((item) => `
+          <div class="sim-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h4>${item.tier}</h4>
+              <span class="pill ${item.cls}">${item.badge}</span>
+            </div>
+            <p>${item.text}</p>
+          </div>
+        `).join('');
+      }
+
+      simButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          simButtons.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+          renderSim(btn.dataset.action);
+        });
+      });
+      renderSim('chat');
+    })();
+  </script>
+</body>
+</html>

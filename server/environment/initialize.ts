@@ -1,6 +1,6 @@
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, unlinkSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, realpathSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { Ledger } from '../core/ledger.js';
 import { Devices } from '../policy/trust.js';
@@ -32,7 +32,7 @@ export function initializeInstallation(root: string, input: unknown) {
   return { environmentId: enrollment.environmentId, deviceId: enrollment.deviceId };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) {
   const chunks: Buffer[] = []; let size = 0;
   for await (const chunk of process.stdin) {
     size += chunk.length; if (size > 8192) throw new Error('enrollment_too_large'); chunks.push(Buffer.from(chunk));

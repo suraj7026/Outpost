@@ -13,7 +13,6 @@ import tarfile
 import tempfile
 import unittest
 import uuid
-import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -38,7 +37,9 @@ class HostInstallationTests(unittest.TestCase):
         """Redirect every install-owned path into a disposable local directory."""
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
-        self.paths = {name: self.root / name.lower() for name in ('PREFIX', 'DATA', 'CONFIG', 'OPERATIONS', 'UNIT_DIRECTORY')}
+        self.paths = {name: self.root / name.lower() for name in (
+            'PREFIX', 'DATA', 'CONFIG', 'OPERATIONS', 'UNIT_DIRECTORY', 'CHROME_POLICY_DIR',
+        )}
         self.patcher = patch.multiple(host, **self.paths)
         self.patcher.start()
         host.OPERATIONS.mkdir()
@@ -167,7 +168,7 @@ class HostInstallationTests(unittest.TestCase):
     def test_requests_cannot_supply_commands_paths_or_unreviewed_flags(self) -> None:
         """Reject remote-command injection and accidental privilege expansion."""
         host.validate_request(self.request)
-        for key, value in (('operationId', '../../etc'), ('releaseId', 'x;whoami'), ('publicKey', 'secret'), ('size', 40 * 1024 * 1024), ('browser', 'yes'), ('fullControl', 'true'), ('label', 'line\nEnvironment=ROOT=1')):
+        for key, value in (('operationId', '../../etc'), ('releaseId', 'x;whoami'), ('publicKey', 'secret'), ('size', 300 * 1024 * 1024), ('browser', 'yes'), ('fullControl', 'true'), ('label', 'line\nEnvironment=ROOT=1')):
             with self.assertRaises((ValueError, TypeError)):
                 host.validate_request({**self.request, key: value})
         with self.assertRaises(ValueError):
@@ -199,98 +200,42 @@ class HostInstallationTests(unittest.TestCase):
                 host.extract_source(archive, self.root / 'extract')
         self.assertFalse((self.root.parent / 'outside').exists())
 
-    def test_camoufox_install_uses_verified_asset_and_locked_launcher(self) -> None:
-        """Browser setup is pinned, private, and separate from inference configuration."""
+    def prepare_browser_project(self) -> None:
+        """Stage the browser build inputs that a prebuilt archive supplies."""
         self.installer.request['browser'] = True
-        self.installer.node.parent.mkdir(parents=True)
-        pins_path = self.installer.release / 'deploy/environment/runtime-pins.json'
-        pins_path.parent.mkdir(parents=True)
-        pins_path.write_bytes(Path(__file__).with_name('runtime-pins.json').read_bytes())
-        pins = json.loads(pins_path.read_text())
+        engine = self.installer.release / 'server/browser/engine.js'
+        engine.parent.mkdir(parents=True)
+        engine.touch()
 
-        def download(url: str, digest: str, destination: Path, max_bytes: int = 256 * 1024 * 1024) -> None:
-            """Supply only synthetic verified-package contents; never use the network."""
-            with zipfile.ZipFile(destination, 'w') as archive:
-                if url == pins['uvUrl']:
-                    archive.writestr('uv.data/scripts/uv', b'fixture')
-                else:
-                    self.assertEqual(url, pins['camoufoxUrl'])
-                    self.assertEqual(digest, pins['camoufoxSha256'])
-                    self.assertEqual(max_bytes, 2 * 1024 * 1024 * 1024)
-                    entry = zipfile.ZipInfo('camoufox')
-                    entry.external_attr = 0o100755 << 16
-                    archive.writestr(entry, b'fixture')
-
-        with patch.object(self.installer, 'run') as run, patch.object(self.installer, 'download', side_effect=download), patch.object(host.shutil, 'chown') as chown:
+    def test_chrome_x11_install_provisions_dependencies_and_managed_policy(self) -> None:
+        self.prepare_browser_project()
+        with patch.object(self.installer, 'run') as run, patch.object(host.shutil, 'chown') as chown:
             self.installer.browsers()
-        chown.assert_called_once_with(self.installer.release / 'browsers/camoufox/fontconfig', user='outpost-build', group='outpost-build')
+        self.assertTrue((host.DATA / 'coordinator/chrome-profiles/primary').is_dir())
+        chown.assert_any_call(host.DATA / 'coordinator/chrome-profiles/primary', user='outpost-coord', group='outpost-coord')
         calls = [call.args[0] for call in run.call_args_list]
-        self.assertEqual(calls[0][-2:], ['install-deps', 'firefox'])
-        self.assertIn('--frozen', calls[1])
-        self.assertEqual(run.call_args_list[1].kwargs['env']['UV_LINK_MODE'], 'copy',
-                         'Sealing the release must not change permissions on UV-cache aliases')
-        self.assertTrue(calls[-1][-1].endswith('/browser-engine/launch.py'))
-        self.assertEqual([call.kwargs['command_id'] for call in run.call_args_list],
-                         ['browser.system-dependencies', 'browser.python-sync', 'browser.validate-launcher'])
-        browser = self.installer.release / 'browsers/camoufox/browsers/official' / (pins['camoufoxVersion'] + '-' + pins['camoufoxBuild'])
-        self.assertEqual((browser / 'camoufox').stat().st_mode & 0o777, 0o755)
-        self.assertEqual(json.loads((browser / 'version.json').read_text())['sha256'], pins['camoufoxSha256'])
+        apt_install = next(cmd for cmd in calls if cmd[:3] == ['/usr/bin/apt-get', 'install', '-y'] and 'xvfb' in cmd)
+        for pkg in ('tigervnc-standalone-server', 'x11-xserver-utils', 'xauth', 'xvfb', 'openbox', 'x11vnc'):
+            self.assertIn(pkg, apt_install)
+        policy = json.loads((host.CHROME_POLICY_DIR / 'outpost.json').read_text())
+        self.assertEqual(policy, json.loads(Path(__file__).with_name('chrome-policy.json').read_text()))
+        validate_call = next(call for call in run.call_args_list if call.kwargs['command_id'] == 'browser.validate-launcher')
+        self.assertEqual(validate_call.kwargs['user'], 'outpost-build')
+        self.assertIn('driver.observe', validate_call.args[0][-2])
+        self.assertTrue(validate_call.args[0][-1].endswith('/server/browser/engine.js'))
 
-    def test_browser_cache_is_traversable_before_check_under_private_umask(self) -> None:
-        """The root job's 0077 umask must not hide browser artifacts from service users."""
-        self.installer.request['browser'] = True
-        self.installer.node.parent.mkdir(parents=True)
-        pins_path = self.installer.release / 'deploy/environment/runtime-pins.json'
-        pins_path.parent.mkdir(parents=True)
-        pins_path.write_bytes(Path(__file__).with_name('runtime-pins.json').read_bytes())
-        pins = json.loads(pins_path.read_text())
-        cache = self.installer.release / 'browsers'
-        browser = cache / 'camoufox/browsers/official' / (pins['camoufoxVersion'] + '-' + pins['camoufoxBuild'])
-        private_home = self.operation / 'build-home'
-        private_home.mkdir(mode=0o700)
-        private_file = private_home / 'private-fixture'
-        private_file.write_text('keep private')
-        private_file.chmod(0o600)
-        checked = False
-
-        def download(url: str, _digest: str, destination: Path, **_options) -> None:
-            """Use local archives with explicit and implicitly created nested directories."""
-            with zipfile.ZipFile(destination, 'w') as archive:
-                if url == pins['uvUrl']:
-                    archive.writestr('uv.data/scripts/uv', b'fixture')
-                else:
-                    executable = zipfile.ZipInfo('camoufox')
-                    executable.external_attr = 0o100755 << 16
-                    archive.writestr(executable, b'fixture')
-                    archive.writestr('explicit/', b'')
-                    archive.writestr('implicit/nested/resource.txt', b'fixture')
-
-        def run(argv: list[str], **options) -> None:
-            """Check access at the point the installer would drop privileges, not later."""
-            nonlocal checked
-            if not argv[-1].endswith('/browser-engine/launch.py'):
-                return
-            checked = True
-            self.assertEqual(options['user'], 'outpost-build')
-            self.assertEqual(options['env']['XDG_CACHE_HOME'], str(cache))
-            self.assertTrue((cache / 'camoufox/fontconfig').is_dir())
-            chown.assert_called_once_with(cache / 'camoufox/fontconfig', user='outpost-build', group='outpost-build')
-            for directory in [cache, *(path for path in cache.rglob('*') if path.is_dir())]:
-                self.assertEqual(directory.stat().st_mode & 0o777, 0o755, str(directory))
-            self.assertEqual((browser / 'camoufox').stat().st_mode & 0o777, 0o755)
-            self.assertEqual((browser / 'implicit/nested/resource.txt').stat().st_mode & 0o777, 0o644)
-            self.assertEqual((browser / 'version.json').stat().st_mode & 0o777, 0o644)
-            self.assertEqual(private_home.stat().st_mode & 0o777, 0o700)
-            self.assertEqual(private_file.stat().st_mode & 0o777, 0o600)
-            self.assertEqual((self.operation / 'request.json').stat().st_mode & 0o777, 0o600)
+    def test_chrome_profile_directory_is_private_under_private_umask(self) -> None:
+        """The persistent Chrome owner profile remains 0700 under private umask."""
+        self.prepare_browser_project()
 
         original_umask = os.umask(0o077)
         try:
-            with patch.object(self.installer, 'run', side_effect=run), patch.object(self.installer, 'download', side_effect=download), patch.object(host.shutil, 'chown') as chown:
+            with patch.object(self.installer, 'run'), patch.object(host.shutil, 'chown'):
                 self.installer.browsers()
         finally:
             os.umask(original_umask)
-        self.assertTrue(checked, 'The unprivileged launcher check must still run')
+        self.assertEqual((host.DATA / 'coordinator/chrome-profiles/primary').stat().st_mode & 0o777, 0o700)
+        self.assertEqual((host.CHROME_POLICY_DIR / 'outpost.json').stat().st_mode & 0o777, 0o644)
 
     def test_progress_measures_finished_stages_and_does_not_claim_registration(self) -> None:
         """Server readiness is only 10/12; authentication happens later on the Mac."""

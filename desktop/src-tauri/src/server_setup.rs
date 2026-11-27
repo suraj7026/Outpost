@@ -29,7 +29,6 @@ pub mod restart;
 pub mod terminal;
 #[path = "server_update.rs"]
 pub mod update;
-pub use update::automatic as auto_update;
 
 fn default_api_port() -> u16 {
     4318
@@ -237,6 +236,69 @@ impl Drop for OwnedChild {
         let _ = self.0.wait();
     }
 }
+pub(super) struct RunningGuard {
+    inner: Arc<Mutex<Inner>>,
+    id: String,
+    pub(super) cancel: Arc<AtomicBool>,
+}
+impl std::ops::Deref for RunningGuard {
+    type Target = AtomicBool;
+    fn deref(&self) -> &AtomicBool {
+        &self.cancel
+    }
+}
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut inner) = self.inner.lock() {
+            if inner
+                .running
+                .get(&self.id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+            {
+                inner.running.remove(&self.id);
+            }
+        }
+    }
+}
+pub(super) struct WorkerGuard<'a>(&'a Setup);
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut workers = self.0.workers.lock().unwrap_or_else(|e| e.into_inner());
+        *workers = workers.saturating_sub(1);
+        if *workers == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+fn recover_uninitialized_setup_dir(
+    directory: &std::path::Path,
+    restart_journal: &restart::Journal,
+) -> Result<bool, String> {
+    if !restart_journal.is_empty() {
+        return Ok(false);
+    }
+    let mut temps = Vec::new();
+    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if name == "restart-recovery" && file_type.is_dir() {
+            continue;
+        }
+        if file_type.is_file() && name.ends_with(".tmp") {
+            temps.push(entry.path());
+        } else {
+            return Ok(false);
+        }
+    }
+    for temp in temps {
+        fs::remove_file(&temp).map_err(|e| e.to_string())?;
+    }
+    sync_directory(directory)?;
+    Ok(true)
+}
 struct Inner {
     entries: BTreeMap<String, Entry>,
     challenges: BTreeMap<String, Challenge>,
@@ -253,9 +315,14 @@ pub struct Setup {
     inner: Arc<Mutex<Inner>>,
     failure: Option<String>,
     closed: AtomicBool,
+    pub(super) shutdown: Arc<AtomicBool>,
+    workers: Mutex<usize>,
+    drained: std::sync::Condvar,
     wake_generation: AtomicU64,
     #[cfg(test)]
     ssh_fixture: Option<String>,
+    #[cfg(test)]
+    trusted_publisher_keys: Option<Vec<String>>,
 }
 impl Setup {
     pub fn new(root: PathBuf) -> Result<Self, String> {
@@ -263,7 +330,9 @@ impl Setup {
         let fresh = durable_directory(&directory)?;
         let restart_journal = restart::Journal::load(&directory)?;
         let path = directory.join("entries.json");
-        let mut entries: BTreeMap<String, Entry> = if fresh {
+        let uninitialized =
+            fresh || (!path.exists() && recover_uninitialized_setup_dir(&directory, &restart_journal)?);
+        let mut entries: BTreeMap<String, Entry> = if uninitialized {
             BTreeMap::new()
         } else {
             serde_json::from_slice(
@@ -299,9 +368,14 @@ impl Setup {
             directory,
             failure: None,
             closed: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            workers: Mutex::new(0),
+            drained: std::sync::Condvar::new(),
             wake_generation: AtomicU64::new(0),
             #[cfg(test)]
             ssh_fixture: None,
+            #[cfg(test)]
+            trusted_publisher_keys: None,
             inner: Arc::new(Mutex::new(Inner {
                 entries,
                 challenges: BTreeMap::new(),
@@ -320,9 +394,14 @@ impl Setup {
             directory: root.join("server-setup"),
             failure: Some(error),
             closed: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            workers: Mutex::new(0),
+            drained: std::sync::Condvar::new(),
             wake_generation: AtomicU64::new(0),
             #[cfg(test)]
             ssh_fixture: None,
+            #[cfg(test)]
+            trusted_publisher_keys: None,
             inner: Arc::new(Mutex::new(Inner {
                 entries: BTreeMap::new(),
                 challenges: BTreeMap::new(),
@@ -335,6 +414,24 @@ impl Setup {
                 restart_journal: restart::Journal::default(),
             })),
         }
+    }
+    pub(super) fn worker_slot(&self) -> Result<WorkerGuard<'_>, String> {
+        let mut workers = self
+            .workers
+            .lock()
+            .map_err(|_| "Setup worker lock failed")?;
+        if self.closed.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+            return Err("Desktop connection supervisor is stopping".into());
+        }
+        *workers += 1;
+        Ok(WorkerGuard(self))
+    }
+    pub(super) fn trusted_publisher_keys(&self) -> Vec<String> {
+        #[cfg(test)]
+        if let Some(keys) = &self.trusted_publisher_keys {
+            return keys.clone();
+        }
+        update::trusted_publisher_keys()
     }
     fn ssh_program(&self) -> &str {
         #[cfg(test)]
@@ -459,7 +556,7 @@ impl Setup {
         }
         Ok(args)
     }
-    fn begin(&self, id: &str) -> Result<(Entry, Arc<AtomicBool>), String> {
+    fn begin(&self, id: &str) -> Result<(Entry, RunningGuard), String> {
         self.ready()?;
         let mut inner = self.inner.lock().map_err(|_| "Setup lock failed")?;
         let entry = inner.entries.get(id).ok_or("Unknown setup target")?.clone();
@@ -472,10 +569,18 @@ impl Setup {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         inner.running.insert(id.into(), cancel.clone());
-        Ok((entry, cancel))
+        Ok((
+            entry,
+            RunningGuard {
+                inner: self.inner.clone(),
+                id: id.into(),
+                cancel,
+            },
+        ))
     }
     fn scan(&self, target: Target) -> Result<Scan, String> {
         self.ready()?;
+        let _worker = self.worker_slot()?;
         target.validate()?;
         target.check_key()?;
         let output = run(
@@ -491,7 +596,7 @@ impl Setup {
             ],
             b"",
             Duration::from_secs(12),
-            &AtomicBool::new(false),
+            &self.shutdown,
         )?;
         let (key, fingerprint) =
             parse_key(&String::from_utf8(output).map_err(|_| "Invalid SSH host key")?)?;
@@ -574,6 +679,7 @@ impl Setup {
         Ok(entry)
     }
     fn inspect(&self, id: &str) -> Result<Entry, String> {
+        let _worker = self.worker_slot()?;
         let (entry, cancel) = self.begin(id)?;
         let result: Result<Entry, String> = (|| {
             self.record(
@@ -582,7 +688,11 @@ impl Setup {
                 "Read-only SSH inspection started; no installation or sudo changes.",
             )?;
             let mut args = self.ssh_args(&entry)?;
-            args.extend(["--".into(), entry.target.host.clone(), "python3 -".into()]);
+            args.extend([
+                "--".into(),
+                entry.target.host.clone(),
+                "/usr/bin/python3 -I -B -S -".into(),
+            ]);
             let bytes = run(
                 self.ssh_program(),
                 &args,
@@ -611,14 +721,11 @@ impl Setup {
         if let Err(error) = &result {
             let _ = self.record(id, "failed", error);
         }
-        self.inner
-            .lock()
-            .map_err(|_| "Setup lock failed")?
-            .running
-            .remove(id);
+        drop(cancel);
         result
     }
     async fn tunnel(&self, id: &str) -> Result<Entry, String> {
+        let _worker = self.worker_slot()?;
         let (entry, cancel) = self.begin(id)?;
         let result: Result<Entry, String> = async {
             if entry.connection_paused { return Err("SSH connection is paused".into()); }
@@ -685,11 +792,7 @@ impl Setup {
             let _ = self.disconnect(id);
             let _ = self.record(id, "failed", error);
         }
-        self.inner
-            .lock()
-            .map_err(|_| "Setup lock failed")?
-            .running
-            .remove(id);
+        drop(cancel);
         result
     }
     fn disconnect(&self, id: &str) -> Result<Entry, String> {
@@ -749,7 +852,11 @@ impl Setup {
         self.wake_generation.fetch_add(1, Ordering::SeqCst);
     }
     pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        {
+            let _workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            self.closed.store(true, Ordering::SeqCst);
+            self.shutdown.store(true, Ordering::SeqCst);
+        }
         if let Ok(mut inner) = self.inner.lock() {
             for cancel in inner.running.values() {
                 cancel.store(true, Ordering::SeqCst);
@@ -762,6 +869,22 @@ impl Setup {
             for (_, mut child) in std::mem::take(&mut inner.tunnels) {
                 let _ = child.kill();
                 let _ = child.wait();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        while *workers != 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, timeout) = self
+                .drained
+                .wait_timeout(workers, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            workers = next;
+            if timeout.timed_out() {
+                break;
             }
         }
     }
@@ -1015,13 +1138,39 @@ fn run_bounded(
     Ok(std::mem::take(&mut *bytes))
 }
 #[tauri::command]
-pub async fn setup_choose_identity() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let bytes = run("/usr/bin/osascript", &["-e".into(), "POSIX path of (choose file with prompt \"Select an SSH private key; it stays on this Mac\")".into()], b"", Duration::from_secs(300), &AtomicBool::new(false)).map_err(|_| "SSH key selection cancelled or unavailable")?;
-        let path = String::from_utf8(bytes).map_err(|_| "Invalid selected path")?.trim().to_string();
-        let target = Target { host: "localhost".into(), user: "unused".into(), port: 22, identity_file: Some(path.clone()) };
-        target.validate()?; target.check_key()?; Ok(path)
-    }).await.map_err(|_| "Key selection interrupted")?
+pub async fn setup_choose_identity(
+    setup: tauri::State<'_, Arc<Setup>>,
+) -> Result<String, String> {
+    let setup = setup.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _worker = setup.worker_slot()?;
+        let bytes = run(
+            "/usr/bin/osascript",
+            &[
+                "-e".into(),
+                "POSIX path of (choose file with prompt \"Select an SSH private key; it stays on this Mac\")".into(),
+            ],
+            b"",
+            Duration::from_secs(300),
+            &setup.shutdown,
+        )
+        .map_err(|_| "SSH key selection cancelled or unavailable")?;
+        let path = String::from_utf8(bytes)
+            .map_err(|_| "Invalid selected path")?
+            .trim()
+            .to_string();
+        let target = Target {
+            host: "localhost".into(),
+            user: "unused".into(),
+            port: 22,
+            identity_file: Some(path.clone()),
+        };
+        target.validate()?;
+        target.check_key()?;
+        Ok(path)
+    })
+    .await
+    .map_err(|_| "Key selection interrupted")?
 }
 #[tauri::command]
 pub fn setup_list(setup: tauri::State<'_, Arc<Setup>>) -> Result<Vec<Entry>, String> {

@@ -7,6 +7,7 @@ import type { Command } from '../core/contracts.js';
 import { startPostgresFixture } from '../testing/postgres-fixture.js';
 import type { PostgresFixture } from '../testing/postgres-fixture.js';
 import { PostgresRepository } from './postgres.js';
+import { schemaVersion } from './migrations.js';
 import type { CoordinatorOwnership, RepositoryTransaction } from './contracts.js';
 import { jsonText, parseJson, safeInteger, timestampText } from './conversion.js';
 
@@ -37,7 +38,9 @@ describe('PostgresRepository actual private PostgreSQL', { concurrency: false },
     assert.fail('second real PostgreSQL transaction did not wait for writer lock');
   }
   test('explicit migration is repeatable; no ambient config or unverified TCP', async () => {
-    assert.equal((await admin.query('SELECT count(*) FROM outpost_migrations')).rows[0].count, '1');
+    assert.equal((await admin.query('SELECT count(*) FROM outpost_migrations')).rows[0].count, String(schemaVersion));
+    const idx = await admin.query("SELECT indexname FROM pg_indexes WHERE tablename='outpost_records' AND indexname='records_kind_updated_id_idx'");
+    assert.equal(idx.rowCount, 1);
     await assert.rejects(PostgresRepository.open({ ...fixture.config, host: '127.0.0.1' }), /verified_tls_required/);
     await assert.rejects(PostgresRepository.open({ ...fixture.config, database: '' }), /invalid_database_config/);
   });
@@ -333,7 +336,7 @@ describe('PostgresRepository explicit transaction modes with nondefault database
     } finally { await blocker.query('SELECT pg_advisory_unlock(174832,1)'); blocker.release(); }
     const results = await migrations;
     assert.deepEqual(results.map(result => result.status),['fulfilled','fulfilled']);
-    assert.equal((await admin.query('SELECT count(*) FROM outpost_migrations')).rows[0].count,'1');
+    assert.equal((await admin.query('SELECT count(*) FROM outpost_migrations')).rows[0].count, String(schemaVersion));
     await PostgresRepository.migrate(fixture.config);
   });
   test('overlapping same-key commands replay after writer-lock wait under REPEATABLE READ default', async () => {
@@ -408,4 +411,54 @@ test('PostgreSQL/import conversion rejects unsafe counters and JSON numbers, pre
   const value = { unicode: 'é日本', fraction: 1.25, nested: [null,true] }; assert.deepEqual(parseJson(jsonText(value)),value);
   assert.equal(timestampText('2026-10-30T01:02:03.004Z'),'2026-10-30T01:02:03.004Z');
   for (const value of [new Date(),'2026-02-30T00:00:00.000Z','2026-10-30']) assert.throws(() => timestampText(value));
+});
+
+test('PostgresRepository destroys pooled client when ROLLBACK fails and cleans Ownership from owners set on release()', async t => {
+  const releasedArgs: (boolean | undefined)[] = [];
+  let clientKind: 'owner' | 'tx' | 'snapshot' = 'owner';
+  const mockClient = (kind: 'owner' | 'tx' | 'snapshot') => ({
+    on: () => {},
+    query: async (sql: string) => {
+      if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }], rowCount: 1 };
+      if (sql.includes('UPDATE outpost_writer SET epoch=epoch+1')) return { rows: [{ epoch: '1' }], rowCount: 1 };
+      if (sql.includes('SELECT epoch FROM outpost_writer')) return { rows: [{ epoch: '1' }], rowCount: 1 };
+      if (sql.includes('SELECT watermark FROM outpost_writer')) {
+        if (kind === 'snapshot') throw new Error('snapshot_query_failed');
+        return { rows: [{ watermark: '0' }], rowCount: 1 };
+      }
+      if (sql === 'ROLLBACK') throw new Error('rollback_connection_broken');
+      return { rows: [], rowCount: 0 };
+    },
+    release: (destroy?: boolean) => { releasedArgs.push(destroy); },
+  });
+  t.mock.method(Pool.prototype, 'query', async () => ({
+    rows: Array.from({ length: schemaVersion }, (_, i) => ({ version: i + 1 })),
+    rowCount: schemaVersion,
+  }));
+  t.mock.method(Pool.prototype, 'connect', async () => mockClient(clientKind) as unknown as import('pg').PoolClient);
+  t.mock.method(Pool.prototype, 'end', async () => {});
+
+  const repo = await PostgresRepository.open({ host: '/tmp/pg', port: 5432, database: 'outpost', user: 'outpost', password: 'pw', ssl: false });
+  const ownersSet = (repo as unknown as { owners: Set<unknown> }).owners;
+  try {
+    clientKind = 'owner';
+    const owner = await repo.acquireOwnership();
+    assert.equal(ownersSet.size, 1);
+
+    // Failed ROLLBACK in transaction() MUST pass destroy=true to client.release(true).
+    clientKind = 'tx';
+    await assert.rejects(repo.transaction(owner, async () => { throw new Error('callback_boom'); }));
+    assert.equal(releasedArgs.at(-1), true, 'Failed ROLLBACK in transaction must destroy pooled connection');
+
+    // Failed ROLLBACK in snapshot() MUST pass destroy=true to client.release(true).
+    clientKind = 'snapshot';
+    await assert.rejects(repo.snapshot(['task']));
+    assert.equal(releasedArgs.at(-1), true, 'Failed ROLLBACK in snapshot must destroy pooled connection');
+
+    // Ownership.release() MUST delete the owner entry from repo.owners.
+    await owner.release();
+    assert.equal(ownersSet.size, 0, 'Ownership.release() must remove owner from owners set');
+  } finally {
+    await repo.close();
+  }
 });

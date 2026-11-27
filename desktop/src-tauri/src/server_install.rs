@@ -32,6 +32,10 @@ pub struct InstallPlan {
     pub(super) device_id: String,
     pub(super) public_key: String,
     node_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publisher_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publisher_fingerprint: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -90,7 +94,7 @@ impl InstallPlan {
         if self.sha256.len() != 64
             || !self.sha256.bytes().all(|c| c.is_ascii_hexdigit())
             || self.size == 0
-            || self.size > 16 * 1024 * 1024
+            || self.size > 256 * 1024 * 1024
             || !self.release_id.starts_with("host-")
             || self.release_id.len() != 25
             || !self.release_id[5..].bytes().all(|c| c.is_ascii_hexdigit())
@@ -100,12 +104,21 @@ impl InstallPlan {
         {
             return Err("Invalid persisted installation plan".into());
         }
+        if let Some(key) = &self.publisher_public_key {
+            if update::publisher_fingerprint(key).is_none_or(|fingerprint| {
+                self.publisher_fingerprint.as_ref() != Some(&fingerprint)
+            }) {
+                return Err("Invalid publisher identity in installation plan".into());
+            }
+        } else if self.publisher_fingerprint.is_some() {
+            return Err("Invalid publisher identity in installation plan".into());
+        }
         Ok(())
     }
 }
 pub(super) fn python(source: &str) -> String {
     format!(
-        "/usr/bin/python3 -c 'import base64;exec(base64.b64decode(\"{}\"))'",
+        "/usr/bin/python3 -I -B -S -c 'import base64;exec(base64.b64decode(\"{}\"))'",
         STANDARD.encode(source)
     )
 }
@@ -259,13 +272,18 @@ impl Setup {
         &self,
         id: &str,
         manifest: Value,
+        archive: &std::path::Path,
         browser: bool,
         full_control: bool,
         device: (String, String),
     ) -> Result<Entry, String> {
+        let publisher_key = update::verify_signed_metadata(&manifest, &self.trusted_publisher_keys())?;
         if self.entry(id)?.installation.is_some() {
             return Err("An installation receipt already exists. Check its status; do not start a second installation.".into());
         }
+        let sha = manifest["sha256"].as_str().ok_or("Missing bundled sha256")?;
+        let size = manifest["size"].as_u64().ok_or("Missing bundled size")?;
+        update::read_verified_tarball(archive, sha, size)?;
         let mut entry = self.inspect(id)?;
         let found = entry.inspection.as_ref().ok_or("Inspection missing")?;
         if found.native_present {
@@ -298,11 +316,8 @@ impl Setup {
                 .as_str()
                 .ok_or("Invalid bundled release")?
                 .into(),
-            sha256: manifest["sha256"]
-                .as_str()
-                .ok_or("Invalid bundled digest")?
-                .into(),
-            size: manifest["size"].as_u64().ok_or("Invalid bundled size")?,
+            sha256: sha.into(),
+            size,
             expires_at: now() + 300_000,
             browser,
             full_control,
@@ -313,6 +328,8 @@ impl Setup {
                 .as_str()
                 .ok_or("Invalid private Node version")?
                 .into(),
+            publisher_public_key: Some(publisher_key.to_owned()),
+            publisher_fingerprint: update::publisher_fingerprint(publisher_key),
         };
         plan.validate()?;
         entry.plan = Some(plan);
@@ -385,22 +402,23 @@ impl Setup {
             {
                 return Err("This installation already has a receipt. Check status rather than starting again.".into());
             }
-            if fs::metadata(&archive)
-                .map_err(|_| "Bundled release unavailable")?
-                .len()
-                != plan.size
-                || plan.size > 16 * 1024 * 1024
+            let reviewed_key = plan.publisher_public_key.as_deref().ok_or(
+                "The installation plan has no verified publisher. Review a new plan before installing.",
+            )?;
+            let (metadata, _) =
+                update::read_metadata_file(&archive.with_file_name("host-release.json"))?;
+            let publisher = update::verify_signed_metadata(&metadata, &self.trusted_publisher_keys())?;
+            if publisher != reviewed_key
+                || metadata["id"] != plan.release_id
+                || metadata["size"] != plan.size
+                || metadata["sha256"] != plan.sha256
             {
-                return Err("Bundled release size mismatch".into());
+                return Err(
+                    "Bundled release changed since review. Review a new plan before installing."
+                        .into(),
+                );
             }
-            let payload = fs::read(archive).map_err(|_| "Bundled release unreadable")?;
-            let actual = Sha256::digest(&payload)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            if actual != plan.sha256 {
-                return Err("Bundled release checksum mismatch; installation blocked.".into());
-            }
+            let payload = update::read_verified_tarball(&archive, &plan.sha256, plan.size)?;
             let initial = InstallProgress {
                 operation_id: plan.operation_id.clone(),
                 environment_id: plan.environment_id.clone(),
@@ -423,7 +441,7 @@ impl Setup {
             };
             self.store_install(id, initial.clone(), InstallProgressSource::Local)?;
             let request = json!({ "operationId": plan.operation_id, "environmentId": plan.environment_id, "deviceId": plan.device_id, "publicKey": plan.public_key,
-                "label": entry.label, "releaseId": plan.release_id, "sha256": plan.sha256, "size": plan.size, "browser": plan.browser, "coexistence": coexistence, "fullControl": plan.full_control });
+                "label": entry.label, "releaseId": plan.release_id, "sha256": plan.sha256, "size": plan.size, "browser": plan.browser, "coexistence": coexistence, "fullControl": plan.full_control, "publisherPublicKey": publisher });
             let mut frame = zeroize::Zeroizing::new(
                 serde_json::to_vec(&request).map_err(|_| "Invalid installation packet")?,
             );
@@ -530,9 +548,9 @@ impl Setup {
         {
             ""
         } else if password {
-            "sudo -k -S -p '' -- "
+            "/usr/bin/sudo -k -S -p '' -- "
         } else {
-            "sudo -n -- "
+            "/usr/bin/sudo -n -- "
         };
         args.extend([
             "--".into(),
@@ -647,14 +665,13 @@ pub async fn setup_plan(
     browser: bool,
     full_control: bool,
 ) -> Result<Entry, String> {
-    let manifest: Value = serde_json::from_slice(
-        &fs::read(resource(&app, "host-release.json")?).map_err(|_| "Release manifest missing")?,
-    )
-    .map_err(|_| "Invalid release manifest")?;
+    let metadata_path = resource(&app, "host-release.json")?;
+    let archive = resource(&app, "host-release.tar.gz")?;
     let device = public_identity(&state)?;
     let setup = setup.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        setup.plan(&id, manifest, browser, full_control, device)
+        let (manifest, _) = update::read_metadata_file(&metadata_path)?;
+        setup.plan(&id, manifest, &archive, browser, full_control, device)
     })
     .await
     .map_err(|_| "Plan inspection interrupted")?

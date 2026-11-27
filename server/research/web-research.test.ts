@@ -203,6 +203,16 @@ test('web-url DNS private/mixed answers fail closed and public canonicalization 
     await assert.rejects(validateWebTarget(url, async () => addresses, new AbortController().signal), /unsafe_url/);
   }
   assert.equal(isPublicWebAddress('2606:4700:4700::1111'), true);
+  assert.equal(isPublicWebAddress('2001:4860:4827:7800::'), true);
+  assert.equal(isPublicWebAddress('2001:4860:4860::8888'), true);
+  assert.equal(isPublicWebAddress('2001:0::1'), false); // Teredo
+  assert.equal(isPublicWebAddress('2001:2::1'), false); // Benchmarking
+  assert.equal(isPublicWebAddress('2001:10::1'), false); // ORCHID
+  assert.equal(isPublicWebAddress('2001:20::1'), false); // ORCHIDv2
+  assert.equal(isPublicWebAddress('2001:db8::1'), false); // Documentation
+  assert.equal(isPublicWebAddress('2002:7f00:1::'), false); // 6to4
+  assert.equal(isPublicWebAddress('3fff::1'), false); // RFC 9637 documentation
+  assert.equal(isPublicWebAddress('::ffff:8.8.8.8'), false); // IPv4-mapped IPv6
 });
 
 test('web-provider bounded streaming, redacted transport and cancellation before credential return', async () => {

@@ -21,7 +21,7 @@ export default function ConnectionSettings({ connection, tab, providerRequest, r
   const toggleDisabled = readOnly || connection.busy || busy;
   const disabled = toggleDisabled || !!connection.info?.pending;
   const saved = connection.environmentId ? registry.environments[connection.environmentId] : undefined;
-  const active = connection.connected || connection.connecting || connection.reconnecting;
+  const active = connection.connected || connection.connecting || connection.reconnecting || connection.updateRequired;
   const registerRoute = async (value: string) => {
     if (disabled || !saved || !value.trim()) return;
     setBusy(true); setError("");
@@ -48,9 +48,9 @@ export default function ConnectionSettings({ connection, tab, providerRequest, r
     {tab === "models" && <ProviderSettings connection={connection} requestedProvider={providerRequest} />}
     {tab === "setup" && <>
       <Section title="Connection" description="Pause access without removing this server.">
-        <SettingRow title={connection.connected ? "Connected to server" : connection.info?.lifecycle?.state === "paused" ? "Connection paused" : connection.reconnecting || connection.connecting ? "Connecting to server" : "Server offline"}
+        <SettingRow title={connection.connected ? "Connected to server" : connection.updateRequired ? "Server update required" : connection.info?.lifecycle?.state === "paused" ? "Connection paused" : connection.reconnecting || connection.connecting ? "Connecting to server" : "Server offline"}
           description={connection.info?.lifecycle ? "Trusted SSH access reconnects automatically. Pausing lasts until you resume." : "Connect or disconnect this saved server without removing its data."} icon={<Server size={18} />}>
-          <Badge tone={connection.connected ? "success" : "warning"}>{connection.connected ? "Connected" : connection.info?.lifecycle?.state === "paused" ? "Paused" : "Offline"}</Badge>
+          <Badge tone={connection.connected ? "success" : "warning"}>{connection.connected ? "Connected" : connection.updateRequired ? "Update required" : connection.info?.lifecycle?.state === "paused" ? "Paused" : "Offline"}</Badge>
           <Button disabled={toggleDisabled} onClick={() => void toggleConnection()}>{active ? <Pause size={16} /> : <Play size={16} />}{connection.info?.lifecycle ? active ? "Pause connection" : "Resume connection" : active ? "Disconnect environment" : "Reconnect environment"}</Button>
         </SettingRow>
         <div className="ui-form settings-route-form">

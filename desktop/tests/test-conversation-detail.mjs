@@ -114,6 +114,7 @@ function installTransport({ records, options, storageKey, environmentId }) {
       if (wireCommand === 'sidebar_pointer_inside') return false;
       if (['setup_list', 'setup_history_list'].includes(wireCommand)) return [];
       if (wireCommand === 'automatic_updates_status' || wireCommand === 'automatic_updates_tick') return { enabled: false, targets: [], activeEnvironmentId: null, servers: [] };
+if (wireCommand === 'server_update_status' || wireCommand === 'server_update_check') return { environmentId: args?.environmentId ?? null, bundled: { id: "host-aaaaaaaaaaaaaaaaaaaa", size: 1024, sha256: "a".repeat(64) }, server: { schema: 2, updaterReady: true, currentRelease: "host-aaaaaaaaaaaaaaaaaaaa", previousRelease: null, state: "idle", stage: "Ready", operationId: null, targetRelease: null, startedAt: null, updatedAt: null, finishedAt: null, error: null, logTail: null, releases: [] }, updateAvailable: false };
       const bound = wireCommand.startsWith('environment_');
       if (bound && args.environmentId !== environmentId) throw new Error('Wrong synthetic environment owner');
       const command = bound ? wireCommand.slice('environment_'.length) : wireCommand;

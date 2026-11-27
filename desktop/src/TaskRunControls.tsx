@@ -1,9 +1,11 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, Square } from 'lucide-react';
 import type { TaskRunStatus } from './conversation-model';
+import { friendlyRunStatusLabel } from './layman-copy';
 
 export interface TaskRunControlsProps {
   status: TaskRunStatus;
+  taskState?: string;
   following: boolean;
   unseen: number;
   onJump: () => void;
@@ -15,7 +17,7 @@ export interface TaskRunControlsProps {
   disabled: boolean;
 }
 
-export default function TaskRunControls({ status, following, unseen, onJump, onStop, review, terminal, canStop, disabled }: TaskRunControlsProps) {
+export default function TaskRunControls({ status, taskState, following, unseen, onJump, onStop, review, terminal, canStop, disabled }: TaskRunControlsProps) {
   const stop = useRef<HTMLButtonElement>(null);
   const follow = useRef<HTMLButtonElement>(null);
   const retires = status.transient && (status.kind === 'success' || status.kind === 'stopped');
@@ -39,14 +41,21 @@ export default function TaskRunControls({ status, following, unseen, onJump, onS
     return () => window.clearTimeout(timer);
   }, [status.kind, status.label, status.transient]);
 
+  const taskActive = ['running', 'queued', 'reconciling'].includes(taskState ?? '');
+  const displayLabel = friendlyRunStatusLabel(status, taskState);
+  const isLive = status.active || (
+    taskActive &&
+    status.kind !== 'stopped' &&
+    !['Offline · read-only', 'Reconnecting…', 'Legacy read-only', 'Connection needs attention', 'Waiting for approval'].includes(status.label)
+  );
   const hasUnseen = !following && unseen > 0;
-  const followAction = following ? status.active ? 'Following live' : 'At latest' : 'Jump to latest';
-  const followLabel = [followAction, hasUnseen ? `${unseen} new` : '', status.label].filter(Boolean).join(' · ');
+  const followAction = following ? isLive ? 'Following live' : 'At latest' : 'Jump to latest';
+  const followLabel = [followAction, hasUnseen ? `${unseen} new` : '', displayLabel].filter(Boolean).join(' · ');
 
   return <>
-    <div className="composer-run-status" data-kind={status.kind} data-visible={visible} aria-hidden={!visible} inert={!visible}>
-      <span className="composer-run-mark" data-active={status.active} aria-hidden="true" />
-      <span className="composer-run-label" role="status" aria-live="polite" aria-atomic="true" title={status.label}>{status.label}</span>
+    <div className="composer-run-status" data-kind={isLive ? 'running' : status.kind} data-visible={visible} aria-hidden={!visible} inert={!visible}>
+      <span className="composer-run-mark" data-active={isLive} aria-hidden="true" />
+      <span className="composer-run-label" role="status" aria-live="polite" aria-atomic="true" title={status.label}>{displayLabel}</span>
       {review}
       <span className="composer-stop-slot" hidden={!stopVisible}>
         <button ref={stop} type="button" className="composer-run-stop" hidden={!stopVisible}

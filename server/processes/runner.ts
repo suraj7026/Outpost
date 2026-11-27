@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { access, constants } from 'node:fs/promises';
 import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { z } from 'zod';
 import { requireThat } from '../core/contracts.js';
 import type { Gate } from '../policy/trust.js';
@@ -23,22 +24,69 @@ export async function execute(argv: string[], cwd: string, signal: AbortSignal, 
   requireThat(!signal.aborted,'cancelled');
   return new Promise((resolve,reject) => {
     const child = spawn(argv[0]!,argv.slice(1),{ cwd,env: { PATH: commandPath,HOME: cwd,LANG: 'C.UTF-8' },detached: true,stdio: ['ignore','pipe','pipe'] });
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let stdout = '', stderr = '', bytes = 0, timedOut = false, cancelled = false, outputLimitReached = false;
+    let exited = false, settled = false;
+    let exitCode: number | null = null, exitSignal: NodeJS.Signals | null = null;
     let killTimer: NodeJS.Timeout | undefined;
-    const kill = (name: NodeJS.Signals) => { if (child.pid) { try { process.kill(-child.pid,name); } catch { /* Process group already exited. */ } } };
+    let closeGraceTimer: NodeJS.Timeout | undefined;
+    const kill = (name: NodeJS.Signals) => {
+      if (child.pid && !exited) {
+        try { process.kill(-child.pid,name); } catch { /* Process group already exited. */ }
+      }
+    };
     const stop = () => { kill('SIGTERM'); killTimer ??= setTimeout(() => kill('SIGKILL'),500); };
     const abort = () => { cancelled = true; stop(); };
     const timer = setTimeout(() => { timedOut = true; stop(); },timeoutMs);
     signal.addEventListener('abort',abort,{ once: true });
-    const cleanup = () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); signal.removeEventListener('abort',abort); };
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (closeGraceTimer) clearTimeout(closeGraceTimer);
+      signal.removeEventListener('abort',abort);
+    };
+    const finish = (code: number | null, sig: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
+      cleanup();
+      resolve({ exitCode: code, signal: sig, stdout, stderr, timedOut, cancelled, outputLimitReached });
+    };
     const capture = (chunk: Buffer, error: boolean) => {
       const available = Math.max(0,outputLimit-bytes); bytes += chunk.length;
-      const text = chunk.subarray(0,available).toString('utf8'); if (error) stderr += text; else stdout += text;
+      if (available > 0) {
+        const slice = chunk.subarray(0,available);
+        if (error) stderr += stderrDecoder.write(slice); else stdout += stdoutDecoder.write(slice);
+      }
       if (bytes > outputLimit) { outputLimitReached = true; stop(); }
     };
     child.stdout.on('data',(chunk: Buffer) => capture(chunk,false)); child.stderr.on('data',(chunk: Buffer) => capture(chunk,true));
-    child.on('error',error => { cleanup(); reject(error); });
-    child.on('close',(exitCode,exitSignal) => { kill('SIGKILL'); cleanup(); resolve({ exitCode,signal: exitSignal,stdout,stderr,timedOut,cancelled,outputLimitReached }); });
+    child.stdout.on('error',() => {}); child.stderr.on('error',() => {});
+    child.on('error',error => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    });
+    child.on('exit',(code,sig) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = sig;
+      if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+      clearTimeout(timer);
+      // Allow buffered stdio to flush briefly, then destroy inherited grandchild FDs so background children cannot hang.
+      closeGraceTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(exitCode, exitSignal);
+      }, 250);
+    });
+    child.on('close',(code,sig) => {
+      exited = true;
+      finish(code ?? exitCode, sig ?? exitSignal);
+    });
   });
 }
 export function registerCommands(gate: Gate, workspace: Workspace, executables: Set<string>, unrestricted = false) {

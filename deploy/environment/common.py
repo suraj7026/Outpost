@@ -204,13 +204,23 @@ def atomic_json(path: Path, value: object, mode: int = 0o600) -> None:
 
 
 def extract_source(archive: Path, destination: Path) -> None:
-    """Extract only bounded regular source files under a newly created directory."""
+    """Extract bounded release files (allowing internal node_modules relative symlinks only)."""
+    import posixpath
     with tarfile.open(archive) as source:
         members = source.getmembers()
-        if len(members) > 4096 or sum(item.size for item in members) > 32 * 1024 * 1024:
+        if len(members) > 100_000 or sum(item.size for item in members if item.isfile()) > 512 * 1024 * 1024:
             raise ValueError('Release exceeds extraction limits')
         for item in members:
-            if not (item.isfile() or item.isdir()) or item.name.startswith('/') or '..' in Path(item.name).parts:
+            norm = posixpath.normpath(item.name.lstrip('./') or '.')
+            if item.name.startswith('/') or '..' in Path(item.name).parts or item.issparse():
+                raise ValueError('Unsafe release member')
+            if item.issym():
+                if not norm.startswith('node_modules/') or item.linkname.startswith('/'):
+                    raise ValueError('Unsafe release symlink')
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(norm), item.linkname))
+                if target.startswith('..') or not target.startswith('node_modules/'):
+                    raise ValueError('Unsafe release symlink target')
+            elif not (item.isfile() or item.isdir()):
                 raise ValueError('Unsafe release member')
         source.extractall(destination, members=members, filter='data')
 

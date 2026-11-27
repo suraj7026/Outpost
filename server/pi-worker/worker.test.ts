@@ -17,7 +17,7 @@ import { workerServer } from './http.js';
 import { WorkerClient } from './client.js';
 import { RunPoll } from './contracts.js';
 import { AgentSession } from '@earendil-works/pi-coding-agent';
-import { SessionWorkJournal } from '../pi-management/session-background.js';
+import { SessionBackground, SessionWorkJournal } from '../pi-management/session-background.js';
 
 const privateHome = mkdtempSync(join(tmpdir(), 'outpost-worker-home-'));
 const originalHome = process.env.HOME, originalAgentDir = process.env.PI_CODING_AGENT_DIR, originalTempRoot = process.env.PI_SUBAGENTS_TEMP_ROOT;
@@ -316,5 +316,325 @@ for (const cancel of [false, true]) test(`native detached children ${cancel ? 'c
     }
   } finally {
     release(); releaseOther(); await runs.close(); await close(upstream); rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const failure of ['prelaunch_unknown_model', 'runtime_http_400'] as const) test(`async subagent ${failure} settles cleanly and accepts retries on same or switched model`, { timeout: 45000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), `outpost-subagent-${failure}-`)), db = new Ledger(join(root, 'ledger.sqlite'));
+  const profile = new PiProfile(process.env.PI_CODING_AGENT_DIR!);
+  const agents = join(profile.directory, 'agents'); mkdirSync(agents, { recursive: true });
+  writeFileSync(join(agents, 'bad-model-fixture.md'), '---\nname: bad-model-fixture\ndescription: Bad model fixture\nmodel: ollama-cloud/muse-spark-open\ntools: read\n---\nCheck version.\n');
+  writeFileSync(join(agents, 'failing-fixture.md'), '---\nname: failing-fixture\ndescription: Failing fixture\ntools: read\n---\nCheck version.\n');
+  writeFileSync(join(profile.directory, 'auth.json'), JSON.stringify({ alpha: { type: 'api_key', key: 'subagent-fail-key' } }), { mode: 0o600 });
+  let parentTurns = 0, childTurns = 0;
+  const parentModels: string[] = [];
+  const upstream = createServer(async (request, response) => {
+    const chunks = []; for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = z.object({ model: z.string(), tools: z.array(z.object({ function: z.object({ name: z.string() }) })),
+      messages: z.array(z.object({ role: z.string() }).passthrough()) }).parse(JSON.parse(Buffer.concat(chunks).toString()));
+    const isParent = body.tools.some(tool => tool.function.name === 'outpost_action');
+    if (isParent) { parentTurns++; parentModels.push(body.model); } else childTurns++;
+    if (!isParent && failure === 'runtime_http_400') {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'child provider rejected request' } }));
+      return;
+    }
+    const call = isParent && parentTurns === 1 && !body.messages.some(m => m.role === 'tool')
+      ? { name: 'subagent', arguments: { agent: failure === 'prelaunch_unknown_model' ? 'bad-model-fixture' : 'failing-fixture', task: 'Check version output', async: true, options: { context: 'fresh' } } }
+      : undefined;
+    const delta = call ? { role: 'assistant', tool_calls: [{ index: 0, id: `sub_fail_${parentTurns}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
+      : { role: 'assistant', content: `Parent turn ${parentTurns} with ${body.model}.` };
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: call ? 'tool_calls' : 'stop' }]) {
+      response.write(`data: ${JSON.stringify({ id: 'subfail', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, ...choice }] })}\n\n`);
+    }
+    response.end('data: [DONE]\n\n');
+  });
+  const endpoint = await listen(upstream);
+  const management = new ProviderManagement(profile), runs = new WorkerRuns(profile, join(root, 'workspaces'), join(root, 'sessions'));
+  const token = 'worker-subagent-fail-fixture-token-0123456789';
+  const server = workerServer(management, runs, token), client = new WorkerClient(await listen(server), token);
+  const coordinator = new Coordinator(db, root, { worker: client }), owner = randomUUID();
+  coordinator.devices.pair(owner, 'owner', Buffer.alloc(32, 1).toString('base64'));
+  const command = (type: string, taskId: string, revision: number, payload: object) => coordinator.command({
+    protocolVersion: 1, commandId: randomUUID(), idempotencyKey: randomUUID(), deviceId: owner, issuedAt: Date.now(),
+    type, aggregateId: taskId, expectedRevision: revision, payload,
+  });
+  try {
+    await profile.configure({ providerId: 'alpha', baseUrl: `${endpoint}/v1`, api: 'openai-completions', allowInsecureHttp: true,
+      models: [
+        { id: 'model-a', name: 'Model A', contextWindow: 16384, maxTokens: 1024 },
+        { id: 'model-b', name: 'Model B', contextWindow: 16384, maxTokens: 1024 },
+      ] }, profile.generation());
+    const taskId = randomUUID();
+    command('task.create', taskId, 0, { goal: 'Delegate failing subagent', profile: 'code', mode: 'full_control', modelRef: { providerId: 'alpha', modelId: 'model-a' } });
+    for (let i = 0; i < 400; i++) {
+      await coordinator.drain();
+      if (db.need('task', taskId).data.state === 'verifying') break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(db.need('task', taskId).data.state, 'verifying');
+    assert.equal(runs.active, false);
+    assert.equal(runs.needsAttention, false);
+    const subRuns = db.list('subagent_run').filter(record => record.data.taskId === taskId);
+    assert.equal(subRuns.length, 1);
+    assert.equal(subRuns[0]!.data.state, 'failed');
+    if (failure === 'runtime_http_400') assert.ok(childTurns >= 1);
+
+    // Retry with same model and then switched model — both must elicit a fresh response.
+    const turnsBeforeRetry = parentTurns;
+    command('task.steer', taskId, db.need('task', taskId).revision, { text: 'try', modelRef: { providerId: 'alpha', modelId: 'model-a' } });
+    for (let i = 0; i < 200; i++) {
+      await coordinator.drain();
+      if (parentTurns >= turnsBeforeRetry + 1 && db.need('task', taskId).data.state === 'verifying') break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(parentTurns, turnsBeforeRetry + 1);
+    assert.equal(db.need('task', taskId).data.state, 'verifying');
+
+    command('task.steer', taskId, db.need('task', taskId).revision, { text: 'try again', modelRef: { providerId: 'alpha', modelId: 'model-b' } });
+    for (let i = 0; i < 200; i++) {
+      await coordinator.drain();
+      if (parentTurns >= turnsBeforeRetry + 2 && db.need('task', taskId).data.state === 'verifying') break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(parentTurns, turnsBeforeRetry + 2);
+    assert.equal(parentModels.at(-1), 'model-b');
+    assert.equal(db.need('task', taskId).data.state, 'verifying');
+    assert.equal(runs.active, false);
+    assert.equal(runs.needsAttention, false);
+  } finally {
+    management.close(); await coordinator.close(); await runs.close();
+    await close(server); await close(upstream); db.close();
+    rmSync(join(agents, 'bad-model-fixture.md'), { force: true });
+    rmSync(join(agents, 'failing-fixture.md'), { force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('steering an idle parent session waiting in background drain starts a turn immediately', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-idle-steer-'));
+  const profile = new PiProfile(process.env.PI_CODING_AGENT_DIR!);
+  writeFileSync(join(profile.directory, 'auth.json'), JSON.stringify({ alpha: { type: 'api_key', key: 'idle-steer-key' } }), { mode: 0o600 });
+  let parentTurns = 0, sawFollowUp = false, holdDrain = true;
+  let releaseLiveness = () => {};
+  const upstream = createServer(async (request, response) => {
+    const chunks = []; for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = z.object({ model: z.string(), messages: z.array(z.object({ role: z.string() }).passthrough()) }).parse(JSON.parse(Buffer.concat(chunks).toString()));
+    parentTurns++;
+    if (JSON.stringify(body.messages).includes('follow up while idle in drain')) sawFollowUp = true;
+    const delta = { role: 'assistant', content: `Parent response ${parentTurns}.` };
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: 'stop' }]) {
+      response.write(`data: ${JSON.stringify({ id: 'idle-steer', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, ...choice }] })}\n\n`);
+    }
+    response.end('data: [DONE]\n\n');
+  });
+  const endpoint = await listen(upstream);
+  const runs = new WorkerRuns(profile, join(root, 'workspaces'), join(root, 'sessions'));
+  try {
+    await profile.configure({ providerId: 'alpha', baseUrl: `${endpoint}/v1`, api: 'openai-completions', allowInsecureHttp: true,
+      models: [{ id: 'idle-steer-model', name: 'Idle steer', contextWindow: 16384, maxTokens: 1024 }] }, profile.generation());
+    const runId = randomUUID();
+    // Register a session-liveness hold as soon as the session ID appears in poll, holding background.drain() open while session.isIdle === true.
+    runs.start({ type: 'run.start', runId, taskId: randomUUID(), model: { providerId: 'alpha', modelId: 'idle-steer-model' },
+      prompt: 'Initial turn.', systemPrompt: 'Fixture.' });
+    let sessionId: string | undefined;
+    for (let i = 0; i < 400 && !sessionId; i++) {
+      sessionId = runs.poll(runId, 0).session?.id;
+      if (!sessionId) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.ok(sessionId);
+    const registry = Reflect.get(globalThis, Symbol.for('@agegr/pi-web/session-liveness/v1')) as {
+      register(entry: { name: string; sessionId: string; isActive: () => boolean }): () => void;
+    };
+    releaseLiveness = registry.register({ name: 'pi-subagents', sessionId, isActive: () => holdDrain });
+    // Wait until turn 1 completes and the run is sitting idle inside extensions.background.drain().
+    for (let i = 0; i < 400 && parentTurns < 1; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(runs.poll(runId, 0).state, 'running');
+
+    await runs.steer(runId, 'follow up while idle in drain');
+    for (let i = 0; i < 200 && !sawFollowUp; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(sawFollowUp, true, 'Steering an idle session in drain must immediately trigger a new turn');
+    assert.equal(runs.poll(runId, 0).state, 'running', 'Drain still holds until background work finishes');
+
+    holdDrain = false;
+    releaseLiveness();
+    for (let i = 0; i < 400 && runs.active; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(runs.poll(runId, 0).state, 'finished');
+    assert.equal(runs.active, false);
+  } finally {
+    holdDrain = false; releaseLiveness();
+    await runs.close(); await close(upstream);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Section 9: WorkerRuns.abort uses Promise.allSettled so background.cancel still finishes if session.abort rejects', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-worker-abort-settled-'));
+  const profile = new PiProfile(join(root, 'agent'));
+  writeFileSync(join(profile.directory, 'auth.json'), JSON.stringify({ alpha: { type: 'api_key', key: 'abort-settled-key' } }), { mode: 0o600 });
+  let releaseUpstream!: () => void;
+  const heldUpstream = new Promise<void>(resolve => { releaseUpstream = resolve; });
+  let requestArrived!: () => void;
+  const arrived = new Promise<void>(resolve => { requestArrived = resolve; });
+  const upstream = createServer(async (request, response) => {
+    for await (const _chunk of request) {}
+    requestArrived();
+    await heldUpstream;
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end(`data: ${JSON.stringify({ id: 'ab', object: 'chat.completion.chunk', created: 1, model: 'abort-model', choices: [{ index: 0, delta: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  const endpoint = await listen(upstream);
+  const runs = new WorkerRuns(profile, join(root, 'workspaces'), join(root, 'sessions'));
+  let cancelFinished = false;
+  const origAbort = AgentSession.prototype.abort;
+  const origCancel = SessionBackground.prototype.cancel;
+  const abortMock = t.mock.method(AgentSession.prototype, 'abort', async function(this: AgentSession) {
+    void origAbort.call(this).catch(() => {});
+    throw new Error('session abort failed first');
+  });
+  const cancelMock = t.mock.method(SessionBackground.prototype, 'cancel', async function(this: SessionBackground, timeoutMs?: number) {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    cancelFinished = true;
+    return origCancel.call(this, timeoutMs);
+  });
+  try {
+    await profile.configure({ providerId: 'alpha', baseUrl: `${endpoint}/v1`, api: 'openai-completions', allowInsecureHttp: true,
+      models: [{ id: 'abort-model', name: 'Abort fixture', contextWindow: 16384, maxTokens: 1024 }] }, profile.generation());
+    const runId = randomUUID();
+    runs.start({ type: 'run.start', runId, taskId: randomUUID(), model: { providerId: 'alpha', modelId: 'abort-model' }, prompt: 'Start', systemPrompt: 'Fixture' });
+    await arrived;
+    await runs.abort(runId);
+    assert.equal(cancelFinished, true, 'background.cancel must not be abandoned when session.abort rejects');
+    assert.equal(runs.poll(runId, 0).error, 'native_work_needs_attention');
+  } finally {
+    abortMock.mock.restore();
+    cancelMock.mock.restore();
+    releaseUpstream();
+    await runs.close();
+    await close(upstream);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('WorkerRuns.abort on an already-failed run awaits its existing teardown without double-canceling background', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-worker-failed-abort-'));
+  const profile = new PiProfile(join(root, 'agent'));
+  writeFileSync(join(profile.directory, 'auth.json'), JSON.stringify({ alpha: { type: 'api_key', key: 'failed-abort-key' } }), { mode: 0o600 });
+  const upstream = createServer(async (request, response) => {
+    for await (const _chunk of request) {}
+    response.writeHead(500, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ error: { message: 'upstream timeout' } }));
+  });
+  const endpoint = await listen(upstream);
+  const runs = new WorkerRuns(profile, join(root, 'workspaces'), join(root, 'sessions'));
+  let cancelCalls = 0;
+  let cancelEntered!: () => void;
+  const enteredCancel = new Promise<void>(resolve => { cancelEntered = resolve; });
+  let releaseCancel!: () => void;
+  const cancelGate = new Promise<void>(resolve => { releaseCancel = resolve; });
+  const origCancel = SessionBackground.prototype.cancel;
+  const cancelMock = t.mock.method(SessionBackground.prototype, 'cancel', async function(this: SessionBackground, timeoutMs?: number) {
+    cancelCalls++;
+    cancelEntered();
+    await cancelGate;
+    return origCancel.call(this, timeoutMs);
+  });
+  try {
+    await profile.configure({ providerId: 'alpha', baseUrl: `${endpoint}/v1`, api: 'openai-completions', allowInsecureHttp: true,
+      models: [{ id: 'fail-model', name: 'Fail fixture', contextWindow: 16384, maxTokens: 1024 }] }, profile.generation());
+    const runId = randomUUID();
+    runs.start({ type: 'run.start', runId, taskId: randomUUID(), model: { providerId: 'alpha', modelId: 'fail-model' }, prompt: 'Trigger failure', systemPrompt: 'Fixture' });
+    await enteredCancel;
+    assert.equal(runs.poll(runId, 0).state, 'failed');
+    assert.equal(runs.poll(runId, 0).settled, false);
+
+    // Calling abort() while the failed run is already tearing down must wait for completion instead of calling cancel() a second time.
+    const abortPromise = runs.abort(runId);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(cancelCalls, 1, 'Must not launch a duplicate concurrent background.cancel() on an already-failed run');
+    releaseCancel();
+    const res = await abortPromise;
+    assert.equal(res.state, 'failed');
+    assert.equal(runs.poll(runId, 0).settled, true);
+    assert.equal(runs.active, false);
+    assert.equal(runs.needsAttention, false);
+  } finally {
+    releaseCancel();
+    cancelMock.mock.restore();
+    await runs.close();
+    await close(upstream);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('WorkerRuns.abort force-detaches a frozen LLM session with no native subagents so a new model can continue', { timeout: 25000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-worker-frozen-'));
+  const profile = new PiProfile(join(root, 'agent'));
+  writeFileSync(join(profile.directory, 'auth.json'), JSON.stringify({ alpha: { type: 'api_key', key: 'frozen-run-key' } }), { mode: 0o600 });
+  let releaseFrozen!: () => void;
+  const frozenStream = new Promise<void>(resolve => { releaseFrozen = resolve; });
+  let arrived!: () => void;
+  const firstArrived = new Promise<void>(resolve => { arrived = resolve; });
+  const seenModels: string[] = [];
+  let freshRequest = '';
+  const upstream = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = z.object({ model: z.string() }).parse(JSON.parse(Buffer.concat(chunks).toString()));
+    seenModels.push(body.model);
+    if (body.model === 'frozen-model') {
+      arrived();
+      await frozenStream;
+      if (!response.writableEnded) response.end();
+      return;
+    }
+    freshRequest = Buffer.concat(chunks).toString();
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write(`data: ${JSON.stringify({ id: 'ok', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta: { role: 'assistant', content: 'Continued on fresh model.' }, finish_reason: null }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ id: 'ok', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+  });
+  const endpoint = await listen(upstream);
+  const runs = new WorkerRuns(profile, join(root, 'workspaces'), join(root, 'sessions'));
+  // Simulate a hung session.abort() that never settles waitForIdle().
+  const abortMock = t.mock.method(AgentSession.prototype, 'abort', () => new Promise<void>(() => {}));
+  try {
+    await profile.configure({ providerId: 'alpha', baseUrl: `${endpoint}/v1`, api: 'openai-completions', allowInsecureHttp: true,
+      models: [
+        { id: 'frozen-model', name: 'Frozen model', contextWindow: 16384, maxTokens: 1024 },
+        { id: 'fresh-model', name: 'Fresh model', contextWindow: 16384, maxTokens: 1024 },
+      ] }, profile.generation());
+    const taskId = randomUUID();
+    const run1 = randomUUID();
+    runs.start({ type: 'run.start', runId: run1, taskId, model: { providerId: 'alpha', modelId: 'frozen-model' }, prompt: 'Hang here', systemPrompt: 'Fixture.' });
+    await firstArrived;
+
+    // Abort must force-detach the frozen session after timeout instead of wedging task_already_running forever.
+    await runs.abort(run1);
+    const stopped = runs.poll(run1, 0);
+    assert.equal(stopped.settled, true);
+    assert.equal(runs.needsAttention, false);
+    assert.ok(stopped.session?.file, 'The unfinished turn already persisted its user prompt');
+
+    // Starting run #2 on the same taskId with a new model must succeed immediately!
+    const run2 = randomUUID();
+    runs.start({ type: 'run.start', runId: run2, taskId, model: { providerId: 'alpha', modelId: 'fresh-model' }, prompt: 'Continue now', systemPrompt: 'Fixture.', sessionFile: stopped.session.file });
+    for (let i = 0; i < 200 && runs.poll(run2, 0).state !== 'finished'; i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(runs.poll(run2, 0).state, 'finished');
+    assert.equal(runs.poll(run2, 0).session?.id, stopped.session.id);
+    assert.match(freshRequest, /Hang here/);
+    assert.match(freshRequest, /Continue now/);
+    assert.deepEqual(seenModels, ['frozen-model', 'fresh-model']);
+  } finally {
+    abortMock.mock.restore();
+    releaseFrozen();
+    await runs.close();
+    await close(upstream);
+    rmSync(root, { recursive: true, force: true });
   }
 });
