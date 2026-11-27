@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!entrypoint.sh
+!healthcheck.sh
+!chrome-policy.json
+!nginx.conf
+!vnc-bridge.py

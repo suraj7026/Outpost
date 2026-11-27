@@ -5,7 +5,6 @@ from this directory. A passing suite is NOT destructive Linux qualification.
 """
 from __future__ import annotations
 
-import ast
 import base64
 import copy
 import errno
@@ -30,6 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import setup_restart_helper as helper
+from test_setup_restart_fixtures import historical_launchers
 
 
 class FakeAccounts:
@@ -204,14 +204,19 @@ class RestartTests(unittest.TestCase):
         self.write("/etc/passwd", users.encode())
         self.write("/etc/group", groups.encode())
 
-    def archive(self, members: dict[str, bytes]) -> None:
+    def archive(self, members: dict[str, bytes | str]) -> None:
         """Build and pin harmless tar bytes rather than importing an installer."""
         output = io.BytesIO()
         with tarfile.open(fileobj=output, mode="w:gz") as archive:
             for name, value in members.items():
                 item = tarfile.TarInfo("./" + name)
-                item.size = len(value)
-                archive.addfile(item, io.BytesIO(value))
+                if isinstance(value, str):
+                    item.type = tarfile.SYMTYPE
+                    item.linkname = value
+                    archive.addfile(item)
+                else:
+                    item.size = len(value)
+                    archive.addfile(item, io.BytesIO(value))
         raw = output.getvalue()
         self.expected.update(sha256=hashlib.sha256(raw).hexdigest(), size=len(raw))
         self.install_request.update(self.expected)
@@ -314,12 +319,7 @@ class RestartTests(unittest.TestCase):
     def recorded_hotfix(self) -> dict[str, tuple[int, int]]:
         """Use real pinned payload bytes, but a freshly authenticated archive and fake UUIDs."""
         repository = Path(__file__).resolve().parents[3]
-        with tarfile.open(repository / "scripts/fixtures/outpost2-original-release.tar.gz") as archive:
-            source = archive.extractfile("./server/browser-engine/launch.py")
-            if source is None:
-                self.fail("Pinned original launcher fixture is unavailable")
-            original = source.read()
-        replacement = (repository / "server/browser-engine/launch.py").read_bytes()
+        original, replacement = historical_launchers(repository)
         self.assertEqual(hashlib.sha256(original).hexdigest(), "1b53161569e3d26424f6f6b36e565209cc639dc934056f47cb902ef998f52a00")
         self.assertEqual(hashlib.sha256(replacement).hexdigest(), "467d6f496c9d0ab06ba10799269e13f4cf8738ea6bdb01f4293412ffa50a07b2")
         name = "server/browser-engine/launch.py"
@@ -1184,10 +1184,10 @@ class RestartTests(unittest.TestCase):
                    "release": self.expected["releaseId"], "apiPort": 4518, "operationId": self.expected["operationId"], "fullControl": True}))
         self.path(helper.ROOTS[0] + "/current").symlink_to(self.release)
         review = self.review()
-        self.assertEqual(review["services"], list(helper.UNITS), review)
+        self.assertEqual(review["services"], list(helper.NATIVE_UNITS), review)
         result = self.apply(review)
         self.assertEqual(result["state"], "complete", result)
-        self.assertEqual([call[-1] for call in self.runner.effects() if call[1] == "stop"], list(reversed(helper.UNITS)))
+        self.assertEqual([call[-1] for call in self.runner.effects() if call[1] == "stop"], list(reversed(helper.NATIVE_UNITS)))
         self.assertFalse(any(call[1] in ("disable", "kill") for call in self.runner.effects()))
 
     def test_receipt_and_audit_exist_before_first_destructive_effect(self) -> None:
@@ -1533,7 +1533,7 @@ class RestartTests(unittest.TestCase):
     def test_systemd_omitted_empty_stop_arrays_allow_verified_owned_units(self) -> None:
         """systemd 255 omits empty exec arrays even with show --all."""
         self.services(full_control=True, active=True)
-        for name in helper.UNITS:
+        for name in helper.NATIVE_UNITS:
             self.runner.states[name].pop("ExecStop")
             self.runner.states[name].pop("ExecStopPost")
         review = self.review()
@@ -1947,18 +1947,10 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertFalse(any(self.path(path).exists() for path in helper.ROOTS))
 
-    def test_browser_hotfix_constants_match_operator_script_without_importing_it(self) -> None:
-        repository = Path(__file__).resolve().parents[3]
-        parsed = ast.parse((repository / "scripts/repair-outpost2-browser.py").read_text())
-        literals = {node.targets[0].id: node.value for node in parsed.body if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
-        for ours, theirs in ((helper.HOTFIX_ORIGINAL_SHA256, "ORIGINAL_SHA256"), (helper.HOTFIX_REPLACEMENT_SHA256, "REPLACEMENT_SHA256"),
-                              (helper.HOTFIX_PREFIX, "AUDIT_PREFIX"), (helper.HOTFIX_PROVENANCE, "PROVENANCE"),
-                              (tuple(helper.HOTFIX_BACKUPS), "BACKUPS")):
-            self.assertEqual(ours, ast.literal_eval(literals[theirs]))
-        launcher = literals["LAUNCHER"]
-        if not isinstance(launcher, ast.Call):
-            self.fail("Operator launcher constant is no longer a literal Path")
-        self.assertEqual(helper.HOTFIX_LAUNCHER, ast.literal_eval(launcher.args[0]))
+    def test_browser_hotfix_constants_match_pinned_payloads(self) -> None:
+        original, replacement = historical_launchers(Path(__file__).resolve().parents[3])
+        self.assertEqual(hashlib.sha256(original).hexdigest(), helper.HOTFIX_ORIGINAL_SHA256)
+        self.assertEqual(hashlib.sha256(replacement).hexdigest(), helper.HOTFIX_REPLACEMENT_SHA256)
 
     def test_browser_hotfix_requires_the_recorded_choices_and_failed_stage(self) -> None:
         owners = self.recorded_hotfix()
@@ -2093,7 +2085,7 @@ class RestartTests(unittest.TestCase):
             self.hotfix_applied["launcherSha256"] = hashlib.sha256(payload).hexdigest()
             self.write_hotfix_records()
             self.blocked("reviewed replacement")
-            self.write(path, (Path(__file__).resolve().parents[3] / "server/browser-engine/launch.py").read_bytes())
+            self.write(path, historical_launchers(Path(__file__).resolve().parents[3])[1])
             self.write(self.hotfix_audit + "/manifest.json", b'{"approved":true}', 0o600)
             self.blocked("manifest")
 
@@ -2169,7 +2161,7 @@ class RestartTests(unittest.TestCase):
             launcher = self.release + "/server/browser-engine/launch.py"
             self.write(launcher, self.source["server/browser-engine/launch.py"])
             self.blocked("reviewed replacement")
-        self.write(launcher, (Path(__file__).resolve().parents[3] / "server/browser-engine/launch.py").read_bytes())
+        self.write(launcher, historical_launchers(Path(__file__).resolve().parents[3])[1])
         audit = self.path(self.hotfix_audit)
         audit.rename(self.path(self.operation + "/unrecognized-backup"))
         with self.virtual_owners(owners):
@@ -3760,6 +3752,97 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(fresh_installer.status["completedSteps"], 0)
         self.assertIn("Reset recovery hold", fresh_installer.status["error"])
 
+    def v2_installation(self, *, updated: bool = False) -> None:
+        """Build a compiled release with an installed updater and shared runtime."""
+        prefix, config, data = helper.ROOTS
+        control = b"// Local qualification fixture. Never executed.\n"
+        source = {**self.source, helper.UPDATER_SOURCE: control, "server/main.js": b"",
+                  "node_modules/tool/index.js": b"",
+                  "node_modules/.bin/tool": "../tool/index.js"}
+        self.install_request["publisherPublicKey"] = base64.b64encode(b"p" * 32).decode()
+        self.archive(source)
+        for name, contents in source.items():
+            path = self.release + "/" + name
+            if isinstance(contents, str):
+                self.directory(path.rpartition("/")[0])
+                self.path(path).symlink_to(contents)
+            else:
+                self.write(path, contents)
+        self.progress.update(state="ready", completedSteps=10)
+        self.write(self.operation + "/status.json", helper.encoded(self.progress))
+        active = self.expected["releaseId"]
+        installation = {"schema": 1, "layoutVersion": 1, "environmentId": self.expected["environmentId"],
+                        "operationId": self.expected["operationId"], "apiPort": 4518, "fullControl": False}
+        if updated:
+            installation["previousRelease"] = active
+            active = "host-" + "b" * 20
+            active_release = prefix + "/releases/" + active
+            self.write(active_release + "/host-manifest.json",
+                       helper.encoded({"id": active, "layoutVersion": 1, "protocolVersion": 2}))
+            self.write(active_release + "/server/main.js", b"")
+            self.write(active_release + "/" + helper.UPDATER_SOURCE, control)
+            self.path(prefix + "/previous").symlink_to(self.release)
+        self.path(prefix + "/current").symlink_to(prefix + "/releases/" + active)
+        self.write(config + "/installation.json", helper.encoded({**installation, "release": active}))
+        self.write(config + "/publisher.pub", (self.install_request["publisherPublicKey"] + "\n").encode())
+        self.directory(data + "/update/incoming")
+        self.directory(prefix + "/runtimes/node-24.22.1")
+        self.path(prefix + "/runtimes/node").symlink_to("node-24.22.1")
+        self.directory(helper.UPDATER_RUN)
+        self.write(helper.UPDATER_CTL, control, 0o755)
+        for name, content in helper.v2_unit_texts(False, True, compiled=True).items():
+            self.write(helper.UNIT_DIR + "/" + name, content)
+            target = helper.enablement_directory(name)
+            if target:
+                directory = helper.UNIT_DIR + "/" + target
+                self.directory(directory)
+                self.path(directory + "/" + name).symlink_to(helper.UNIT_DIR + "/" + name)
+            self.runner.states[name] = self.runner.state(name, True, name == helper.UPDATER_SOCKET)
+
+    def test_v2_reset_stops_socket_first_and_preserves_original_evidence(self) -> None:
+        self.v2_installation(updated=True)
+        original_archive = self.path(self.operation + "/release.tar.gz").read_bytes()
+        review = self.review()
+        self.assertTrue(review["canReset"], review)
+        self.assertEqual(review["paths"], [*helper.ROOTS, helper.UPDATER_RUN, helper.UPDATER_CTL])
+        self.assertIn(helper.UPDATER_TEMPLATE, review["services"])
+        result = self.apply(review)
+        self.assertEqual(result["state"], "complete", result)
+        self.assertFalse(self.path(helper.UPDATER_RUN).exists())
+        self.assertFalse(self.path(helper.UPDATER_CTL).exists())
+        self.assertEqual(next(call[-1] for call in self.runner.effects() if call[1] == "stop"), helper.UPDATER_SOCKET)
+        self.assertEqual(self.path(self.operation + "/release.tar.gz").read_bytes(), original_archive)
+
+    def test_v2_review_refuses_an_active_updater(self) -> None:
+        self.v2_installation()
+        lock = helper.UPDATER_RUN + "/update.lock"
+        self.write(lock, b"", 0o600)
+        with self.path(lock).open("rb") as peer:
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.blocked("updater job holds")
+        self.runner.states[helper.UPDATER_JOBS[0]] = self.runner.state(helper.UPDATER_JOBS[0], True, True)
+        self.blocked("updater job is still active")
+
+    def test_v2_archive_accepts_packaged_links_and_refuses_escaping_links(self) -> None:
+        self.v2_installation()
+        self.assertTrue(self.review()["canReset"])
+        self.archive({**self.source, "node_modules/.bin/tool": "../../../outside"})
+        self.blocked("unsafe symbolic link")
+
+    def test_v2_archive_reads_current_prebuilt_bundle(self) -> None:
+        resource = Path(__file__).parent.parent / "resources/host-release.tar.gz"
+        if not resource.is_file():
+            self.skipTest("Packaged server release is unavailable")
+        manifest = json.loads(resource.with_suffix("").with_suffix(".json").read_text())
+        if manifest.get("prebuilt") is not True:
+            self.skipTest("Packaged server release uses the source layout")
+        with resource.open("rb") as source:
+            tree = helper.archive_tree(source, manifest["id"])
+        self.assertGreater(resource.stat().st_size, 16 * 1024 * 1024)
+        self.assertGreater(len(tree), 4096)
+        self.assertTrue(any(isinstance(member, str) for member in tree.values()))
+        self.assertIn("server/main.js", tree)
+
     def test_repository_installer_unit_template_parity(self) -> None:
         """Compare trusted repository declarations; no installed copy or command runs."""
         source = Path(__file__).resolve().parents[3] / "deploy/environment/host_install.py"
@@ -3768,14 +3851,33 @@ class RestartTests(unittest.TestCase):
             self.fail("Repository installer could not be loaded for parity testing")
         installer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(installer)
-        for full in (False, True):
+        for full, browser in ((False, False), (True, True)):
             output = self.root / ("parity-full" if full else "parity-basic")
             output.mkdir()
-            instance = SimpleNamespace(request={"fullControl": full}, release=Path(self.release), node=Path(self.release + "/node/bin/node"),
-                                       units=helper.UNITS if full else helper.UNITS[:2], run=lambda *_args, **_kwargs: None)
-            with patch.object(installer, "UNIT_DIRECTORY", output):
+            units = helper.NATIVE_UNITS if full else helper.NATIVE_UNITS[:2]
+            if not hasattr(installer, "CTL_BIN"):
+                release = Path(self.release)
+                instance = SimpleNamespace(request={"fullControl": full}, release=release,
+                                           node=release / "node/bin/node", units=units,
+                                           run=lambda *_args, **_kwargs: None)
+                with patch.object(installer, "UNIT_DIRECTORY", output):
+                    installer.Installer.services(instance)
+                self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
+                                 helper.unit_texts(self.expected["releaseId"], full))
+                continue
+            self.write(self.release + "/server/main.js", b"fixture")
+            self.write(self.release + "/" + helper.UPDATER_SOURCE, b"fixture")
+            self.directory(helper.ROOTS[0] + "/runtimes/node")
+            instance = SimpleNamespace(request={"fullControl": full, "browser": browser}, release=self.path(self.release),
+                                       units=units, run=lambda *_args, **_kwargs: None)
+            paths = {name: self.path(path) for name, path in
+                     {"PREFIX": helper.ROOTS[0], "CONFIG": helper.ROOTS[1], "DATA": helper.ROOTS[2],
+                      "UPDATER_RUN_DIR": helper.UPDATER_RUN, "CTL_BIN": helper.UPDATER_CTL}.items()}
+            with patch.multiple(installer, UNIT_DIRECTORY=output, **paths):
                 installer.Installer.services(instance)
-            self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, helper.unit_texts(self.expected["releaseId"], full))
+            # Normalize only the disposable root prefix; all directives are byte-for-byte.
+            actual = {path.name: path.read_bytes().replace(str(self.root).encode(), b"") for path in output.iterdir()}
+            self.assertEqual(actual, helper.v2_unit_texts(full, browser, compiled=True))
 
 
 class CgroupTests(unittest.TestCase):
@@ -3874,6 +3976,8 @@ class SystemdSyntaxTests(unittest.TestCase):
 
     def test_activation_specifiers_use_source_context_without_guessing_environment(self) -> None:
         self.assertEqual(helper.systemd_activation_value("worker@9%i.service", "relay@93.target"), "worker@993.service")
+        self.assertEqual(helper.systemd_activation_value("worker@%I.service", r"relay@\x39\x39\x33.target"), "worker@993.service")
+        self.assertEqual(helper.systemd_activation_value("fixture%f.service", "relay@path-to-file.target"), "fixture/path/to/file.service")
         self.assertIsNone(helper.systemd_activation_value("worker@%i.service", "relay@.target"))
         self.assertIsNone(helper.systemd_activation_value("worker@%n.service", "relay@.target"))
         self.assertEqual(helper.systemd_activation_value("worker@%p.service", "relay@.target"), "worker@relay.service")

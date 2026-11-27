@@ -43,7 +43,6 @@ import fcntl
 import grp
 import gzip
 import hashlib
-import io
 import json
 import os
 import posixpath
@@ -67,7 +66,17 @@ BASE = "/var/lib/outpost-setup"
 OPERATIONS = BASE + "/operations"
 RESETS = BASE + "/resets"
 UNIT_DIR = "/etc/systemd/system"
-UNITS = tuple("outpost-native-" + name + ".service" for name in ("worker", "coordinator", "host"))
+NATIVE_UNITS = tuple("outpost-native-" + name + ".service" for name in ("worker", "coordinator", "host"))
+UPDATER_SOCKET = "outpost-updater.socket"
+UPDATER_TEMPLATE = "outpost-updater@.service"
+UPDATER_JOBS = ("outpost-update.service", "outpost-rollback.service")
+UPDATER_RUN = "/run/outpost-updater"
+UPDATER_CTL = "/usr/local/bin/outpost-ctl"
+UPDATER_SOURCE = "deploy/environment/outpost-ctl.mjs"
+UNITS = (*NATIVE_UNITS, *UPDATER_JOBS, UPDATER_TEMPLATE, UPDATER_SOCKET)
+RELEASE_ID = re.compile(r"host-[a-f0-9]{20}")
+RUNTIME_NODE = re.compile(r"node-[0-9]+\.[0-9]+\.[0-9]+")
+RUNTIME_VENV = re.compile(r"browser-venv-[a-f0-9]{12}")
 USERS = ("outpost-coord", "outpost-pi", "outpost-build")
 GROUPS = (*USERS, "outpost-workspaces")
 IDENTITIES = ("operationId", "environmentId", "releaseId")
@@ -77,8 +86,9 @@ MAX_OUTPUT = 48 * 1024
 # Native bounded_text/parse_result accept at most 1000 UTF-8 bytes, without controls.
 MAX_DIAGNOSTIC = 1000
 MAX_METADATA = 64 * 1024
-MAX_ARCHIVE = 16 * 1024 * 1024
-MAX_EXPANDED = 40 * 1024 * 1024
+MAX_ARCHIVE = 256 * 1024 * 1024
+MAX_EXPANDED = 1024 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 100_000
 MAX_NODES = 500_000
 MAX_EXTERNAL_NODES = 2_000_000
 # New entries visible to the post-scan: resets/, <resetId>/, audit.json, status.json.
@@ -330,7 +340,8 @@ def systemd_activation_value(word: str, unit: str | None) -> str | None:
     """Resolve only unit-name-derived specifiers; defer instance-dependent values of generic templates."""
     reason = "Unsupported systemd activation syntax requires manual review."
     specs = re.findall(r"%(.)", word)
-    require(word.count("%") == len(specs) and all(spec in ("i", "n", "N", "p") for spec in specs), reason)
+    require("%" not in re.sub(r"%[iIfnNp%]", "", word)
+            and all(spec in ("i", "I", "f", "n", "N", "p", "%") for spec in specs), reason)
     if not specs:
         return word
     require(unit is not None and systemd_unit_name(unit), reason)
@@ -338,14 +349,19 @@ def systemd_activation_value(word: str, unit: str | None) -> str | None:
         raise Refused(reason)
     context = systemd_template(unit)
     stem = unit.rsplit(".", 1)[0]
-    values = {"n": unit, "N": stem, "p": stem.partition("@")[0], "i": context[1] if context else None}
+    instance = context[1] if context else None
+    unescaped = systemd_unescape_component(instance) if instance and ({"I", "f"} & set(specs)) else None
+    values = {"n": unit, "N": stem, "p": stem.partition("@")[0], "i": instance, "I": unescaped,
+              "f": posixpath.normpath("/" + unescaped) if unescaped is not None else None, "%": "%"}
     if context is not None and not context[1]:
-        for spec in ("i", "n", "N"):
+        for spec in ("i", "I", "f", "n", "N"):
             values[spec] = None
     if any(values[spec] is None for spec in specs):
         require(context is not None and not context[1], reason)
         return None
-    return re.sub(r"%([inNp])", lambda match: values[match[1]] or "", word)
+    expanded = re.sub(r"%([iIfnNp%])", lambda match: values[match[1]] or "", word)
+    require("%" not in expanded, reason)  # Literal percent is not a valid unit-name character.
+    return expanded
 
 
 def systemd_identity_values(value: str, *, single: bool, allow_instance: bool = False) -> list[str]:
@@ -406,6 +422,117 @@ def stamp(info: os.stat_result | None) -> list[int]:
         raise Refused("A reviewed filesystem entry disappeared.")
     return [info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+class BoundedArchiveReader:
+    """Meter the gzip stream including tar metadata, padding and trailing bytes."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self.stream = stream
+        self.remaining = MAX_EXPANDED
+
+    def read(self, size: int) -> bytes:
+        data = self.stream.read(min(size, self.remaining + 1))
+        self.remaining -= len(data)
+        require(self.remaining >= 0, "Archive expansion exceeds its budget.")
+        return data
+
+
+class BoundedTarInfo(tarfile.TarInfo):
+    """Keep extended header parsing bounded before tarfile processes the member."""
+
+    def _proc_member(self, archive: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+                         tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+            require(0 <= self.size <= MAX_METADATA, "Archive extended header exceeds its budget.")
+        require(self.type != tarfile.GNUTYPE_SPARSE, "Archive has unsafe or duplicate members.")
+        return super()._proc_member(archive)
+
+
+# A regular file is bound by size and digest. A link records literal target text.
+ArchiveTree = dict[str, tuple[int, str] | str]
+
+
+def archive_tree(source: BinaryIO, release_id: str) -> ArchiveTree:
+    """Validate the retained archive without extracting it or buffering file contents."""
+    tree: ArchiveTree = {}
+    seen: dict[str, bytes] = {}
+    manifest = None
+    with gzip.GzipFile(fileobj=source) as gzip_stream:
+        expanded = BoundedArchiveReader(gzip_stream)
+        with tarfile.open(fileobj=expanded, mode="r|", tarinfo=BoundedTarInfo) as archive:
+            for item in archive:
+                name = item.name.removeprefix("./").rstrip("/")
+                if name in ("", ".") and item.isdir():
+                    name = "."
+                else:
+                    parts = name.split("/")
+                    require(bool(name) and len(name) <= MAX_UNIT_PATH and "\x00" not in name
+                            and len(parts) <= MAX_DEPTH and all(part not in ("", ".", "..") for part in parts),
+                            "Archive has unsafe or duplicate members.")
+                require(name not in seen and item.sparse is None
+                        and item.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE, tarfile.SYMTYPE),
+                        "Archive has unsafe or duplicate members.")
+                seen[name] = item.type
+                require(0 <= item.size <= MAX_EXPANDED and len(seen) <= MAX_ARCHIVE_MEMBERS,
+                        "Archive member budget exceeded.")
+                if item.issym():
+                    target = item.linkname
+                    require(item.size == 0 and 0 < len(target) <= MAX_UNIT_PATH
+                            and not target.startswith("/") and "\x00" not in target and "\\" not in target,
+                            "Archive has an unsafe symbolic link.")
+                    tree[name] = target
+                    continue
+                if item.isdir():
+                    require(item.size == 0, "Archive directory has unexpected content.")
+                    continue
+                member = archive.extractfile(item)
+                require(member is not None, "Archive member is unreadable.")
+                if name == "host-manifest.json":
+                    require(item.size <= MAX_METADATA, "Archive manifest exceeds its budget.")
+                    data = member.read(item.size)
+                    manifest = document(data)
+                    file_digest = hashlib.sha256(data).hexdigest()
+                else:
+                    checksum = hashlib.sha256()
+                    while chunk := member.read(65536):
+                        checksum.update(chunk)
+                    file_digest = checksum.hexdigest()
+                tree[name] = (item.size, file_digest)
+            while padding := archive.fileobj.read(65536):
+                require(not any(padding), "Archive has unexpected trailing data.")
+    directories = {name for name, kind in seen.items() if kind == tarfile.DIRTYPE}
+    for name in seen:
+        parent = posixpath.dirname(name)
+        while parent and parent not in directories:
+            require(parent not in seen, "Archive member traverses a non-directory.")
+            directories.add(parent)
+            parent = posixpath.dirname(parent)
+    for name, target in tree.items():
+        if isinstance(target, str):
+            parts = name.split("/")[:-1]
+            steps = [part for part in target.split("/") if part not in ("", ".")]
+            require(steps and len(steps) <= MAX_DEPTH, "Archive has an unsafe symbolic link.")
+            for part in steps[:-1]:
+                if part == "..":
+                    require(bool(parts), "Archive has an unsafe symbolic link.")
+                    parts.pop()
+                else:
+                    parts.append(part)
+                    require("/".join(parts) in directories, "Archive has an unsafe symbolic link.")
+            if steps[-1] == "..":
+                require(bool(parts), "Archive has an unsafe symbolic link.")
+                parts.pop()
+            else:
+                parts.append(steps[-1])
+            resolved = "/".join(parts)
+            require(resolved in directories or seen.get(resolved) in (tarfile.REGTYPE, tarfile.AREGTYPE),
+                    "Archive has an unsafe symbolic link.")
+    require(manifest is not None, "Archive lacks native release identity.")
+    require(manifest.get("id") == release_id and type(manifest.get("layoutVersion")) is int and manifest["layoutVersion"] == 1
+            and type(manifest.get("protocolVersion")) is int and manifest["protocolVersion"] == 2,
+            "Archive layout or release identity is unsupported.")
+    return tree
 
 
 def beneath(path: str, parent: str) -> bool:
@@ -686,27 +813,28 @@ class Files:
                     result.append(entry.name)
             return sorted(result)
 
-    def read(self, path: str, limit: int = MAX_METADATA, private: bool = False,
-             trusted: bool = True) -> bytes:
-        """Read checked regular files; reject changes, links and special-file opens."""
+    @contextmanager
+    def open_file(self, path: str, limit: int, private: bool = False,
+                  trusted: bool = True) -> Iterator[BinaryIO]:
+        """Anchor and recheck a bounded regular file throughout a streaming read."""
         with self.parent(path, trusted) as (parent, name):
             before = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if trusted:
                 self.protected(before, False, private)
             require(stat.S_ISREG(before.st_mode) and before.st_size <= limit, "Unsafe or oversized file.")
-            descriptor = os.open(name, READ_FLAGS, dir_fd=parent)
-            try:
-                require(stamp(before) == stamp(os.fstat(descriptor)), "File changed during review.")
-                data = bytearray()
-                while len(data) <= limit:
-                    block = os.read(descriptor, min(65536, limit + 1 - len(data)))
-                    if not block:
-                        break
-                    data.extend(block)
-                require(len(data) <= limit and stamp(before) == stamp(os.fstat(descriptor)), "File changed during review.")
-                return bytes(data)
-            finally:
-                os.close(descriptor)
+            with os.fdopen(os.open(name, READ_FLAGS, dir_fd=parent), "rb") as source:
+                require(stamp(before) == stamp(os.fstat(source.fileno())), "File changed during review.")
+                yield source
+                require(stamp(before) == stamp(os.fstat(source.fileno()))
+                        == stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)), "File changed during review.")
+
+    def read(self, path: str, limit: int = MAX_METADATA, private: bool = False,
+             trusted: bool = True) -> bytes:
+        """Read bounded regular data from the checked descriptor."""
+        with self.open_file(path, limit, private, trusted) as source:
+            data = source.read(limit + 1)
+            require(len(data) <= limit, "Unsafe or oversized file.")
+            return data
 
     def json(self, path: str, private: bool = False) -> dict:
         """Parse bounded protected JSON."""
@@ -844,6 +972,36 @@ class Files:
             finally:
                 os.close(descriptor)
 
+    @contextmanager
+    def update_lock(self, create: bool) -> Iterator[None]:
+        """Share the updater's kernel lock without following or replacing its inode."""
+        if self.info(UPDATER_RUN) is None:
+            yield
+            return
+        path = UPDATER_RUN + "/update.lock"
+        with self.parent(path) as (parent, name):
+            flags = READ_FLAGS
+            if create:
+                flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                descriptor = os.open(name, flags, 0o600, dir_fd=parent)
+            except FileNotFoundError:
+                require(not create, "Updater lock is unavailable.")
+                yield
+                return
+            try:
+                info = os.fstat(descriptor)
+                self.protected(info, False, private=True)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise Refused("An updater job holds the release lock; review after it exits.") from None
+                require(stamp(info) == stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                        "Updater lock changed during review.")
+                yield
+            finally:
+                os.close(descriptor)
+
     def unlink(self, path: str, expected: os.stat_result | None = None) -> None:
         """Unlink an anchored entry, without chmod, chown or writing its inode."""
         self.no_mounts([path])
@@ -860,7 +1018,7 @@ class Files:
 
     def _remove_tree(self, path: str, owner_check: Callable[[str, os.stat_result], None], expected_root: list | None = None) -> None:
         """Delete only a literal fixed root through anchored directory descriptors."""
-        require(path in ROOTS, "Invalid cleanup root.")
+        require(path in (*ROOTS, UPDATER_RUN), "Invalid cleanup root.")
         self.no_mounts([path])
 
         def remove(parent: int, name: str, current: str, depth: int) -> None:
@@ -1048,10 +1206,11 @@ class SystemAccounts:
             if not pid.isdecimal():
                 continue
             try:
-                with open(f"/proc/{pid}/status", encoding="ascii") as source:
-                    rows = dict(line.split(":", 1) for line in source.read(MAX_METADATA).splitlines() if ":" in line)
-                used_users = set(map(int, rows["Uid"].split()))
-                used_groups = set(map(int, (rows["Gid"] + " " + rows.get("Groups", "")).split()))
+                with open(f"/proc/{pid}/status", "rb") as source:
+                    rows = dict(line.split(b":", 1) for line in source.read(MAX_METADATA).splitlines()
+                                if line.startswith((b"Uid:", b"Gid:", b"Groups:")))
+                used_users = set(map(int, rows[b"Uid"].split()))
+                used_groups = set(map(int, (rows[b"Gid"] + b" " + rows.get(b"Groups", b"")).split()))
                 native_process = False
                 for source in ("exe", "cwd"):
                     try:
@@ -1096,6 +1255,56 @@ def unit_texts(release_id: str, full_control: bool) -> dict[str, bytes]:
                            "Restart=on-failure\nRestartSec=3\nTimeoutStopSec=30\nKillMode=control-group\n"
                            "[Install]\nWantedBy=multi-user.target\n").encode()
     return result
+
+
+def v2_unit_texts(full_control: bool, browser: bool, compiled: bool, shared_node: bool = True) -> dict[str, bytes]:
+    """Match the static declarations emitted by the installer, migrator and updater."""
+    marker = "host-" + "0" * 20
+    release = ROOTS[0] + "/releases/" + marker
+    current = ROOTS[0] + "/current"
+    node_path = (ROOTS[0] + "/runtimes/node/bin") if shared_node else (current + "/node/bin")
+    result = {}
+    for name, value in unit_texts(marker, full_control).items():
+        unit = value.decode().replace(release + "/node/bin", node_path).replace(release, current)
+        unit = unit.replace("[Service]", "StartLimitIntervalSec=120\nStartLimitBurst=5\n[Service]", 1)
+        if compiled:
+            unit = unit.replace(" --import tsx ", " ").replace("main.ts\n", "main.js\n")
+        if name == NATIVE_UNITS[1]:
+            rw = f"ReadWritePaths={ROOTS[2]}/coordinator {ROOTS[2]}/workspaces"
+            unit = unit.replace(rw, f"{rw} {ROOTS[2]}/update/incoming {UPDATER_RUN}")
+            if browser:
+                unit = unit.replace("NoNewPrivileges=yes", "NoNewPrivileges=no")
+        result[name] = unit.encode()
+    result[UPDATER_SOCKET] = (
+        "[Unit]\nDescription=Outpost server updater control socket\n[Socket]\n"
+        f"ListenStream={UPDATER_RUN}/control.sock\nSocketUser=root\nSocketGroup=outpost-coord\n"
+        "SocketMode=0660\nDirectoryMode=0755\nAccept=yes\n[Install]\nWantedBy=sockets.target\n"
+    ).encode()
+    result[UPDATER_TEMPLATE] = (
+        "[Unit]\nDescription=Outpost server updater trigger handler\n[Service]\nType=oneshot\n"
+        f"User=root\nGroup=root\nStandardInput=socket\nStandardOutput=socket\nExecStart={UPDATER_CTL} trigger\n"
+        "TimeoutStartSec=15\n"
+    ).encode()
+    result[UPDATER_JOBS[0]] = (
+        "[Unit]\nDescription=Outpost server release update\nAfter=network-online.target\n[Service]\n"
+        f"Type=oneshot\nUser=root\nGroup=root\nExecStart={UPDATER_CTL} apply --from-incoming\n"
+        "TimeoutStartSec=900\nKillMode=control-group\n"
+    ).encode()
+    result[UPDATER_JOBS[1]] = (
+        "[Unit]\nDescription=Outpost server release rollback\n[Service]\n"
+        f"Type=oneshot\nUser=root\nGroup=root\nExecStart={UPDATER_CTL} rollback\n"
+        "TimeoutStartSec=300\nKillMode=control-group\n"
+    ).encode()
+    return result
+
+
+def enablement_directory(unit: str) -> str | None:
+    """Only services and the updater socket have an installer-owned enablement link."""
+    if unit == UPDATER_SOCKET:
+        return "sockets.target.wants"
+    if unit in NATIVE_UNITS:
+        return "multi-user.target.wants"
+    return None
 
 
 UNIT_SEARCH = (UNIT_DIR, "/etc/systemd/system.control", "/run/systemd/system.control", "/run/systemd/transient",
@@ -1182,16 +1391,23 @@ class Helper:
         return (service["LoadState"] in ("loaded", "not-found") and service["ActiveState"] in ("inactive", "failed")
                 and service["SubState"] in ("dead", "failed") and service["Job"] in ("", "0") and service["ControlPID"] == "0")
 
-    def authenticate(self, request: dict) -> tuple[dict, dict, dict[str, bytes]]:
+    def authenticate(self, request: dict) -> tuple[dict, dict, ArchiveTree]:
         """Bind root-owned request/status and pinned archive BEFORE parsing its members."""
         expected = request["expected"]
         operation = OPERATIONS + "/" + expected["operationId"]
         self.fs.no_mounts([operation])
         original = self.fs.json(operation + "/request.json", private=True)
-        require(set(original) == EXPECTED | {"label", "browser", "coexistence", "fullControl"}
+        fields = EXPECTED | {"label", "browser", "coexistence", "fullControl"}
+        require(set(original) in (fields, fields | {"publisherPublicKey"})
                 and all(type(original.get(key)) is type(value) and original.get(key) == value for key, value in expected.items()),
                 "Original installation request does not match the saved plan.")
         require(all(type(original[key]) is bool for key in ("browser", "coexistence", "fullControl")), "Original choices are invalid.")
+        if "publisherPublicKey" in original:
+            key = original["publisherPublicKey"]
+            require(isinstance(key, str) and len(key) == 44, "Original publisher key is invalid.")
+            decoded = base64.b64decode(key, validate=True)
+            require(len(decoded) == 32 and base64.b64encode(decoded).decode() == key,
+                    "Original publisher key is invalid.")
         label = original["label"]
         require(isinstance(label, str) and 1 <= len(label) <= 80 and all(ord(c) >= 32 and ord(c) != 127 for c in label), "Original label is invalid.")
         receipt = self.fs.json(operation + "/status.json")
@@ -1200,34 +1416,12 @@ class Helper:
                 and type(receipt.get("completedSteps")) is int and 0 <= receipt["completedSteps"] <= 10
                 and type(receipt.get("totalSteps")) is int and receipt["totalSteps"] == 12, "Original progress is invalid.")
         require(receipt["state"] != "ready" or receipt["completedSteps"] == 10, "Original ready receipt is inconsistent.")
-        raw = self.fs.read(operation + "/release.tar.gz", MAX_ARCHIVE)
-        require(len(raw) == expected["size"] and hashlib.sha256(raw).hexdigest() == expected["sha256"], "Original archive does not match the saved plan.")
-        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as archive:
-            expanded = archive.read(MAX_EXPANDED + 1)
-        require(len(expanded) <= MAX_EXPANDED, "Archive expansion exceeds its budget.")
-        tree = {}
-        seen = set()
-        total = 0
-        with tarfile.open(fileobj=io.BytesIO(expanded), mode="r:") as archive:
-            for item in archive:
-                name = item.name.removeprefix("./").rstrip("/")
-                if name in ("", ".") and item.isdir():
-                    continue
-                require(bool(name) and not name.startswith("/") and all(part not in ("", ".", "..") for part in name.split("/"))
-                        and name not in seen and (item.isfile() or item.isdir()), "Archive has unsafe or duplicate members.")
-                seen.add(name)
-                total += item.size
-                require(0 <= item.size <= 32 * 1024 * 1024 and len(seen) <= 4096 and total <= 32 * 1024 * 1024, "Archive member budget exceeded.")
-                if item.isfile():
-                    source = archive.extractfile(item)
-                    if source is None:
-                        raise Refused("Archive member is unreadable.")
-                    with source:
-                        tree[name] = source.read(item.size + 1)
-        require("host-manifest.json" in tree, "Archive lacks native release identity.")
-        manifest = document(tree["host-manifest.json"])
-        require(manifest.get("id") == expected["releaseId"] and type(manifest.get("layoutVersion")) is int and manifest["layoutVersion"] == 1
-                and type(manifest.get("protocolVersion")) is int and manifest["protocolVersion"] == 2, "Archive layout or release identity is unsupported.")
+        with self.fs.open_file(operation + "/release.tar.gz", MAX_ARCHIVE) as source:
+            require(os.fstat(source.fileno()).st_size == expected["size"]
+                    and hashlib.file_digest(source, "sha256").hexdigest() == expected["sha256"],
+                    "Original archive does not match the saved plan.")
+            source.seek(0)
+            tree = archive_tree(source, expected["releaseId"])
         return original, receipt, tree
 
     def account_inventory(self) -> tuple[dict, dict, dict]:
@@ -1299,6 +1493,19 @@ class Helper:
                     elif path.startswith(ROOTS[2] + "/"):
                         allowed_groups |= {gids["outpost-workspaces"]} if "outpost-workspaces" in gids else set()
                         writable_group = True
+            update = ROOTS[2] + "/update"
+            if path in (update, update + "/status.json", update + "/history.log", update + "/history.log.1",
+                        UPDATER_RUN + "/control.sock"):
+                if "outpost-coord" in gids:
+                    allowed_groups.add(gids["outpost-coord"])
+            if beneath(path, update + "/incoming"):
+                if "outpost-coord" in uids:
+                    allowed_users.add(uids["outpost-coord"])
+                    allowed_groups.add(gids["outpost-coord"])
+            if path == UPDATER_RUN + "/control.sock":
+                if not (stat.S_ISSOCK(info.st_mode) and info.st_uid == root and stat.S_IMODE(info.st_mode) == 0o660):
+                    refuse_path("Updater control socket has unexpected type or permissions.", path, info)
+                writable_group = True
             generated_lock = path in uv_locks
             if generated_lock:
                 self.generated_uv_lock(path, info, uids.get("outpost-build"), gids.get("outpost-build"))
@@ -1308,11 +1515,11 @@ class Helper:
                 refuse_path("Native path has an unexpected special file.", path, info)
             if not generated_lock and not stat.S_ISLNK(info.st_mode) and (info.st_mode & 0o002 or (not writable_group and info.st_mode & 0o020)):
                 refuse_path("Native path is writable by unexpected identities.", path, info)
-            if path in ROOTS and not (stat.S_ISDIR(info.st_mode) and info.st_uid == root):
+            if path in (*ROOTS, UPDATER_RUN) and not (stat.S_ISDIR(info.st_mode) and info.st_uid == root):
                 refuse_path("Native root is not an owned directory.", path, info)
         return check
 
-    def browser_hotfix(self, original: dict, receipt: dict, tree: dict[str, bytes], users: dict) -> dict | None:
+    def browser_hotfix(self, original: dict, receipt: dict, tree: ArchiveTree, users: dict) -> dict | None:
         """Recognize only the recorded HOME hotfix; audit data never supplies an I/O path."""
         operation = OPERATIONS + "/" + original["operationId"]
         release = ROOTS[0] + "/releases/" + original["releaseId"]
@@ -1329,7 +1536,7 @@ class Helper:
                 and set(receipt) == {*IDENTITIES, "state", "completedSteps", "totalSteps", "stage", "startedAt", "updatedAt", "log", "error"},
                 "Browser hotfix is not bound to the recorded failed browser stage.")
         require("outpost-build" in users and HOTFIX_LAUNCHER in tree
-                and hashlib.sha256(tree[HOTFIX_LAUNCHER]).hexdigest() == HOTFIX_ORIGINAL_SHA256,
+                and isinstance(tree[HOTFIX_LAUNCHER], tuple) and tree[HOTFIX_LAUNCHER][1] == HOTFIX_ORIGINAL_SHA256,
                 "Browser hotfix original launcher is not the authenticated source.")
         build = users["outpost-build"]
         root, root_gid = self.fs.owner, os.fstat(self.fs.root_fd).st_gid
@@ -1366,7 +1573,8 @@ class Helper:
         archive = read(operation + "/release.tar.gz", MAX_ARCHIVE, root, root_gid, 0o644)
         require(len(archive) == original["size"] and hashlib.sha256(archive).hexdigest() == original["sha256"],
                 "Browser hotfix retained archive changed.")
-        require(read(operation + "/source/" + HOTFIX_LAUNCHER, 16384, root, root_gid, 0o644) == tree[HOTFIX_LAUNCHER],
+        original_source = read(operation + "/source/" + HOTFIX_LAUNCHER, 16384, root, root_gid, 0o644)
+        require((len(original_source), hashlib.sha256(original_source).hexdigest()) == tree[HOTFIX_LAUNCHER],
                 "Browser hotfix retained source differs from the authenticated archive.")
         launcher = read(release + "/" + HOTFIX_LAUNCHER, 16384, build["uid"], build["gid"], 0o644, trusted=False)
         require(hashlib.sha256(launcher).hexdigest() == HOTFIX_REPLACEMENT_SHA256, "Browser hotfix launcher is not the reviewed replacement.")
@@ -1374,7 +1582,7 @@ class Helper:
         for name, limit in HOTFIX_BACKUPS.items():
             data = read(audit + "/" + name, limit, root, root_gid, 0o600)
             if name == "launch.py":
-                require(data == tree[HOTFIX_LAUNCHER], "Browser hotfix original backup differs from the authenticated archive.")
+                require(data == original_source, "Browser hotfix original backup differs from the authenticated archive.")
                 uid, gid, mode = build["uid"], build["gid"], 0o644
             else:
                 uid, gid, mode = root, root_gid, 0o644 if name == "status.json" else 0o600
@@ -1402,35 +1610,74 @@ class Helper:
             require(stamp(self.fs.info(path, trusted=False)) == recorded[0], "Browser hotfix evidence changed during verification.")
         return evidence
 
-    def layout(self, original: dict, receipt: dict, tree: dict[str, bytes], users: dict, groups: dict) -> dict:
+    def layout(self, original: dict, receipt: dict, tree: ArchiveTree, users: dict, groups: dict) -> dict:
         """Authenticate legacy partial and completed layouts, including source provenance."""
-        release = ROOTS[0] + "/releases/" + original["releaseId"]
+        prefix, config, data = ROOTS
+        releases = prefix + "/releases"
+        release = releases + "/" + original["releaseId"]
+        metadata_path = config + "/installation.json"
+        metadata = self.fs.info(metadata_path)
+        installed = self.fs.json(metadata_path) if metadata is not None else None
+        active_id = original["releaseId"]
+        previous_id = None
+        if installed is not None:
+            fixed = {"schema": 1, "layoutVersion": 1, "environmentId": original["environmentId"], "apiPort": 4518,
+                     "operationId": original["operationId"], "fullControl": original["fullControl"]}
+            require(set(installed) in (set(fixed) | {"release"}, set(fixed) | {"release", "previousRelease"})
+                    and all(encoded(installed.get(key)) == encoded(value) for key, value in fixed.items()),
+                    "Completed installation identity does not match the original operation.")
+            active_id, previous_id = installed["release"], installed.get("previousRelease")
+            require(isinstance(active_id, str) and RELEASE_ID.fullmatch(active_id) is not None
+                    and ("previousRelease" not in installed or (isinstance(previous_id, str)
+                         and RELEASE_ID.fullmatch(previous_id) is not None and previous_id != active_id)),
+                    "Installed release identities are invalid.")
+        v2 = UPDATER_SOURCE in tree or (installed is not None and self.fs.info(prefix + "/runtimes") is not None)
+        if not v2:
+            require(active_id == original["releaseId"] and previous_id is None, "Another release occupies the native scope.")
+        paths = (*ROOTS, UPDATER_RUN) if v2 else ROOTS
         if receipt["completedSteps"] < 2:
-            require(not users and not groups and all(self.fs.info(root) is None for root in ROOTS)
+            require(not users and not groups and all(self.fs.info(root) is None for root in paths)
+                    and (not v2 or self.fs.info(UPDATER_CTL) is None)
                     and all(self.fs.info(UNIT_DIR + "/" + unit) is None for unit in UNITS),
                     "Native creation is not proven before the accounts stage completes; occupied scope requires manual recovery.")
-        self.fs.no_mounts(list(ROOTS))
-        allowed = {ROOTS[0]: {"releases", "current"}, ROOTS[1]: {"worker", "coordinator", "worker.env", "coordinator.env", "installation.json"},
-                   ROOTS[2]: {"worker", "coordinator", "workspaces"}}
+        self.fs.no_mounts([*paths, UPDATER_CTL] if v2 else list(paths))
+        allowed = {prefix: {"releases", "current"}, config: {"worker", "coordinator", "worker.env", "coordinator.env", "installation.json"},
+                   data: {"worker", "coordinator", "workspaces"}}
         if original["fullControl"]:
-            allowed[ROOTS[1]].add("host.env")
+            allowed[config].add("host.env")
+        if v2:
+            allowed[prefix].update(("runtimes", "previous"))
+            allowed[config].add("publisher.pub")
+            allowed[data].add("update")
+            allowed[UPDATER_RUN] = {"control.sock", "update.lock"}
         checker = self.owner_check(original, users, groups)
         inventories = {}
-        for root in ROOTS:
-            inventories[root] = self.fs.inventory(root, checker)
-            if self.fs.info(root) is not None:
+        for root in paths:
+            inventories[root] = self.fs.inventory(root, checker) if self.fs.info(root) is not None else [[root, None]]
+            if inventories[root][0][1] is not None:
                 require(set(self.fs.names(root)) <= allowed[root], "Unexpected native root entries; ownership is ambiguous.")
-        if self.fs.info(ROOTS[0] + "/releases") is not None:
-            require(set(self.fs.names(ROOTS[0] + "/releases")) <= {original["releaseId"]}, "Another release occupies the native scope.")
-        current = self.fs.info(ROOTS[0] + "/current")
-        if current is not None:
-            require(stat.S_ISLNK(current.st_mode) and self.fs.link(ROOTS[0] + "/current") == release, "Native current release does not match.")
-        metadata = self.fs.info(ROOTS[1] + "/installation.json")
-        if metadata is not None:
-            installed = self.fs.json(ROOTS[1] + "/installation.json")
-            require(encoded(installed) == encoded({"schema": 1, "layoutVersion": 1, "environmentId": original["environmentId"], "release": original["releaseId"],
-                                                   "apiPort": 4518, "operationId": original["operationId"], "fullControl": original["fullControl"]}),
-                    "Completed installation identity does not match the original operation.")
+        retained = self.fs.names(releases) if self.fs.info(releases) is not None else []
+        if not v2 or installed is None:
+            require(set(retained) <= {original["releaseId"]}, "Another release occupies the native scope.")
+        if installed is not None:
+            require(active_id in retained and (previous_id is None or previous_id in retained), "Installed release is absent.")
+        active = releases + "/" + active_id
+        for name, selected in (("current", active_id), ("previous", previous_id)):
+            pointer = prefix + "/" + name
+            info = self.fs.info(pointer)
+            if info is not None:
+                require(selected is not None and stat.S_ISLNK(info.st_mode)
+                        and self.fs.link(pointer) in (releases + "/" + selected, "releases/" + selected),
+                        "Native release pointer does not match its reviewed installation.")
+            elif v2 and installed is not None and selected is not None:
+                raise Refused("Reviewed native release pointer is missing.")
+        ctl = None
+        unit_layout = {}
+        if v2:
+            ctl = self.v2_layout(original, retained, inventories, sealed=installed is not None)
+            shared_node = self.fs.info(prefix + "/runtimes/node") is not None
+            compiled = self.fs.info(active + "/server/main.js", trusted=False) is not None if active_id in retained else "server/main.js" in tree
+            unit_layout = {"v2": True, "compiled": compiled, "shared_node": shared_node}
         hotfix = self.browser_hotfix(original, receipt, tree, users)
         warnings = []
         uv_locks = {release + "/" + name for name in UV_LOCKS}
@@ -1445,39 +1692,120 @@ class Helper:
                 if info is None:
                     require(receipt["completedSteps"] <= 1, "Installed source is missing; ownership is ambiguous.")
                     continue
+                if isinstance(content, str):
+                    require(stat.S_ISLNK(info.st_mode) and self.fs.link(path, trusted=False) == content
+                            and stamp(info) == stamp(self.fs.info(path, trusted=False)),
+                            "Installed symbolic link differs from the authenticated archive.")
+                    continue
+                length, expected_digest = content
                 recorded_hotfix = hotfix is not None and name == HOTFIX_LAUNCHER
-                current = self.fs.read(path, 16384 if recorded_hotfix else len(content), trusted=False)
-                if hotfix is not None and recorded_hotfix:
-                    require(hashlib.sha256(current).hexdigest() == HOTFIX_REPLACEMENT_SHA256
+                with self.fs.open_file(path, 16384 if recorded_hotfix else length, trusted=False) as source:
+                    current_digest = hashlib.file_digest(source, "sha256").hexdigest()
+                    size = os.fstat(source.fileno()).st_size
+                if recorded_hotfix:
+                    require(current_digest == HOTFIX_REPLACEMENT_SHA256
                             and stamp(self.fs.info(path, trusted=False)) == hotfix[path][0],
                             "Recorded browser hotfix launcher changed during source verification.")
-                elif current != content:
+                elif size != length or current_digest != expected_digest:
                     refuse_path("Installed source differs from the authenticated archive.", path, info,
-                                (hashlib.sha256(content).hexdigest(), hashlib.sha256(current).hexdigest()))
+                                (expected_digest, current_digest))
         else:
-            require(receipt["completedSteps"] <= 1 or not any(self.fs.info(root) for root in ROOTS), "Expected native release is absent.")
-        return {"trees": inventories, "completedMetadata": metadata is not None, "browserHotfix": hotfix, "warnings": warnings}
+            require(v2 and installed is not None and active_id != original["releaseId"] or
+                    receipt["completedSteps"] <= 1 or not any(self.fs.info(root) for root in ROOTS),
+                    "Expected native release is absent.")
+        return {"trees": inventories, "completedMetadata": installed is not None, "browserHotfix": hotfix,
+                "warnings": warnings, "ctl": ctl, "unitLayout": unit_layout, "installation": installed}
 
-    def units(self, original: dict) -> dict:
+    def v2_layout(self, original: dict, retained: list[str], inventories: dict, *, sealed: bool) -> list[int] | None:
+        """Bind updater paths to the existing installation and restrict shared runtime names."""
+        prefix, config, data = ROOTS
+        releases, runtimes = prefix + "/releases", prefix + "/runtimes"
+        candidates = []
+        for name in retained:
+            require(RELEASE_ID.fullmatch(name) is not None, "Unexpected entry in native releases.")
+            path = releases + "/" + name
+            trusted = sealed or name != original["releaseId"]
+            info = self.fs.info(path, trusted=trusted)
+            require(info is not None and stat.S_ISDIR(info.st_mode), "Retained native release is not a protected directory.")
+            if trusted:
+                self.fs.protected(info, True)
+            manifest = document(self.fs.read(path + "/host-manifest.json", trusted=trusted))
+            require(manifest.get("id") == name and type(manifest.get("layoutVersion")) is int and manifest["layoutVersion"] == 1
+                    and type(manifest.get("protocolVersion")) is int and manifest["protocolVersion"] == 2,
+                    "Retained release manifest does not match its directory.")
+            control = path + "/" + UPDATER_SOURCE
+            if self.fs.info(control, trusted=trusted) is not None:
+                candidates.append(self.fs.read(control, 1024 * 1024, trusted=trusted))
+        if self.fs.info(runtimes) is not None:
+            for name in self.fs.names(runtimes):
+                path = runtimes + "/" + name
+                info = self.fs.info(path)
+                require(info is not None, "Shared runtime changed during review.")
+                if name in ("node", "browser-venv") and stat.S_ISLNK(info.st_mode):
+                    target = self.fs.link(path)
+                    resolved = posixpath.normpath(posixpath.join(runtimes, target))
+                    leaf = posixpath.basename(resolved)
+                    pattern = RUNTIME_NODE if name == "node" else RUNTIME_VENV
+                    require(posixpath.dirname(resolved) == runtimes and pattern.fullmatch(leaf) is not None,
+                            "Shared runtime pointer escapes its managed scope.")
+                    destination = self.fs.info(resolved)
+                    require(destination is not None and stat.S_ISDIR(destination.st_mode), "Shared runtime target is missing.")
+                else:
+                    require(stat.S_ISDIR(info.st_mode) and (name in ("bin", "python", "node", "browser-venv")
+                            or RUNTIME_NODE.fullmatch(name) is not None or RUNTIME_VENV.fullmatch(name) is not None),
+                            "Unexpected entry in shared runtimes.")
+        key = config + "/publisher.pub"
+        if self.fs.info(key) is not None:
+            raw = self.fs.read(key, 128).strip()
+            decoded = base64.b64decode(raw, validate=True)
+            require(len(decoded) == 32 and base64.b64encode(decoded) == raw,
+                    "Installed publisher key is invalid.")
+            require("publisherPublicKey" not in original or raw.decode("ascii") == original["publisherPublicKey"],
+                    "Installed publisher key changed since installation.")
+        update = data + "/update"
+        if self.fs.info(update) is not None:
+            require(set(self.fs.names(update)) <= {"incoming", "status.json", "history.log", "history.log.1"},
+                    "Unexpected updater state requires manual recovery.")
+        lock = UPDATER_RUN + "/update.lock"
+        if self.fs.info(lock) is not None:
+            with self.fs.update_lock(create=False):
+                pass
+        control = self.fs.info(UPDATER_CTL)
+        if control is None:
+            require(inventories[UPDATER_RUN][0][1] is None, "Updater runtime has no identified controller.")
+            return None
+        require(stat.S_IMODE(control.st_mode) == 0o755 and self.fs.read(UPDATER_CTL, 1024 * 1024) in candidates,
+                "Updater controller is not from a retained native release.")
+        return stamp(control)
+
+    def units(self, original: dict, **layout: bool) -> dict:
         """Bound each independent service safety pass, including pre-stop rechecks."""
         with self.fs.phase("unit-configuration"):
-            return self._units(original)
+            return self._units(original, **layout)
 
-    def _units(self, original: dict) -> dict:
+    def _units(self, original: dict, *, v2: bool = False, compiled: bool = False, shared_node: bool = True) -> dict:
         """Reject overrides/aliases and require exact owned files plus safe loaded state."""
-        expected = unit_texts(original["releaseId"], original["fullControl"])
+        expected = (v2_unit_texts(original["fullControl"], original["browser"], compiled, shared_node)
+                    if v2 else unit_texts(original["releaseId"], original["fullControl"]))
+        alternatives = {}
+        if v2 and NATIVE_UNITS[2] in expected:
+            host = expected[NATIVE_UNITS[2]]
+            alternatives[NATIVE_UNITS[2]] = host.replace(b"StartLimitIntervalSec=120\nStartLimitBurst=5\n", b"", 1)
         found, links, states = {}, {}, {}
         for directory in UNIT_SEARCH:
             if self.fs.info(directory) is None:
                 continue
-            for override in ("service.d", "outpost-.service.d", "outpost-native-.service.d", *(unit + ".d" for unit in UNITS)):
+            overrides = ("service.d", "outpost-.service.d", "outpost-native-.service.d")
+            if v2:
+                overrides += ("socket.d", "outpost-.socket.d", "outpost-updater@.service.d")
+            for override in (*overrides, *(unit + ".d" for unit in UNITS)):
                 require(self.fs.info(directory + "/" + override) is None, "Native service overrides require manual recovery.")
             for unit in UNITS:
                 path = directory + "/" + unit
                 info = self.fs.info(path)
                 if info is not None:
                     self.fs.no_mounts([path])
-                    require(directory == UNIT_DIR and unit in expected and self.fs.read(path) == expected[unit], "Service unit is not the original owned declaration.")
+                    require(directory == UNIT_DIR and unit in expected and self.fs.read(path) in (expected[unit], alternatives.get(unit)), "Service unit is not the original owned declaration.")
                     found[unit] = stamp(info)
             # Aliases/extra enablement links could reactivate the service later.
             for name in self.fs.names(directory):
@@ -1493,11 +1821,16 @@ class Helper:
                         if entry is None:
                             continue
                         self.fs.no_mounts([link])
-                        require(directory == UNIT_DIR and name == "multi-user.target.wants" and unit in found
+                        require(directory == UNIT_DIR and name == enablement_directory(unit) and unit in found
                                 and stat.S_ISLNK(entry.st_mode) and entry.st_uid == self.fs.owner
                                 and self.fs.link(link) == UNIT_DIR + "/" + unit, "Native service enablement is not owned.")
                         links[link] = stamp(entry)
+        if v2:
+            require(not any(name.startswith("outpost-updater@") for name in self.loaded_instances()),
+                    "An updater socket handler is still loaded; review after it exits.")
         for unit in UNITS:
+            if unit == UPDATER_TEMPLATE or (not v2 and unit not in NATIVE_UNITS):
+                continue
             value = self.service(unit)
             if unit not in found:
                 require(value["LoadState"] == "not-found" and self.inactive(value), "A non-owned native unit is loaded.")
@@ -1506,6 +1839,8 @@ class Helper:
                         and not any(value[key] for key in ("SourcePath", "DropInPaths", "ExecStop", "ExecStopPost", "OnFailure", "OnSuccess"))
                         and value["Job"] in ("", "0") and value["ControlPID"] == "0" and value["NeedDaemonReload"] == "no", "Loaded service has unsafe hooks, overrides or pending changes.")
                 require(value["ActiveState"] in ("active", "inactive", "failed"), "Native service is transitioning; review again.")
+            if unit in UPDATER_JOBS:
+                require(self.inactive(value), "An updater job is still active; review after it exits.")
             states[unit] = value
         for value in states.values():
             require(all(set(value[prop].split()) <= set(found) for prop in STOP_DEPENDENCIES),
@@ -1637,7 +1972,7 @@ class Helper:
                 else:
                     require(row[2] == str(account["gid"]) and sorted(filter(None, row[3].split(","))) == sorted(account["members"]),
                             "Local group and NSS identity disagree.")
-        tokens = [*USERS, *GROUPS, *ROOTS, *UNITS]
+        tokens = [*USERS, *GROUPS, *ROOTS, *UNITS, UPDATER_CTL, UPDATER_RUN]
         numbers = {str(row["uid"]) for row in users.values()} | {str(row["gid"]) for row in groups.values()}
         setup_unit = "outpost-setup-" + original["operationId"] + ".service"
 
@@ -1926,7 +2261,10 @@ class Helper:
                     if info.st_size > MAX_METADATA:
                         refuse_path("Linked unit declaration exceeds its size budget.", current, info)
                     if current in {UNIT_DIR + "/" + unit for unit in UNITS}:
-                        if origin != UNIT_DIR + "/multi-user.target.wants/" + name or chain != {origin: current}:
+                        target_unit = posixpath.basename(current)
+                        enablement = enablement_directory(target_unit)
+                        if (enablement is None or origin != f"{UNIT_DIR}/{enablement}/{target_unit}"
+                                or chain != {origin: current}):
                             refuse_path("Native service has an unexpected alias.", current, info)
                         # Only the exact enablement already authenticated by units() is exempt from the foreign-use scan.
                         remember(current, info, {"inode": stamp(info)})
@@ -2107,7 +2445,9 @@ class Helper:
                               + ["group:" + name for name in GROUPS if name in groups])
         layout = self.layout(original, receipt, tree, users, groups)
         public["warnings"] = [*WARNINGS, *layout["warnings"]]
-        unit_state = self.units(original)
+        unit_state = self.units(original, **layout["unitLayout"])
+        require(not any(unit in unit_state["files"] for unit in (*UPDATER_JOBS, UPDATER_TEMPLATE, UPDATER_SOCKET))
+                or layout["ctl"] is not None, "Updater units have no identified controller.")
         public["services"] = [unit for unit in UNITS if unit in unit_state["files"]]
         setup = self.service("outpost-setup-" + original["operationId"] + ".service")
         require(self.inactive(setup), "Original installer is active or unconfirmed; stop it and review again.")
@@ -2124,7 +2464,7 @@ class Helper:
             reserve = RECOVERY_RECEIPT_NODE_RESERVE - int(self.fs.info(RESETS) is not None)
             if self.fs.info(RESETS + "/" + request["resetId"]) is not None:
                 reserve -= 3  # Verified reset directory, recovery.json and status.json.
-        self.fs.outside_ownership(uids, gids, [*ROOTS, operation + "/build-home"], reserve_nodes=reserve)
+        self.fs.outside_ownership(uids, gids, [*layout["trees"], operation + "/build-home"], reserve_nodes=reserve)
         # userdel may otherwise invoke administrator-configured hooks.
         for path in ("/etc/shadow-maint/userdel-pre.d", "/etc/shadow-maint/userdel-post.d", "/etc/shadow-maint/userdel.d"):
             if self.fs.info(path) is not None:
@@ -2136,13 +2476,13 @@ class Helper:
         snapshot = {"expected": request["expected"], "resetId": request["resetId"], "request": original,
                     "receipt": receipt, "layout": layout, "units": unit_state, "accounts": account_state,
                     "setup": setup, "history": history, "configuration": configuration, "mounts": sorted(self.fs.mounts())}
-        public = {**self.base(request), "snapshotDigest": digest(snapshot), "paths": list(ROOTS),
+        public = {**self.base(request), "snapshotDigest": digest(snapshot), "paths": [*layout["trees"], *([UPDATER_CTL] if layout["ctl"] else [])],
                   "services": [unit for unit in UNITS if unit in unit_state["files"]],
                   "accounts": ["user:" + name for name in USERS if name in users] + ["group:" + name for name in GROUPS if name in groups],
                   "preserved": PRESERVED, "warnings": public["warnings"], "blockers": [], "canReset": True,
                   **{key: receipt[key] for key in ("state", "completedSteps", "totalSteps")}}
         return public, {"original": original, "users": users, "groups": groups, "units": unit_state,
-                        "configuration": configuration, "trees": layout["trees"]}
+                        "configuration": configuration, "layout": layout, "trees": layout["trees"]}
 
     def blocked_review(self, request: dict) -> dict:
         """Keep blocked ordinary/recovery reviews identical, with no usable token."""
@@ -2269,14 +2609,32 @@ class Helper:
                     return self.result(request, previous["state"], previous["message"])
                 review, details = self.inspect(request)
                 require(review["snapshotDigest"] == request["snapshotDigest"], "Review snapshot changed; obtain a new review before applying.")
-                self.fs.mkdir(RESETS, 0o711, existing=True)
-                self.fs.mkdir(RESETS + "/" + request["resetId"], 0o711)
                 return self.cleanup(request, review, details)
         except SAFE_ERRORS as error:
             return self.result(request, "failed", public_error(error))
 
     def cleanup(self, request: dict, review: dict, details: dict) -> dict:
+        """Exclude release switching while stopping and removing the reviewed installation."""
+        if details["layout"]["unitLayout"]:
+            with self.fs.update_lock(create=True):
+                return self._cleanup(request, review, details)
+        return self._cleanup(request, review, details)
+
+    def _cleanup(self, request: dict, review: dict, details: dict) -> dict:
         """The sole deletion engine; publish intent durably before every native effect."""
+        if details["layout"]["unitLayout"]:
+            snapshot = details["trees"][ROOTS[0]]
+            release_root = ROOTS[0] + "/releases"
+            if snapshot[0][1] is not None:
+                require(stamp(self.fs.info(ROOTS[0])) == snapshot[0][1], "Native releases changed before cleanup.")
+            release_dir = next((row for row in snapshot if row[0] == release_root), None)
+            if release_dir is not None:
+                require(stamp(self.fs.info(release_root)) == release_dir[1], "Native releases changed before cleanup.")
+            require(self.units(details["original"], **details["layout"]["unitLayout"]) == details["units"],
+                    "Updater services changed before cleanup.")
+        if request["mode"] == "apply":
+            self.fs.mkdir(RESETS, 0o711, existing=True)
+            self.fs.mkdir(RESETS + "/" + request["resetId"], 0o711)
         try:
             audit_path = RESETS + "/" + request["resetId"] + "/audit.json"
             audit = {**self.base(request), "expected": request["expected"], "snapshotDigest": request["snapshotDigest"],
@@ -2293,12 +2651,14 @@ class Helper:
 
             original, users, groups = details["original"], details["users"], details["groups"]
             unit_state = details["units"]
+            layout = details["layout"]
+            updater_paths = layout["unitLayout"]
             # Exact disk AND loaded declarations were verified, including empty stop hooks.
             # Recheck immediately before stop, never execute an installed helper.
-            require(self.units(original) == unit_state, "Service snapshot changed before cleanup.")
+            require(self.units(original, **updater_paths) == unit_state, "Service snapshot changed before cleanup.")
             for unit in reversed(UNITS):
-                if unit in unit_state["files"]:
-                    current = self.units(original)
+                if unit in unit_state["files"] and unit != UPDATER_TEMPLATE:
+                    current = self.units(original, **updater_paths)
                     require(current["files"] == unit_state["files"] and current["links"] == unit_state["links"],
                             "Service ownership changed before stop.")
                     step("stop:" + unit, lambda unit=unit: self.runner.run(["/usr/bin/systemctl", "stop", "--", unit], 45))
@@ -2318,6 +2678,21 @@ class Helper:
             if unit_state["files"]:
                 step("daemon-reload", lambda: self.runner.run(["/usr/bin/systemctl", "daemon-reload"]))
             checker = self.owner_check(original, users, groups)
+            if updater_paths:
+                require(not any(name.startswith("outpost-updater@") for name in self.loaded_instances()),
+                        "An updater socket handler is still loaded.")
+                if layout["ctl"] is not None:
+                    info = self.fs.info(UPDATER_CTL)
+                    require(stamp(info) == layout["ctl"], "Updater controller changed during cleanup.")
+                    step("unlink:" + UPDATER_CTL, lambda: self.fs.unlink(UPDATER_CTL, info))
+                run_info = self.fs.info(UPDATER_RUN)
+                run_reviewed = details["trees"][UPDATER_RUN][0][1]
+                if run_info is not None:
+                    # Stopping the socket and acquiring its lock can change the directory timestamps.
+                    require(run_reviewed is not None and stamp(run_info)[:5] == run_reviewed[:5]
+                            and set(self.fs.names(UPDATER_RUN)) <= {"control.sock", "update.lock"},
+                            "Updater runtime changed during cleanup.")
+                    step("remove:" + UPDATER_RUN, lambda: self.fs.remove_tree(UPDATER_RUN, checker, stamp(run_info)))
             for path in ROOTS:
                 root_metadata = details["trees"][path][0][1]
                 if root_metadata is None:
@@ -2345,7 +2720,13 @@ class Helper:
             require(not any(row["name"] in USERS for row in final_users) and not any(row["name"] in GROUPS for row in final_groups),
                     "Account removal is unconfirmed.")
             require(all(self.fs.info(path) is None for path in ROOTS), "Native path removal is unconfirmed.")
-            for unit in UNITS:
+            if updater_paths:
+                require(self.fs.info(UPDATER_RUN) is None and self.fs.info(UPDATER_CTL) is None,
+                        "Updater path removal is unconfirmed.")
+            for unit in (UNITS if updater_paths else NATIVE_UNITS):
+                if unit == UPDATER_TEMPLATE:
+                    require(self.fs.info(UNIT_DIR + "/" + unit) is None, "Updater template removal is unconfirmed.")
+                    continue
                 state = self.service(unit)
                 require(self.fs.info(UNIT_DIR + "/" + unit) is None and state["LoadState"] == "not-found" and self.inactive(state),
                         "Service removal is unconfirmed.")
@@ -2353,7 +2734,13 @@ class Helper:
             self.fs.atomic(audit_path, encoded(audit))
             self.publish(request, "complete")
             return self.result(request, "complete", RECEIPT_MESSAGES["complete"])
-        except SAFE_ERRORS:
+        except SAFE_ERRORS as error:
+            try:
+                audit["state"] = "failed"
+                audit["failure"] = public_error(error)
+                self.fs.atomic(audit_path, encoded(audit))
+            except SAFE_ERRORS:
+                pass  # Publishing the durable hold is still attempted if recording details fails.
             try:
                 self.publish(request, "failed")
             except SAFE_ERRORS:

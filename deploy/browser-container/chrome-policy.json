@@ -1,0 +1,5 @@
+{
+  "URLBlocklist": ["file://*", "chrome://*", "devtools://*", "javascript:*"],
+  "DeveloperToolsAvailability": 2,
+  "PasswordManagerEnabled": false
+}

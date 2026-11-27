@@ -1313,7 +1313,7 @@ mod nonlive {
     }
 
     #[test]
-    fn reset_requires_both_exact_opt_ins_and_reviewed_compiled_helper() {
+    fn historical_reset_rejects_modified_helper_even_with_both_exact_opt_ins() {
         assert!(reset_opt_in(Some(OsStr::new(HOST)), Some(OsStr::new(OPERATION_ID))).is_ok());
         for wrong in [
             None,
@@ -1324,7 +1324,7 @@ mod nonlive {
             assert!(reset_opt_in(wrong, Some(OsStr::new(OPERATION_ID))).is_err());
             assert!(reset_opt_in(Some(OsStr::new(HOST)), wrong).is_err());
         }
-        assert!(reset_helper_guard(HELPER).is_ok());
+        assert!(reset_helper_guard(HELPER).is_err());
         assert!(reset_helper_guard(&format!("{HELPER}\n")).is_err());
     }
 

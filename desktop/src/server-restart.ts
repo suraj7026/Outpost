@@ -74,7 +74,11 @@ export const restartBinding = (entry: Entry) => JSON.stringify([
 export const restartReviewBinding = (entry: Entry) => JSON.stringify([restartBinding(entry), entry.plan, entry.installation, entry.inspection]);
 
 const nativeRoots = ['/opt/outpost-native', '/etc/outpost-native', '/var/lib/outpost-native'];
-const nativeServices = ['outpost-native-worker.service', 'outpost-native-coordinator.service', 'outpost-native-host.service'];
+const nativePaths = [...nativeRoots, '/run/outpost-updater', '/usr/local/bin/outpost-ctl'];
+const nativeServices = [
+  'outpost-native-worker.service', 'outpost-native-coordinator.service', 'outpost-native-host.service',
+  'outpost-update.service', 'outpost-rollback.service', 'outpost-updater@.service', 'outpost-updater.socket',
+];
 const nativeAccounts = ['user:outpost-coord', 'user:outpost-pi', 'user:outpost-build', 'group:outpost-coord', 'group:outpost-pi', 'group:outpost-build', 'group:outpost-workspaces'];
 const fixedSubset = (values: string[], allowed: string[]) => values.every(value => allowed.includes(value)) && new Set(values).size === values.length;
 const inactive = new Set(['failed', 'cancelled', 'interrupted', 'ready', 'complete', 'inactive']);
@@ -92,8 +96,8 @@ export function validateRestartReview(entry: Entry, source: RestartCandidate, re
     || ![review.paths, review.services, review.accounts, review.preserved, review.warnings, review.blockers]
       .every(values => Array.isArray(values) && values.every(value => typeof value === 'string')))
     throw new Error('The restart review does not match the selected operation and verified host. Nothing was removed.');
-  if (typeof review.canReset !== 'boolean' || typeof review.state !== 'string' || review.paths.length !== nativeRoots.length
-    || !fixedSubset(review.paths, nativeRoots) || !fixedSubset(review.services, nativeServices) || !fixedSubset(review.accounts, nativeAccounts))
+  if (typeof review.canReset !== 'boolean' || typeof review.state !== 'string' || nativeRoots.some(path => !review.paths.includes(path))
+    || !fixedSubset(review.paths, nativePaths) || !fixedSubset(review.services, nativeServices) || !fixedSubset(review.accounts, nativeAccounts))
     throw new Error('The restart review is outside the fixed native removal scope. Nothing was removed.');
   if (source.id === entry.id && entry.plan && review.releaseId !== entry.plan.releaseId)
     throw new Error('The reviewed release changed. Nothing was removed.');

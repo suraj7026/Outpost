@@ -30,9 +30,8 @@ SOURCES = (
     "desktop/src-tauri/src/test_setup_restart_bootstrap.py",
     "desktop/src-tauri/src/server_restart.rs",
     "deploy/environment/host_install.py",
-    "scripts/repair-outpost2-browser.py",
+    "desktop/src-tauri/src/test_setup_restart_fixtures.py",
     "scripts/fixtures/outpost2-original-release.tar.gz",
-    "server/browser-engine/launch.py",
 )
 MARKER = "outpost-disposable-linux-reset-qualification-v1"
 DOCKERFILE = f"""FROM {BASE_IMAGE}

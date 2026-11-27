@@ -68,6 +68,7 @@ def module(name: str, path: Path) -> ModuleType:
 
 
 helper = module("qualified_setup_restart", SOURCE / "setup_restart_helper.py")
+historical = module("qualified_reset_fixtures", SOURCE / "test_setup_restart_fixtures.py")
 
 
 def run(argv: list[str], *, data: bytes | None = None, seconds: int = 30,
@@ -306,13 +307,13 @@ class LinuxResetTests(unittest.TestCase):
         for name, content in helper.unit_texts(self.expected["releaseId"], True).items():
             write(Path(helper.UNIT_DIR) / name, content)
         run(["/usr/bin/systemctl", "daemon-reload"])
-        run(["/usr/bin/systemctl", "enable", "--", *helper.UNITS])
+        run(["/usr/bin/systemctl", "enable", "--", *helper.NATIVE_UNITS])
         if active:
             write(self.release / "node/bin/node", b"#!/bin/sh\nexec /usr/bin/sleep 240\n", 0o755)
             for name in ("worker", "coordinator", "host"):
                 write(Path(helper.ROOTS[1]) / (name + ".env"), b"", 0o600)
-            run(["/usr/bin/systemctl", "start", "--", *helper.UNITS])
-            for unit in helper.UNITS:
+            run(["/usr/bin/systemctl", "start", "--", *helper.NATIVE_UNITS])
+            for unit in helper.NATIVE_UNITS:
                 self.assertEqual(property_value(unit, "ActiveState"), "active")
         self.preserved = snapshot([*self.sentinels, *self.evidence_paths])
 
@@ -335,6 +336,54 @@ class LinuxResetTests(unittest.TestCase):
         """Use exactly the private native recovery wire contract, with no path overrides."""
         return {**self.request, "mode": "recover_apply", "snapshotDigest": review["snapshotDigest"],
                 "recoveryToken": review["recoveryToken"]}
+
+    def test_v2_updater_socket_and_shared_layout_reset(self) -> None:
+        """Exercise a real systemd socket, compiled release layout and updater lock."""
+        ctl = b"#!/usr/bin/env node\n// No command should run during reset.\n"
+        self.source.update({helper.UPDATER_SOURCE: ctl, "server/main.js": b"", "server/pi-worker/main.js": b""})
+        for name, data in self.source.items():
+            write(self.release / name, data)
+            write(self.operation / "source" / name, data)
+        for path in (self.release, *self.release.rglob("*")):
+            os.chown(path, 0, 0)  # Match the current installer's configuration-stage seal.
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w:gz") as archive:
+            for name, data in self.source.items():
+                item = tarfile.TarInfo(name)
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+        raw = packed.getvalue()
+        self.expected.update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        self.original.update(self.expected, publisherPublicKey=base64.b64encode(b"p" * 32).decode(), fullControl=False)
+        self.progress.update(state="ready", completedSteps=10)
+        write(self.operation / "release.tar.gz", raw)
+        write(self.operation / "request.json", helper.encoded(self.original), 0o600)
+        write(self.operation / "status.json", helper.encoded(self.progress))
+        prefix, config, data = map(Path, helper.ROOTS)
+        (prefix / "current").symlink_to(self.release)
+        (prefix / "runtimes/node").mkdir(parents=True)
+        write(prefix / "runtimes/node/bin/node", b"#!/bin/sh\nexit 99\n", 0o755)
+        write(config / "publisher.pub", (self.original["publisherPublicKey"] + "\n").encode())
+        write(config / "installation.json", helper.encoded({"schema": 1, "layoutVersion": 1,
+              "environmentId": self.expected["environmentId"], "release": self.expected["releaseId"], "apiPort": 4518,
+              "operationId": self.expected["operationId"], "fullControl": False}))
+        (data / "update/incoming").mkdir(parents=True)
+        write(helper.UPDATER_CTL, ctl, 0o755)
+        for name, content in helper.v2_unit_texts(False, self.original["browser"], compiled=True).items():
+            write(Path(helper.UNIT_DIR) / name, content)
+        run(["/usr/bin/systemctl", "daemon-reload"])
+        run(["/usr/bin/systemctl", "enable", "--now", helper.UPDATER_SOCKET])
+        self.assertEqual(property_value(helper.UPDATER_SOCKET, "SubState"), "listening")
+        self.evidence_paths = [path for path in self.operation.rglob("*") if path.is_file()]
+        self.preserved = snapshot([*self.sentinels, *self.evidence_paths])
+        review = self.allowed()
+        self.assertEqual(review["paths"], [*helper.ROOTS, helper.UPDATER_RUN, helper.UPDATER_CTL])
+        self.assertIn(helper.UPDATER_SOCKET, review["services"])
+        audit = self.assert_complete(self.apply(review))
+        first_stop = next(step["step"] for step in audit["steps"] if step["step"].startswith("stop:"))
+        self.assertEqual(first_stop, "stop:" + helper.UPDATER_SOCKET)
+        self.assertFalse(Path(helper.UPDATER_RUN).exists())
+        self.assertFalse(Path(helper.UPDATER_CTL).exists())
 
     def test_real_cpu_weight_atomic_rewrites_preserved_through_reset(self) -> None:
         """Real property-file replacement changes inodes, never scope, values or native safety checks."""
@@ -665,11 +714,11 @@ class LinuxResetTests(unittest.TestCase):
         self.services()
         self.assertIn(helper.UNITS[1], property_value(helper.UNITS[0], "RequiredBy").split())
         review = self.allowed()
-        self.assertEqual(review["services"], list(helper.UNITS))
+        self.assertEqual(review["services"], list(helper.NATIVE_UNITS))
         audit = self.assert_complete(self.apply(review))
         self.assertEqual([item["step"] for item in audit["steps"] if item["step"].startswith("stop:")],
-                         ["stop:" + unit for unit in reversed(helper.UNITS)])
-        for unit in helper.UNITS:
+                         ["stop:" + unit for unit in reversed(helper.NATIVE_UNITS)])
+        for unit in helper.NATIVE_UNITS:
             self.assertEqual(property_value(unit, "LoadState"), "not-found")
 
     def test_active_owned_units_reset(self) -> None:
@@ -1063,7 +1112,7 @@ class LinuxResetTests(unittest.TestCase):
                 self.assertEqual(property_value(foreign.name, "ActiveState"), "inactive")
                 self.assertEqual(property_value(helper.UNITS[0], "ActiveState"), "inactive")
                 if directive != "Requisite":
-                    run(["/usr/bin/systemctl", "start", "--", *helper.UNITS])
+                    run(["/usr/bin/systemctl", "start", "--", *helper.NATIVE_UNITS])
 
     def test_component_cooperative_stop(self) -> None:
         """Production stop CLI writes cancel and a real transient process exits without systemctl stop."""
@@ -1337,13 +1386,11 @@ class LinuxResetTests(unittest.TestCase):
 
     def recorded_browser_hotfix(self) -> None:
         """Use the authentic original archive and pinned replacement, with real ownership and fresh fixture identities."""
-        parsed = ast.parse((REPOSITORY / "scripts/repair-outpost2-browser.py").read_text())
-        literals = {node.targets[0].id: node.value for node in parsed.body
-                    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
-        pins = {name: ast.literal_eval(literals[name]) for name in
-                ("ORIGINAL_SHA256", "REPLACEMENT_SHA256", "ARCHIVE_SHA256", "ARCHIVE_SIZE", "RELEASE_ID", "PROVENANCE", "BACKUPS")}
+        pins = {name: getattr(historical, name) for name in
+                ("ORIGINAL_SHA256", "REPLACEMENT_SHA256", "ARCHIVE_SHA256", "ARCHIVE_SIZE", "RELEASE_ID")}
+        pins.update(PROVENANCE=helper.HOTFIX_PROVENANCE, BACKUPS=helper.HOTFIX_BACKUPS)
         archive_bytes = (REPOSITORY / "scripts/fixtures/outpost2-original-release.tar.gz").read_bytes()
-        replacement = (REPOSITORY / "server/browser-engine/launch.py").read_bytes()
+        _, replacement = historical.historical_launchers(REPOSITORY)
         self.assertEqual(len(archive_bytes), pins["ARCHIVE_SIZE"])
         self.assertEqual(hashlib.sha256(archive_bytes).hexdigest(), pins["ARCHIVE_SHA256"])
         self.assertEqual(hashlib.sha256(replacement).hexdigest(), pins["REPLACEMENT_SHA256"])
@@ -1430,7 +1477,7 @@ class LinuxResetTests(unittest.TestCase):
               "archiveSize": len(archive_bytes), "originalSha256": pins["ORIGINAL_SHA256"],
               "replacementSha256": pins["REPLACEMENT_SHA256"], "sourceFiles": len(source),
               "buildUid": build.pw_uid, "buildGid": build.pw_gid,
-              "auditFormat": "repair-outpost2-browser.py; fresh disposable operation identity; no script execution"}), flush=True)
+              "auditFormat": "Pinned historical payload; fresh disposable operation identity; no script execution"}), flush=True)
 
     def test_recorded_browser_hotfix_real_payload_reset(self) -> None:
         """Complete reset of real pinned archive plus recorded hotfix and both UV locks, retaining the private audit."""
@@ -1603,7 +1650,7 @@ class LinuxResetTests(unittest.TestCase):
             self.assertEqual(bound[str(target)], {"inode": helper.stamp(target.stat()), "sha256": hashlib.sha256(target.read_bytes()).hexdigest()})
             self.assertIn("directory", bound[str(target.parent)])
         review = self.allowed()
-        self.assertEqual(review["services"], list(helper.UNITS))
+        self.assertEqual(review["services"], list(helper.NATIVE_UNITS))
         self.assertEqual(review["paths"], list(helper.ROOTS))
         self.assertEqual(before, self.declaration_snapshot(paths))
         self.assertFalse(marker.exists())
@@ -1611,7 +1658,7 @@ class LinuxResetTests(unittest.TestCase):
         self.assertEqual(before, self.declaration_snapshot(paths))
         self.assertFalse(marker.exists())
         self.assertEqual([row["step"] for row in audit["steps"] if row["step"].startswith("stop:")],
-                         ["stop:" + unit for unit in reversed(helper.UNITS)])
+                         ["stop:" + unit for unit in reversed(helper.NATIVE_UNITS)])
         self.assertTrue(all("dracut" not in row["step"] for row in audit["steps"]))
         print("DRACUT_LINK_QUALIFICATION " + json.dumps({"links": [str(path) for path in paths[::2]],
               "targets": [str(path) for path in paths[1::2]], "preserved": True, "hooksExecuted": False,
@@ -1644,7 +1691,7 @@ class LinuxResetTests(unittest.TestCase):
         before = self.declaration_snapshot([link, target])
         self.refusal_without_effects("stop would propagate")
         self.assertEqual(property_value(link.name, "ActiveState"), "active")
-        self.assertTrue(all(property_value(unit, "ActiveState") == "active" for unit in helper.UNITS))
+        self.assertTrue(all(property_value(unit, "ActiveState") == "active" for unit in helper.NATIVE_UNITS))
         self.assertFalse(marker.exists())
         self.assertEqual(before, self.declaration_snapshot([link, target]))
 

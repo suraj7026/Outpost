@@ -37,10 +37,15 @@ const PATHS: [&str; 3] = [
     "/etc/outpost-native",
     "/var/lib/outpost-native",
 ];
-const SERVICES: [&str; 3] = [
+const UPDATER_PATHS: [&str; 2] = ["/run/outpost-updater", "/usr/local/bin/outpost-ctl"];
+const SERVICES: [&str; 7] = [
     "outpost-native-worker.service",
     "outpost-native-coordinator.service",
     "outpost-native-host.service",
+    "outpost-update.service",
+    "outpost-rollback.service",
+    "outpost-updater@.service",
+    "outpost-updater.socket",
 ];
 const ACCOUNTS: [&str; 7] = [
     "user:outpost-coord",
@@ -334,8 +339,8 @@ fn validate_review(w: WireReview, request: &Request) -> Result<CachedReview, Str
         &w.release_id,
         request,
     ) || !digest_valid(&w.snapshot_digest)
-        || w.paths.len() != PATHS.len()
-        || !fixed_subset(&w.paths, &PATHS)
+        || !PATHS.iter().all(|path| w.paths.iter().any(|value| value == path))
+        || !fixed_subset(&w.paths, &[PATHS[0], PATHS[1], PATHS[2], UPDATER_PATHS[0], UPDATER_PATHS[1]])
         || !fixed_subset(&w.services, &SERVICES)
         || !fixed_subset(&w.accounts, &ACCOUNTS)
         || !bounded_text(&w.preserved)
