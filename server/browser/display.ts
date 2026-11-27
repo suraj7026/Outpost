@@ -117,15 +117,8 @@ function reserveDisplay(minNum = 99, maxNum = 199): { display: number; lockPath:
   for (let num = minNum; num <= maxNum; num++) {
     const xLock = `/tmp/.X${num}-lock`;
     const xSocket = `/tmp/.X11-unix/X${num}`;
-    if (existsSync(xLock)) {
-      try {
-        const pid = Number(readFileSync(xLock, 'utf8').trim());
-        if (pidAlive(pid)) continue;
-      } catch {
-        continue;
-      }
-    }
-    if (existsSync(xSocket) && !existsSync(xLock)) continue;
+    // X11 may leave both paths behind after a crash, including files owned by another user.
+    if (existsSync(xLock) || existsSync(xSocket)) continue;
     const lockPath = join(baseDir, `.outpost-display-${num}.lock`);
     if (tryClaimLockfile(lockPath)) return { display: num, lockPath };
   }
@@ -204,11 +197,11 @@ function xrandrHasMode(output: string, modeName: string): boolean {
 async function waitForPath(path: string, timeoutMs: number, proc: ChildProcess, getStderr: () => string): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    if (proc.exitCode !== null) {
+    if (proc.exitCode !== null || proc.signalCode !== null) {
       const detail = getStderr();
-      throw new Error(`Process exited prematurely with code ${proc.exitCode}${detail ? `: ${detail}` : ''}`);
+      throw new Error(`Process exited prematurely (${proc.signalCode ?? proc.exitCode})${detail ? `: ${detail}` : ''}`);
     }
+    if (existsSync(path)) return;
     await delay(50);
   }
   const detail = getStderr();
