@@ -5,15 +5,13 @@
 .task-unified.workspace-enabled .conversation-column[hidden] { display: none !important; }
 .task-workspace-heading { position: absolute; top: 6px; right: 14px; z-index: 25; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0; border: 0; background: transparent; pointer-events: none; }
 .task-workspace-heading > * { pointer-events: auto; }
-.task-workspace-heading:has(.task-context-copy) { max-width: calc(100% - 28px); }
-.task-workspace-heading:has(.task-context-copy) .task-attention-indicator { flex-shrink: 1; min-width: 0; }
 .task-workspace-heading h1 { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-.task-workspace-toggle, .task-context-copy { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; min-width: 36px; min-height: 36px; padding: 8px; border: 0; border-radius: 12px; background: var(--raised); color: var(--muted); flex: none; }
+.task-workspace-toggle { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; min-width: 36px; min-height: 36px; padding: 8px; border: 0; border-radius: 12px; background: var(--raised); color: var(--muted); flex: none; }
 .task-workspace-toggle[aria-expanded="true"] { background: var(--active); color: var(--text); }
 .task-workspace-toggle[data-workspace-stage="full"] { background: var(--text); color: var(--bg); }
-.task-workspace-toggle:hover, .task-context-copy:hover { background: var(--control); color: var(--text); }
+.task-workspace-toggle:hover { background: var(--control); color: var(--text); }
 .task-workspace-toggle[data-workspace-stage="full"]:hover { background: color-mix(in srgb, var(--text) 88%, var(--surface)); color: var(--bg); }
-.task-workspace-toggle:focus-visible, .task-context-copy:focus-visible { outline: 2px solid var(--muted); outline-offset: 2px; }
+.task-workspace-toggle:focus-visible { outline: 2px solid var(--muted); outline-offset: 2px; }
 .task-workspace-toggle .lucide rect { rx: 4px; }
 .task-unified.workspace-enabled .workspace-open > .conversation-column { padding: 0 14px 14px; --avatar-gutter: 30px; --avatar-size: 25px; --avatar-gap: 7px; }
 .task-unified.workspace-enabled .workspace-open .conversation { padding: 25px 14px 20px; }

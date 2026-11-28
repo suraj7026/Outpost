@@ -5,7 +5,7 @@ import { Command, EnvironmentCommand, Fault, requireThat } from '../core/contrac
 import { AllowedQueryType, EnvironmentPairing, EnvironmentQuery, LegacyPairing, LegacyQuery, httpRequestSigningPayload } from '../environment/contracts.js';
 import { applyUploadSigningPayload } from '../environment/updater.js';
 import { Coordinator, publicKinds } from './coordinator.js';
-import { handleVncUpgrade } from '../browser/vnc-proxy.js';
+import { BrowserPageStreams } from '../browser/page-stream.js';
 
 export const REPLAY_WINDOW_MS = 300_000;
 export const MAX_REPLAY_ENTRIES = 10_000;
@@ -147,7 +147,7 @@ export function httpServer(coordinator: Coordinator, pairingToken: string, optio
       if (operation === 'commands') res.end(JSON.stringify(coordinator.command(parsed)));
       else if (operation === 'query') {
         if (!AllowedQueryType.safeParse(parsed.type).success) throw new Fault('invalid_query_type', 'Unsupported query type', 400);
-        res.end(JSON.stringify(await coordinator.query(parsed.type,parsed.payload)));
+        res.end(JSON.stringify(await coordinator.query(parsed.type,parsed.payload,parsed.deviceId)));
       }
       else if (operation === 'agent') {
         if (parsed.type !== 'agent') throw new Fault('invalid_request_type', 'Agent endpoint requires type "agent"', 400);
@@ -188,10 +188,13 @@ export function httpServer(coordinator: Coordinator, pairingToken: string, optio
       res.end(JSON.stringify({ error: error instanceof Fault ? error.code : 'invalid_request',message: error instanceof Fault ? error.message : 'Request failed validation' }));
     }
   });
+  const browserStreams = coordinator.browsers && coordinator.browserControl
+    ? new BrowserPageStreams(coordinator.browsers, coordinator.browserControl)
+    : undefined;
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => { socket.destroy(); });
     try {
-      if (!handleVncUpgrade(req, socket, head, coordinator.browserControl)) {
+      if (!browserStreams?.upgrade(req, socket, head)) {
         if (!socket.destroyed && socket.writable) {
           socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
         }

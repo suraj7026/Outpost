@@ -1,23 +1,24 @@
 import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { chmod, mkdir, rm } from 'node:fs/promises';
 import { basename, join, resolve, sep } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   browserProfileRootFromEnvironment,
-  cloneChromeProfile,
-  launchTaskBrowser,
   type BrowserDriver,
   type BrowserElement,
   type BrowserEngine,
   type BrowserLaunchOptions,
   type BrowserObservationPayload,
+  type BrowserPageFrame,
+  type BrowserStatusPayload,
   type BrowserTab,
 } from './engine.js';
+import { BrowserWorker } from './worker.js';
 import { HumanInput, SAFE_BROWSER_KEYS } from './control-contracts.js';
 import { assertSafeBrowserUrl, BrowserEgressProxy } from './ssrf-proxy.js';
 import { Ledger } from '../core/ledger.js';
-import { requireThat } from '../core/contracts.js';
+import { Fault, requireThat } from '../core/contracts.js';
 
 const NormalizedCoord = z.number().min(0).max(1000);
 
@@ -70,9 +71,10 @@ export const BrowserAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('wait'), seconds: z.number().min(0.5).max(10).default(2) }),
   z.strictObject({ action: z.literal('navigate'), url: z.url().max(4096) }),
   z.strictObject({ action: z.literal('new_tab'), url: z.url().max(4096) }),
-  z.strictObject({ action: z.literal('switch_tab'), tab: z.number().int().nonnegative() }),
-  z.strictObject({ action: z.literal('close_tab') }),
+  z.strictObject({ action: z.literal('switch_tab'), tab: z.number().int().nonnegative().optional(), tabId: z.uuid().optional() }).refine(value => Boolean(value.tabId) !== (value.tab !== undefined)),
+  z.strictObject({ action: z.literal('close_tab'), tabId: z.uuid().optional() }),
   z.strictObject({ action: z.literal('back') }),
+  z.strictObject({ action: z.literal('forward') }),
 ]);
 
 export type BrowserActionInput = z.infer<typeof BrowserAction>;
@@ -100,27 +102,22 @@ export interface BrowserObservationResult {
   hasScreenshot: boolean;
 }
 
-export interface BrowserFrameResult {
-  unchanged?: boolean;
+export interface BrowserViewStatus {
   session: Record<string, unknown> | null;
-  frame?: string | null;
-  frameId?: string;
+  sessionId: string | null;
+  tabs: BrowserTab[];
   width?: number;
   height?: number;
-  tabs?: BrowserTab[];
-  vncAvailable?: boolean;
   crashed?: boolean;
-  backend?: 'xvnc' | 'xvfb';
-  resizable?: boolean;
-  capturedAt: string | null;
 }
+
+export type BrowserViewerFrame = BrowserPageFrame & { frameId: string; sessionId: string };
 
 export interface BrowserSessionOptions {
   profileRoot?: string;
   chromeBinary?: string;
   maxSessions?: number;
   idleMs?: number;
-  enableVnc?: boolean;
   enableEgressProxy?: boolean;
   sharePrimaryProfile?: boolean;
   vision?: boolean;
@@ -142,19 +139,17 @@ interface Session {
   tabs: BrowserTab[];
   lastUsed: number;
   vision?: EphemeralVisionFrame | undefined;
-  capture?: { observation: number; promise: Promise<{ bytes: Buffer; hash: string; url: string; tabs: BrowserTab[]; width: number; height: number; crashed: boolean }> };
-  frames: Map<string, { observation: number; at: number; hash: string }>;
+  id: string;
+  viewers: number;
+  humanWaitUntil?: number;
+  statusRequest?: Promise<BrowserStatusPayload>;
+  frames: Map<string, { frame: Omit<BrowserPageFrame, 'data'>; viewer: string; deviceId: string }>;
 }
 
 interface PendingCreate {
   promise: Promise<Session>;
   abort: AbortController;
   waiters: number;
-}
-
-function hasVncEndpoint(session: Session | undefined): boolean {
-  if (!session) return false;
-  return Boolean(session.driver.info.vncSocketPath) || session.driver.info.vncPort > 0;
 }
 
 function safeEphemeralProfileDir(profileRoot: string, taskId: string): string {
@@ -174,6 +169,7 @@ function safeEphemeralProfileDir(profileRoot: string, taskId: string): string {
 }
 
 export class BrowserSessions {
+  private worker: BrowserWorker | undefined;
   private sessions = new Map<string, Session>();
   private pendingCreates = new Map<string, PendingCreate>();
   private sessionLocks = new Map<string, Promise<void>>();
@@ -188,7 +184,7 @@ export class BrowserSessions {
   private timer: ReturnType<typeof setInterval>;
   private closed = false;
   private observationSequence = Date.now() * 1000;
-  readonly engine: BrowserEngine = 'chrome-x11';
+  readonly engine: BrowserEngine = 'chromium-headless';
 
   constructor(private db: Ledger, private root: string, private options: BrowserSessionOptions = {}) {
     for (const row of db.list('browser')) {
@@ -202,8 +198,10 @@ export class BrowserSessions {
     const idleMs = options.idleMs ?? defaultIdleMs;
     this.timer = setInterval(() => {
       for (const [taskId, session] of this.sessions) {
-        if (!this.busy.has(taskId) && !this.held.has(taskId) && Date.now() - session.lastUsed > idleMs) {
-          void this.stop(taskId, 'Idle session closed');
+        const now = Date.now();
+        if (this.busy.has(taskId) || this.held.has(taskId) || session.viewers > 0 || (session.humanWaitUntil ?? 0) > now) continue;
+        if (now - session.lastUsed > idleMs) {
+          void this.stop(taskId, session.humanWaitUntil ? 'Sign-in wait expired. Reopen the browser to continue.' : 'Idle session closed');
         }
       }
     }, Math.min(30_000, Math.max(10, idleMs)));
@@ -297,12 +295,9 @@ export class BrowserSessions {
       url: session?.url ?? previous?.data.url ?? '',
       identity: session?.profileOwner === 'primary' ? 'owner-profile' : 'task-profile',
       engine: this.engine,
-      vnc: hasVncEndpoint(session),
       width: session?.width ?? previous?.data.width ?? 1280,
       height: session?.height ?? previous?.data.height ?? 720,
       crashed: session?.crashed ?? false,
-      backend: session?.driver.info.backend ?? previous?.data.backend ?? 'xvfb',
-      resizable: session?.driver.info.resizable ?? true,
     });
   }
 
@@ -354,17 +349,17 @@ export class BrowserSessions {
   private async get(
     taskId: string,
     signal: AbortSignal,
-    startUrl?: string,
     dimensions?: { width?: number; height?: number },
     options?: { useOwnerProfile?: boolean },
   ): Promise<Session> {
     requireThat(!signal.aborted && !this.closed, 'cancelled');
+    requireThat(!this.closing.has(taskId), 'browser_closing', 'Wait for the browser to finish closing.');
     const saved = this.sessions.get(taskId);
     if (saved && saved.driver.isAlive()) return saved;
     if (saved) {
       this.sessions.delete(taskId);
       if (this.primaryOwner === taskId) this.primaryOwner = null;
-      void this.cleanupProfileDir(saved.profileOwner, saved.profileDir);
+      await this.cleanupProfileDir(saved.profileOwner, saved.profileDir);
     }
 
     // Coalesce concurrent launches for the same taskId instead of double-spawning.
@@ -396,6 +391,7 @@ export class BrowserSessions {
 
     let profileDir: string;
     let profileOwner: ProfileOwner;
+    let previousOwner: Session | undefined;
     if (useOwnerProfile) {
       const canOwnPrimary = this.primaryOwner === null || this.primaryOwner === taskId;
       if (canOwnPrimary) {
@@ -404,6 +400,7 @@ export class BrowserSessions {
         profileDir = primaryDir;
       } else {
         profileOwner = 'cloned';
+        previousOwner = this.primaryOwner ? this.sessions.get(this.primaryOwner) : undefined;
         profileDir = safeEphemeralProfileDir(profileRoot, taskId);
       }
     } else {
@@ -417,11 +414,6 @@ export class BrowserSessions {
         if (profileOwner === 'primary') {
           await mkdir(primaryDir, { recursive: true, mode: 0o700 });
           await chmod(primaryDir, 0o700);
-        } else if (profileOwner === 'cloned') {
-          await mkdir(ephemeralRoot, { recursive: true, mode: 0o700 });
-          await chmod(ephemeralRoot, 0o700);
-          cloneChromeProfile(primaryDir, profileDir);
-          await chmod(profileDir, 0o700);
         } else {
           await mkdir(ephemeralRoot, { recursive: true, mode: 0o700 });
           await chmod(ephemeralRoot, 0o700);
@@ -429,28 +421,30 @@ export class BrowserSessions {
           await chmod(profileDir, 0o700);
         }
 
-        const downloadsDir = join(this.root, 'workspaces', taskId, 'browser-downloads');
-        await mkdir(downloadsDir, { recursive: true, mode: 0o700 });
-
         const proxyServer = await this.ensureEgressProxy();
-        const create = this.options.createDriver ?? launchTaskBrowser;
+        const create = this.options.createDriver ?? ((options: BrowserLaunchOptions) => (this.worker ??= new BrowserWorker()).create(options));
         const width = dimensions?.width ?? 1280;
         const height = dimensions?.height ?? 720;
         const driver = await create({
           profileDir,
-          downloadsDir,
-          ...(startUrl === undefined ? {} : { startUrl }),
           width,
           height,
-          enableVnc: this.options.enableVnc ?? true,
           ...(this.options.chromeBinary ? { chromeBinary: this.options.chromeBinary } : {}),
           ...(proxyServer ? { proxyServer } : {}),
           signal: createAbort.signal,
+        }).catch(error => {
+          if (createAbort.signal.aborted || error instanceof Fault) throw error;
+          throw new Fault('browser_launch_failed', 'Could not start the server browser. Check the Chromium installation.');
         });
 
         try {
           createAbort.signal.throwIfAborted();
           requireThat(!this.closed, 'cancelled');
+          // Export from the live context so Chromium owns the cookie snapshot.
+          if (previousOwner?.driver.isAlive()) {
+            const cookies = await previousOwner.driver.exportCookies();
+            await driver.importCookies(cookies);
+          }
           const session: Session = {
             driver,
             profileOwner,
@@ -458,11 +452,13 @@ export class BrowserSessions {
             observation: ++this.observationSequence,
             observed: false,
             refs: new Set(),
-            url: startUrl ?? 'about:blank',
+            url: 'about:blank',
             width: driver.info.width || width,
             height: driver.info.height || height,
             crashed: false,
-            tabs: [{ tab: 0, url: startUrl ?? 'about:blank', active: true }],
+            tabs: [],
+            id: randomUUID(),
+            viewers: 0,
             lastUsed: Date.now(),
             frames: new Map(),
           };
@@ -472,7 +468,10 @@ export class BrowserSessions {
             this.sessions.delete(taskId);
             if (this.primaryOwner === taskId) this.primaryOwner = null;
             this.busy.get(taskId)?.abort();
-            void this.cleanupProfileDir(session.profileOwner, session.profileDir);
+            const cleanup = this.cleanupProfileDir(session.profileOwner, session.profileDir)
+              .finally(() => { if (this.closing.get(taskId) === cleanup) this.closing.delete(taskId); });
+            this.closing.set(taskId, cleanup);
+            this.held.delete(taskId);
             this.publish(taskId, 'interrupted', 'direct', 'Browser disconnected; reopen before continuing');
           });
           createAbort.signal.throwIfAborted();
@@ -518,8 +517,7 @@ export class BrowserSessions {
     action: string,
     signal: AbortSignal,
     work: (session: Session, signal: AbortSignal) => Promise<T>,
-    startUrl?: string,
-    launchOptions?: { useOwnerProfile?: boolean; show?: boolean; requireOpen?: boolean },
+    launchOptions?: { useOwnerProfile?: boolean; show?: boolean; requireOpen?: boolean; silent?: boolean },
   ): Promise<T> {
     requireThat(!this.closed && !signal.aborted, 'cancelled');
     requireThat(mode === 'human' ? this.held.has(taskId) : !this.held.has(taskId), 'browser_control_held');
@@ -539,29 +537,29 @@ export class BrowserSessions {
     const abort = () => { controller.abort(); void this.stop(taskId, 'Browser work interrupted'); };
     this.busy.set(taskId, controller);
     signal.addEventListener('abort', abort, { once: true });
-    this.publish(taskId, 'starting', mode, action, launchOptions?.show === true);
+    if (!launchOptions?.silent) this.publish(taskId, 'starting', mode, action, launchOptions?.show === true);
     try {
       return await this.withSessionLock(taskId, async () => {
         requireThat(mode === 'human' ? this.held.has(taskId) : !this.held.has(taskId), 'browser_control_held');
         controller.signal.throwIfAborted();
-        const session = existing ?? await this.get(taskId, controller.signal, startUrl, undefined, launchOptions);
+        const session = existing ?? await this.get(taskId, controller.signal, undefined, launchOptions);
         controller.signal.throwIfAborted();
         requireThat(session.driver.isAlive(), 'browser_not_open');
-        this.publish(taskId, 'running', mode, action);
+        if (!launchOptions?.silent) this.publish(taskId, 'running', mode, action);
         const result = await work(session, controller.signal);
         controller.signal.throwIfAborted();
         session.lastUsed = Date.now();
-        this.publish(taskId, 'idle', mode, 'Ready');
+        if (!launchOptions?.silent) this.publish(taskId, 'idle', mode, 'Ready');
         return result;
       });
     } catch (error) {
-      this.publish(
+      if (!launchOptions?.silent) this.publish(
         taskId,
         controller.signal.aborted ? 'interrupted' : this.sessions.has(taskId) ? 'idle' : 'closed',
         mode,
-        mode === 'human'
-          ? 'Input outcome uncertain; inspect the page before acting again'
-          : error instanceof Error ? error.message.slice(0, 300) : 'Browser action failed',
+        error instanceof Fault ? error.message : mode === 'human'
+          ? 'Input outcome uncertain. Inspect the page before acting again.'
+          : 'Browser action failed. Inspect the page and try again.',
       );
       throw error;
     } finally {
@@ -583,7 +581,7 @@ export class BrowserSessions {
 
   async observe(session: Session): Promise<BrowserObservationResult> {
     this.invalidate(session);
-    const payload = await session.driver.observe({ includeImage: this.visionEnabled, annotate: this.visionEnabled });
+    const payload = await session.driver.observe({ includeImage: this.visionEnabled });
     return this.formatObservation(session, payload);
   }
 
@@ -594,28 +592,12 @@ export class BrowserSessions {
     options?: { useOwnerProfile?: boolean; show?: boolean },
   ): Promise<BrowserObservationResult> {
     this.webUrl(url);
-    const alreadyOpen = this.isOpen(taskId);
-    return this.execute(
-      taskId,
-      'direct',
-      'Open page',
-      signal,
-      async session => {
-        if (alreadyOpen || session.url !== url) {
-          this.invalidate(session);
-          const payload = await session.driver.act({
-            action: 'navigate',
-            url,
-            includeImage: this.visionEnabled,
-            annotate: this.visionEnabled,
-          });
-          return this.formatObservation(session, payload);
-        }
-        return this.observe(session);
-      },
-      url,
-      options,
-    );
+    return this.execute(taskId, 'direct', 'Open page', signal, async session => {
+      this.invalidate(session);
+      return this.formatObservation(session, await session.driver.act({
+        action: 'navigate', url, includeImage: this.visionEnabled,
+      }));
+    }, options);
   }
 
   private async resizeUnlocked(
@@ -646,38 +628,17 @@ export class BrowserSessions {
     return { width: session.width, height: session.height, queued: false };
   }
 
-  /** Launch or focus a browser session directly on owner request (explicit owner profile opt-in). */
-  async openForHuman(
-    taskId: string,
-    url = 'https://www.google.com',
-    dimensions?: { width?: number; height?: number },
-  ): Promise<{ url: string; vncPort: number; vncSocketPath?: string; width: number; height: number; backend?: 'xvnc' | 'xvfb'; resizable?: boolean }> {
-    this.webUrl(url);
+  /** An explicit desktop launch can use the saved owner profile. */
+  async openForHuman(taskId: string, url?: string, dimensions?: { width?: number; height?: number }) {
+    if (url) this.webUrl(url);
     return this.withSessionLock(taskId, async () => {
-      const controller = new AbortController();
-      const alreadyOpen = this.sessions.has(taskId) && Boolean(this.sessions.get(taskId)?.driver.isAlive());
-      const session = await this.get(taskId, controller.signal, url, dimensions, { useOwnerProfile: true });
-      if (alreadyOpen && dimensions?.width && dimensions?.height && (session.width !== dimensions.width || session.height !== dimensions.height)) {
-        await this.resizeUnlocked(taskId, session, dimensions.width, dimensions.height).catch(() => {});
-      }
-      if (alreadyOpen && url && session.url !== url) {
-        const payload = await session.driver.act({ action: 'navigate', url, includeImage: false, annotate: false });
-        session.url = payload.url;
-        session.tabs = payload.tabs ?? session.tabs;
-        session.crashed = Boolean(payload.crashed);
-      }
+      const session = await this.get(taskId, new AbortController().signal, dimensions, { useOwnerProfile: true });
+      this.publish(taskId, 'idle', 'human', 'Browser ready', true);
+      if (url && session.url !== url) await session.driver.interact({ action: 'navigate', url });
+      await this.refreshStatus(session);
       this.invalidate(session);
       session.lastUsed = Date.now();
-      this.publish(taskId, 'idle', 'human', 'Owner opened remote browser', true);
-      return {
-        url: session.url,
-        vncPort: session.driver.info.vncPort,
-        ...(session.driver.info.vncSocketPath ? { vncSocketPath: session.driver.info.vncSocketPath } : {}),
-        width: session.width,
-        height: session.height,
-        backend: session.driver.info.backend ?? 'xvfb',
-        resizable: session.driver.info.resizable ?? true,
-      };
+      return { url: session.url, width: session.width, height: session.height, sessionId: session.id };
     });
   }
 
@@ -754,11 +715,15 @@ export class BrowserSessions {
       this.webUrl(input.url);
     }
     // Immediately invalidate so any parallel call in the same LLM turn fails closed.
+    const tabId = input.action === 'switch_tab' && input.tab !== undefined
+      ? session.tabs.find(tab => tab.tab === input.tab)?.tabId
+      : undefined;
+    if (input.action === 'switch_tab' && input.tab !== undefined) requireThat(tabId, 'browser_tab_not_found');
     this.invalidate(session);
     const payload = await session.driver.act({
       ...input,
+      ...(tabId ? { tabId } : {}),
       includeImage: this.visionEnabled,
-      annotate: this.visionEnabled,
     });
     return this.formatObservation(session, payload);
   }
@@ -766,7 +731,7 @@ export class BrowserSessions {
   /** Pop the latest ephemeral screenshot for a tool return without writing base64 into SQLite. */
   consumeVision(taskId: string, observation?: number): EphemeralVisionFrame | null {
     const session = this.sessions.get(taskId);
-    if (!session?.vision) return null;
+    if (!session?.vision || this.held.has(taskId)) return null;
     if (observation !== undefined && session.vision.observation !== observation) return null;
     const frame = session.vision;
     session.vision = undefined;
@@ -774,129 +739,77 @@ export class BrowserSessions {
   }
 
   async capture(session: Session): Promise<Buffer> {
-    const shot = await session.driver.screenshot({ format: 'png', annotate: false });
+    const shot = await session.driver.screenshot({ format: 'png' });
     return Buffer.from(shot.imageBase64, 'base64');
   }
 
-  async frame(taskId: string, lastFrameId?: string, options: { includeImage?: boolean } = {}): Promise<BrowserFrameResult> {
-    const record = this.db.get('browser', taskId), session = this.sessions.get(taskId);
-    if (!session || !session.driver.isAlive()) {
-      return { session: record?.data ?? null, frame: null, vncAvailable: false, capturedAt: null };
-    }
-    const buildMetadata = (at: number) => ({
-      session: {
-        ...this.db.get('browser', taskId)?.data,
-        url: session.url,
-        width: session.width,
-        height: session.height,
-        crashed: session.crashed,
-      },
-      width: session.width,
-      height: session.height,
-      tabs: session.tabs,
-      vncAvailable: hasVncEndpoint(session),
-      crashed: session.crashed,
-      backend: session.driver.info.backend ?? 'xvfb',
-      resizable: session.driver.info.resizable ?? true,
-      capturedAt: new Date(at).toISOString(),
-    });
-
-    // Fast lightweight status path when live noVNC is streaming (zero X11 screenshot / PIL overhead).
-    if (options.includeImage === false) {
-      if (!this.busy.has(taskId) && session.driver.status) {
-        try {
-          const live = await session.driver.status();
-          const changed = live.url !== session.url || live.width !== session.width || live.height !== session.height || Boolean(live.crashed) !== session.crashed;
-          session.url = live.url || session.url;
-          session.tabs = live.tabs ?? session.tabs;
-          if (live.width) session.width = live.width;
-          if (live.height) session.height = live.height;
-          session.crashed = Boolean(live.crashed);
-          if (changed) {
-            const currentRec = this.db.get('browser', taskId);
-            const mode = (currentRec?.data.mode === 'human' ? 'human' : 'direct') as Mode;
-            this.publish(taskId, String(currentRec?.data.state ?? 'idle'), mode, session.crashed ? 'Tab crashed' : String(currentRec?.data.action ?? 'Ready'));
-          }
-        } catch {
-          // Keep cached metadata if status RPC races with shutdown or transient busy state.
-        }
-      }
-      return { unchanged: true, ...buildMetadata(Date.now()), ...(lastFrameId ? { frameId: lastFrameId } : {}) };
-    }
-
-    // Never queue snapshot polling behind an active multi-second agent action.
-    if (this.busy.has(taskId) && lastFrameId) {
-      return { unchanged: true, ...buildMetadata(Date.now()), frameId: lastFrameId };
-    }
-
-    const observation = session.observation;
-    if (!session.capture || session.capture.observation !== observation) {
-      const capture = {
-        observation,
-        promise: session.driver.screenshot({ format: 'jpeg', quality: 65, annotate: false }).then(shot => {
-          const bytes = Buffer.from(shot.imageBase64, 'base64');
-          return {
-            bytes,
-            hash: createHash('sha256').update(bytes).digest('hex'),
-            url: shot.url || session.url,
-            tabs: shot.tabs ?? session.tabs,
-            width: shot.width || session.width,
-            height: shot.height || session.height,
-            crashed: Boolean(shot.crashed),
-          };
-        }),
-      };
-      session.capture = capture;
-      void capture.promise.finally(() => { if (session.capture === capture) delete session.capture; }).catch(() => {});
-    }
-    const { bytes, hash, url, tabs, width, height, crashed } = await session.capture.promise;
-    const at = Date.now();
-    if (this.sessions.get(taskId) !== session || observation !== session.observation) {
-      return { unchanged: true, ...buildMetadata(at), ...(lastFrameId ? { frameId: lastFrameId } : {}) };
-    }
-    session.url = url;
-    session.tabs = tabs;
-    session.width = width;
-    session.height = height;
-    session.crashed = crashed;
-    const metadata = buildMetadata(at);
-    if (lastFrameId) {
-      const previous = session.frames.get(lastFrameId);
-      if (previous && previous.observation === observation && previous.hash === hash) {
-        session.frames.delete(lastFrameId);
-        session.frames.set(lastFrameId, { observation, at, hash });
-        return { unchanged: true, ...metadata, frameId: lastFrameId };
-      }
-    }
-    const frameId = randomUUID();
-    session.frames.set(frameId, { observation, at, hash });
-    while (session.frames.size > 20) session.frames.delete(session.frames.keys().next().value!);
-    return { ...metadata, frame: bytes.toString('base64'), frameId };
+  sessionId(taskId: string): string | undefined {
+    const session = this.sessions.get(taskId);
+    return session?.driver.isAlive() ? session.id : undefined;
   }
 
-  vncTarget(taskId: string): {
-    host: string;
-    port: number;
-    socketPath?: string;
-    passwordFile?: string;
-    width: number;
-    height: number;
-    display: number;
-    backend: 'xvnc' | 'xvfb';
-    resizable: boolean;
-  } | null {
+  awaitHuman(taskId: string) {
     const session = this.sessions.get(taskId);
-    if (!session || !session.driver.isAlive() || !hasVncEndpoint(session)) return null;
+    if (session) session.humanWaitUntil = Date.now() + 30 * 60_000;
+  }
+
+  private async refreshStatus(session: Session) {
+    const pending = session.statusRequest ??= session.driver.status();
+    try {
+      const status = await pending;
+      session.url = status.url;
+      session.tabs = status.tabs;
+      session.width = status.width;
+      session.height = status.height;
+      session.crashed = Boolean(status.crashed);
+    } finally {
+      if (session.statusRequest === pending) delete session.statusRequest;
+    }
+  }
+
+  async viewStatus(taskId: string): Promise<BrowserViewStatus> {
+    const saved = this.db.get('browser', taskId)?.data ?? null;
+    const session = this.sessions.get(taskId);
+    if (!session?.driver.isAlive()) return { session: saved, sessionId: null, tabs: [] };
+    await this.refreshStatus(session).catch(() => {});
+    if (this.sessions.get(taskId) !== session) return this.viewStatus(taskId);
     return {
-      host: '127.0.0.1',
-      port: session.driver.info.vncPort,
-      ...(session.driver.info.vncSocketPath ? { socketPath: session.driver.info.vncSocketPath } : {}),
-      ...(session.driver.info.vncPasswordFile ? { passwordFile: session.driver.info.vncPasswordFile } : {}),
-      width: session.width,
-      height: session.height,
-      display: session.driver.info.display,
-      backend: session.driver.info.backend ?? 'xvfb',
-      resizable: session.driver.info.resizable ?? true,
+      session: { ...saved, url: session.url, width: session.width, height: session.height, crashed: session.crashed },
+      sessionId: session.id, tabs: session.tabs, width: session.width, height: session.height, crashed: session.crashed,
+    };
+  }
+
+  async watchPage(
+    taskId: string, sessionId: string, tabId: string, deviceId: string,
+    receive: (frame: BrowserViewerFrame) => void,
+    authorize: () => boolean,
+  ): Promise<() => void> {
+    const session = this.sessions.get(taskId);
+    requireThat(session?.id === sessionId && session.driver.isAlive(), 'browser_not_open');
+    const viewer = randomUUID();
+    session.viewers++;
+    let stop: () => void;
+    try {
+      stop = await session.driver.watch(tabId, frame => {
+        if (this.sessions.get(taskId) !== session || !authorize()) return;
+        const frameId = randomUUID();
+        const { data, ...metadata } = frame;
+        session.frames.set(frameId, { frame: metadata, viewer, deviceId });
+        while (session.frames.size > 128) session.frames.delete(session.frames.keys().next().value!);
+        receive({ ...metadata, data, frameId, sessionId });
+      });
+    } catch (error) {
+      session.viewers--;
+      throw error;
+    }
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      session.viewers--;
+      session.lastUsed = Date.now();
+      for (const [id, frame] of session.frames) if (frame.viewer === viewer) session.frames.delete(id);
+      stop();
     };
   }
 
@@ -923,6 +836,7 @@ export class BrowserSessions {
     requireThat(!this.closed && this.sessions.has(taskId) && !this.closing.has(taskId), 'browser_not_open');
     requireThat(!this.held.has(taskId), 'browser_control_held');
     this.held.add(taskId);
+    this.refreshObservation(taskId);
   }
 
   isHeld(taskId: string) { return this.held.has(taskId); }
@@ -989,52 +903,49 @@ export class BrowserSessions {
     this.refreshObservation(taskId);
   }
 
-  async humanInput(taskId: string, frameId: string, input: z.infer<typeof HumanInput>) {
-    return this.execute(taskId, 'human', 'Owner browser input', new AbortController().signal, async session => {
-      const frame = session.frames.get(frameId);
-      requireThat(
-        frame && frame.observation === session.observation && Date.now() - frame.at < 5000,
-        'stale_browser_frame',
-        'Refresh the browser view before acting.',
-      );
-      this.invalidate(session);
-      switch (input.action) {
-        case 'click': {
-          requireThat(input.x < session.width && input.y < session.height, 'invalid_browser_coordinates');
-          await session.driver.act({
-            action: 'click',
-            x: (input.x / session.width) * 1000,
-            y: (input.y / session.height) * 1000,
-            includeImage: false,
-            annotate: false,
-          });
-          break;
-        }
-        case 'text':
-          await session.driver.act({ action: 'type', text: input.text, clear: false, includeImage: false, annotate: false });
-          break;
-        case 'key':
-          await session.driver.act({ action: 'press', key: input.key, includeImage: false, annotate: false });
-          break;
-        case 'scroll':
-          await session.driver.act({
-            action: 'scroll',
-            direction: input.y < 0 ? 'up' : 'down',
-            amount: Math.max(1, Math.min(12, Math.round(Math.abs(input.y) / 100) || 4)),
-            includeImage: false,
-            annotate: false,
-          });
-          break;
-        case 'navigate':
-          this.webUrl(input.url);
-          await session.driver.act({ action: 'navigate', url: input.url, includeImage: false, annotate: false });
-          break;
-        case 'switch_tab':
-          await session.driver.act({ action: 'switch_tab', tab: input.tab, includeImage: false, annotate: false });
-          break;
+  async setOwnerControl(taskId: string, enabled: boolean) {
+    const session = this.sessions.get(taskId);
+    if (session?.driver.isAlive()) await session.driver.setOwnerControl(enabled);
+  }
+
+  async humanInput(
+    taskId: string, deviceId: string, sessionId: string, tabId: string, frameId: string | undefined,
+    input: z.infer<typeof HumanInput>, authorized: () => boolean,
+  ) {
+    const run = async (session: Session) => {
+      requireThat(authorized() && session.id === sessionId, 'invalid_browser_lease');
+      const status = await session.driver.status();
+      const tab = status.tabs.find(item => item.tabId === tabId);
+      requireThat(tab || input.action === 'new_tab', 'browser_tab_not_found');
+      requireThat(authorized() && this.sessions.get(taskId) === session, 'invalid_browser_lease');
+      if ((input.action === 'stop' || input.action === 'dialog')) {
+        await session.driver.interact({ ...input, tabId });
+        return { applied: true };
       }
+      const params: Record<string, unknown> = { ...input, tabId };
+      if (input.action === 'click' || input.action === 'drag' || input.action === 'scroll' || input.action === 'move') {
+        const entry = frameId ? session.frames.get(frameId) : undefined;
+        requireThat(
+          tab && entry?.deviceId === deviceId && entry.frame.tabId === tabId &&
+          entry.frame.document === tab.document && entry.frame.viewport === tab.viewport,
+          'stale_browser_frame', 'Wait for a fresh frame before acting.',
+        );
+        Object.assign(params, { document: entry.frame.document, viewport: entry.frame.viewport });
+      }
+      if (input.action === 'text') params.action = 'type';
+      if (input.action === 'key') params.action = 'press';
+      if (input.action === 'navigate') this.webUrl(input.url);
+      if (input.action === 'reload') requireThat(tab?.active, 'browser_tab_not_found');
+      await session.driver.interact(params);
+      await this.refreshStatus(session).catch(() => {});
       return { applied: true };
-    });
+    };
+    if ((input.action === 'stop' || input.action === 'dialog')) {
+      const session = this.sessions.get(taskId);
+      requireThat(session, 'browser_not_open');
+      return run(session);
+    }
+    return this.execute(taskId, 'human', 'Owner browser input', new AbortController().signal, run, { requireOpen: true, silent: true });
   }
 
   async stop(taskId: string, reason = 'Session closed') {
@@ -1046,14 +957,16 @@ export class BrowserSessions {
     if (pending) pending.abort.abort();
     const session = this.sessions.get(taskId);
     this.sessions.delete(taskId);
-    if (this.primaryOwner === taskId) this.primaryOwner = null;
     if (this.db.get('browser', taskId)) this.publish(taskId, 'closed', 'direct', reason);
     if (session) {
       const closed = session.driver
         .close()
         .catch(() => {})
         .then(() => this.cleanupProfileDir(session.profileOwner, session.profileDir))
-        .finally(() => { this.closing.delete(taskId); });
+        .finally(() => {
+          if (this.primaryOwner === taskId) this.primaryOwner = null;
+          this.closing.delete(taskId);
+        });
       this.closing.set(taskId, closed);
       await closed;
     } else if (pending) {
@@ -1068,6 +981,7 @@ export class BrowserSessions {
     for (const pending of this.pendingCreates.values()) pending.abort.abort();
     await Promise.all([...this.sessions.keys()].map(taskId => this.stop(taskId, 'Server stopped')));
     await Promise.all([...this.closing.values(), ...this.settling, ...[...this.pendingCreates.values()].map(p => p.promise.catch(() => {}))]);
+    await this.worker?.close();
     if (this.egressProxy) {
       const proxy = this.egressProxy;
       this.egressProxy = null;

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { Ledger } from '../core/ledger.js';
-import { requireThat, id } from '../core/contracts.js';
+import { Fault, requireThat, id } from '../core/contracts.js';
 import { BrowserSessions } from './sessions.js';
 import { BrowserControlRequest } from './control-contracts.js';
 
@@ -12,17 +12,11 @@ interface Lease {
   expiresAt: number;
 }
 
-export interface VncTicket {
-  ticket: string;
+export interface BrowserStreamTicket {
   taskId: string;
   deviceId: string;
-  host: string;
-  port: number;
-  socketPath?: string;
-  passwordFile?: string;
-  width: number;
-  height: number;
-  display: number;
+  sessionId: string;
+  tabId?: string;
   expiresAt: number;
 }
 
@@ -31,7 +25,7 @@ export class BrowserControl {
   private leases = new Map<string, Lease>();
   private taskLocks = new Map<string, Promise<void>>();
   private requests = new Map<string, number>();
-  private vncTickets = new Map<string, VncTicket>();
+  private streamTickets = new Map<string, BrowserStreamTicket>();
   private transitions = new Set<Promise<void>>();
   readonly epoch = id();
   private timer: ReturnType<typeof setInterval>;
@@ -54,8 +48,8 @@ export class BrowserControl {
     this.timer = setInterval(() => {
       const now = Date.now();
       for (const lease of this.leases.values()) this.expire(lease);
-      for (const [token, ticket] of this.vncTickets) {
-        if (ticket.expiresAt <= now) this.vncTickets.delete(token);
+      for (const [token, ticket] of this.streamTickets) {
+        if (ticket.expiresAt <= now) this.streamTickets.delete(token);
       }
     }, 1000);
     this.timer.unref();
@@ -100,6 +94,7 @@ export class BrowserControl {
   private async finishEnd(lease: Lease, state: 'released' | 'expired', options?: { resume?: boolean; note?: string }) {
     let stopSucceeded = false;
     try {
+      await this.sessions.setOwnerControl(lease.taskId, false);
       try {
         await this.sessions.settled(lease.taskId);
       } catch {
@@ -148,41 +143,37 @@ export class BrowserControl {
     return this.db.get('browser_control', taskId)?.data ?? null;
   }
 
-  /** Used by the server-side RFB WebSocket proxy to enforce view-only vs interactive input. */
-  canSendVncInput(taskId: string, deviceId: string): boolean {
+  /** Every human page action rechecks the current lease at dispatch. */
+  canInput(taskId: string, deviceId: string): boolean {
     const lease = this.leases.get(taskId);
     if (!lease) return false;
     this.expire(lease);
     return lease.holder === deviceId && lease.state === 'human' && lease.expiresAt > Date.now();
   }
 
-  /** Allow native RFB SetDesktopSize under Xvnc when no agent browser action is mid-flight. */
-  canResizeVnc(taskId: string): boolean {
-    const target = this.sessions.vncTarget(taskId);
-    return Boolean(target && target.backend === 'xvnc' && !this.sessions.isBusy(taskId));
+  canWatch(ticket: BrowserStreamTicket): boolean {
+    if (this.closed || this.sessions.sessionId(ticket.taskId) !== ticket.sessionId ||
+        this.db.get('device', ticket.deviceId)?.data.revoked !== false) return false;
+    const lease = this.leases.get(ticket.taskId);
+    if (!lease) return true;
+    this.expire(lease);
+    return !['pending', 'human', 'releasing'].includes(lease.state) || lease.holder === ticket.deviceId;
   }
 
-  /** Consume a single-use, short-lived VNC WebSocket ticket issued by request({ type: 'vnc_ticket' }). */
-  consumeVncTicket(ticket: string): VncTicket {
-    requireThat(!this.closed && ticket.length >= 32, 'invalid_vnc_ticket');
-    const found = this.vncTickets.get(ticket);
-    this.vncTickets.delete(ticket);
-    requireThat(found && found.expiresAt > Date.now(), 'invalid_vnc_ticket');
-    requireThat(this.db.get('device', found.deviceId)?.data.revoked === false, 'revoked_device');
-    const live = this.sessions.vncTarget(found.taskId);
-    requireThat(
-      live && (found.socketPath ? live.socketPath === found.socketPath : live.port === found.port),
-      'browser_not_open',
-    );
-    return found;
+  consumeStreamTicket(token: string): BrowserStreamTicket {
+    requireThat(!this.closed && /^[a-f0-9]{64}$/.test(token), 'invalid_browser_stream_ticket');
+    const ticket = this.streamTickets.get(token);
+    this.streamTickets.delete(token);
+    requireThat(ticket && ticket.expiresAt > Date.now() && this.canWatch(ticket), 'invalid_browser_stream_ticket');
+    return ticket;
   }
 
   revoke(deviceId: string) {
     for (const lease of this.leases.values()) {
       if (lease.holder === deviceId) this.end(lease, 'expired');
     }
-    for (const [token, ticket] of this.vncTickets) {
-      if (ticket.deviceId === deviceId) this.vncTickets.delete(token);
+    for (const [token, ticket] of this.streamTickets) {
+      if (ticket.deviceId === deviceId) this.streamTickets.delete(token);
     }
   }
 
@@ -239,17 +230,13 @@ export class BrowserControl {
           requireThat(false, 'browser_control_held');
         }
         requireThat(!previous || previous.state !== 'releasing', 'browser_control_held');
-        await this.sessions.openForHuman(request.taskId, request.url ?? 'https://www.google.com', {
+        const existing = this.sessions.sessionId(request.taskId);
+        if (existing) return { opened: true, sessionId: existing, serverNow: Date.now() };
+        const session = await this.sessions.openForHuman(request.taskId, undefined, {
           ...(request.width ? { width: request.width } : {}),
           ...(request.height ? { height: request.height } : {}),
         });
-        // Compute lease expiry AFTER Chrome spawn completes so slow launches don't burn the TTL.
         const readyNow = Date.now();
-        if (previous && previous.holder === deviceId && previous.state === 'human') {
-          previous.expiresAt = readyNow + this.leaseMs;
-          this.publish(previous);
-          return { ...previous, opened: true, serverNow: Date.now() };
-        }
         this.sessions.reserve(request.taskId);
         try {
           this.pause(request.taskId);
@@ -266,6 +253,9 @@ export class BrowserControl {
           this.expire(lease);
           if (lease.state === 'pending') {
             this.sessions.refreshObservation(lease.taskId);
+            await this.sessions.setOwnerControl(lease.taskId, true);
+            this.expire(lease);
+            if (lease.state !== 'pending') return { ...lease, opened: true, sessionId: session.sessionId, serverNow: Date.now() };
             lease.state = 'human';
             lease.expiresAt = Date.now() + this.leaseMs;
             this.publish(lease);
@@ -273,7 +263,14 @@ export class BrowserControl {
         } catch {
           this.end(lease, 'expired');
         }
-        return { ...lease, opened: true, serverNow: Date.now() };
+        if (request.url && lease.state === 'human') {
+          const active = (await this.sessions.viewStatus(request.taskId)).tabs.find(tab => tab.active);
+          if (active) {
+            await this.sessions.humanInput(request.taskId, deviceId, session.sessionId, active.tabId, undefined,
+              { action: 'navigate', url: request.url }, () => this.canInput(request.taskId, deviceId));
+          }
+        }
+        return { ...lease, opened: true, sessionId: session.sessionId, serverNow: Date.now() };
       });
     }
 
@@ -294,62 +291,34 @@ export class BrowserControl {
       });
     }
 
-    if (request.type === 'resize') {
-      const previous = this.leases.get(request.taskId);
-      if (previous) this.expire(previous);
-      if (previous && ['pending', 'human'].includes(previous.state) && previous.holder !== deviceId) {
-        requireThat(false, 'browser_control_held');
-      }
-      const result = await this.sessions.resize(request.taskId, request.width, request.height);
-      return { ...result, serverNow: Date.now() };
-    }
-
     if (request.type === 'reload') {
-      const previous = this.leases.get(request.taskId);
-      if (previous) this.expire(previous);
-      if (previous && ['pending', 'human'].includes(previous.state) && previous.holder !== deviceId) {
-        requireThat(false, 'browser_control_held');
-      }
-      const result = await this.sessions.reload(request.taskId, request.ignoreCache ?? false);
-      let resumed = false;
-      if (request.resume && !this.sessions.isHeld(request.taskId)) {
-        this.resumeTask?.(
-          request.taskId,
-          'The remote Chrome tab has been reloaded cleanly. Call browser.observe first to inspect the current page and continue the task.',
-        );
-        resumed = true;
-      }
-      return { ...result, resumed, serverNow: Date.now() };
+      return this.withTaskLock(request.taskId, async () => {
+        const lease = this.leases.get(request.taskId);
+        if (lease) this.expire(lease);
+        const held = this.sessions.isHeld(request.taskId);
+        requireThat(!held || (lease?.holder === deviceId && lease.state === 'human'), 'browser_control_held');
+        const result = await this.sessions.reload(request.taskId);
+        const resumed = Boolean(request.resume && !held && !result.crashed);
+        if (resumed) {
+          this.resumeTask?.(request.taskId, 'The browser tab was reloaded cleanly. Call browser.observe first, then continue the task.');
+        }
+        return { ...result, resumed, serverNow: Date.now() };
+      });
     }
 
-    if (request.type === 'vnc_ticket') {
-      const target = this.sessions.vncTarget(request.taskId);
-      requireThat(target, 'browser_vnc_unavailable', 'Live VNC stream is not active for this session.');
-      const token = randomBytes(32).toString('hex');
-      const ticket: VncTicket = {
-        ticket: token,
+    if (request.type === 'stream_ticket') {
+      const stream: BrowserStreamTicket = {
         taskId: request.taskId,
         deviceId,
-        host: target.host,
-        port: target.port,
-        ...(target.socketPath ? { socketPath: target.socketPath } : {}),
-        ...(target.passwordFile ? { passwordFile: target.passwordFile } : {}),
-        width: target.width,
-        height: target.height,
-        display: target.display,
+        sessionId: request.sessionId,
+        ...(request.tabId ? { tabId: request.tabId } : {}),
         expiresAt: Date.now() + 30_000,
       };
-      this.vncTickets.set(token, ticket);
-      return {
-        ticket: token,
-        taskId: ticket.taskId,
-        width: ticket.width,
-        height: ticket.height,
-        backend: target.backend,
-        resizable: target.resizable,
-        expiresAt: ticket.expiresAt,
-        serverNow: Date.now(),
-      };
+      requireThat(this.canWatch(stream), 'browser_stream_unavailable', 'This browser is closed or held by another device.');
+      requireThat(this.streamTickets.size < 256, 'browser_stream_capacity');
+      const ticket = randomBytes(32).toString('hex');
+      this.streamTickets.set(ticket, stream);
+      return { ticket, expiresAt: stream.expiresAt, serverNow: Date.now() };
     }
 
     if (request.type === 'take') {
@@ -379,8 +348,16 @@ export class BrowserControl {
             this.expire(lease);
             if (lease.state === 'pending') {
               this.sessions.refreshObservation(lease.taskId);
+              await this.sessions.setOwnerControl(lease.taskId, true);
+              this.expire(lease);
+              if (lease.state !== 'pending') return;
               lease.state = 'human';
               lease.expiresAt = Date.now() + this.leaseMs;
+              const sessionId = this.sessions.sessionId(request.taskId);
+              if (request.tabId && sessionId) {
+                await this.sessions.humanInput(request.taskId, deviceId, sessionId, request.tabId, undefined,
+                  { action: 'switch_tab' }, () => this.canInput(request.taskId, deviceId)).catch(() => {});
+              }
               this.publish(lease);
             }
           } catch {
@@ -430,6 +407,11 @@ export class BrowserControl {
       return { ...lease, serverNow: Date.now() };
     }
     requireThat(lease.state === 'human', 'browser_handoff_pending');
+    if (request.type === 'resize') {
+      requireThat(this.sessions.sessionId(request.taskId) === request.sessionId, 'browser_not_open');
+      const result = await this.sessions.resize(request.taskId, request.width, request.height);
+      return { ...result, serverNow: Date.now() };
+    }
     if (request.type === 'cookies_export') {
       return { cookies: await this.sessions.exportCookies(request.taskId) };
     }
@@ -438,16 +420,18 @@ export class BrowserControl {
       return { imported: true };
     }
     try {
-      return await this.sessions.humanInput(request.taskId, request.frameId, request.input);
-    } catch {
-      throw new Error('Browser input did not confirm completion. Inspect a fresh frame before acting again.');
+      return await this.sessions.humanInput(request.taskId, deviceId, request.sessionId, request.tabId, request.frameId,
+        request.input, () => this.canInput(request.taskId, deviceId));
+    } catch (error) {
+      if (error instanceof Fault) throw error;
+      throw new Fault('browser_input_unconfirmed', 'Inspect a fresh frame before acting again.');
     }
   }
 
   async close() {
     this.closed = true;
     clearInterval(this.timer);
-    this.vncTickets.clear();
+    this.streamTickets.clear();
     for (const lease of this.leases.values()) this.end(lease, 'expired');
     await Promise.all(this.transitions);
   }

@@ -43,7 +43,7 @@ export function registerDirectBrowser(
       const show = Visibility.parse(args).show === true;
       return asJson(await sessions.execute(
         taskId, 'direct', show ? 'Show browser' : 'Observe page', signal, session => sessions.observe(session),
-        undefined, { show, requireOpen: !show },
+        { show, requireOpen: !show },
       ));
     },
   });
@@ -54,13 +54,13 @@ export function registerDirectBrowser(
       version: 1,
       effects: ['unknown'],
       inputSchema: z.toJSONSchema(Act),
-      description: 'Execute ONE human-paced OS browser action using the latest observation, then wait for the page to settle and return the updated screen and clickable elements. Never call browser.act in parallel—always inspect and react one step at a time. Target elements either by clickable ref (e.g. {action:"click",ref:"4"}) or normalized 0..1000 screen coordinates (e.g. {action:"click",x:500,y:320}). Supports click, hover, type, fill, press, scroll, drag, wait, navigate, back, new_tab, switch_tab, close_tab.',
+      description: 'Execute ONE human-paced OS browser action using the latest observation, then wait for the page to settle and return the updated screen and clickable elements. Never call browser.act in parallel—always inspect and react one step at a time. Target elements either by clickable ref (e.g. {action:"click",ref:"4"}) or normalized 0..1000 screen coordinates (e.g. {action:"click",x:500,y:320}). Supports click, hover, type, fill, press, scroll, drag, wait, navigate, back, forward, new_tab, switch_tab, close_tab. Use tabId from the latest observation to switch or close a tab.',
       parse: input => asData(Act.parse(input)),
       target: () => 'Task browser',
       execute: async (args, signal) => {
         const input = Act.parse(args);
         return asJson(await sessions.execute(taskId, 'direct', input.input.action, signal, session => sessions.act(session, input.observation, input.input),
-          undefined, { requireOpen: true }));
+          { requireOpen: true }));
       },
       // Scrolling dispatches real wheel events; a page can observe them and act. No browser
       // interaction is certified routine: side effects like payment submits can ride a scroll.
@@ -78,7 +78,7 @@ export function registerDirectBrowser(
       sessions.execute(taskId, 'direct', 'Save screenshot', signal, async session => {
         const artifact = artifacts.publish(taskId, `browser-${Date.now()}.png`, 'image/png', await sessions.capture(session));
         return { artifactIds: [artifact.id] };
-      }, undefined, { requireOpen: true }),
+      }, { requireOpen: true }),
   });
   registerBuiltin(
     gate,
@@ -93,6 +93,7 @@ export function registerDirectBrowser(
       execute: async args => {
         const { reason } = RequestHuman.parse(args);
         requireThat(sessions.isOpen(taskId), 'browser_not_open');
+        sessions.awaitHuman(taskId);
         onHumanRequested?.(taskId, reason);
         return { pausedForHuman: true, reason };
       },

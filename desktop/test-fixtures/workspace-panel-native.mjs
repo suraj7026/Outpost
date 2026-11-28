@@ -27,7 +27,7 @@ export function workspaceFixture(options = {}) {
         const attachmentText = `# Retrieved attachment ${marker}\nArtifact bytes, not metadata.\n`;
         records.push(row('artifact', `${taskId}-attachment`, { taskId, name: 'attachment.md', mime: 'text/markdown', size: Buffer.byteLength(attachmentText), hash: hash(attachmentText) }, 6));
       }
-      if (!options.empty) records.push(row('browser', taskId, { taskId, state: 'running', mode: 'direct', engine: 'chrome-x11', url: 'https://workspace-browser.invalid/research', action: 'Reading synthetic page' }, 7));
+      if (!options.empty) records.push(row('browser', taskId, { taskId, state: 'running', mode: 'direct', engine: 'chromium-headless', url: 'https://workspace-browser.invalid/research', action: 'Reading synthetic page' }, 7));
     }
     const artifacts = Object.fromEntries([workspaceTask, workspaceOtherTask].map(taskId => {
       const taskLabel = taskId === workspaceTask ? 'Shared workspace task' : 'Other workspace task';
@@ -56,15 +56,7 @@ export function installWorkspaceTransport({ registry, states }) {
     throw new Error(`Blocked unexpected workspace IPC: ${command}`);
   };
   const requireValue = (condition, command, args) => { if (!condition) deny(command, args); };
-  let jpeg;
-  const frame = () => {
-    if (jpeg) return jpeg;
-    const canvas = document.createElement('canvas'); canvas.width = 960; canvas.height = 600;
-    const ctx = canvas.getContext('2d'); ctx.fillStyle = '#f6f5f0'; ctx.fillRect(0, 0, 960, 600);
-    ctx.fillStyle = '#202428'; ctx.font = '32px sans-serif'; ctx.fillText('Workspace synthetic live browser', 50, 100);
-    jpeg = canvas.toDataURL('image/jpeg').split(',')[1];
-    return jpeg;
-  };
+  const tickets = new Set();
   window.isTauri = true;
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
@@ -100,10 +92,24 @@ export function installWorkspaceTransport({ registry, states }) {
       if (op === 'update_status') throw 'No synthetic update receipt';
       if (op === 'agent_request' && args.payload?.type === 'runtime.inventory') throw 'Synthetic runtime inventory unavailable';
       if (op === 'connection_info') return { environmentId: owner, endpoint: registry.environments[owner].activeRoute, deviceId: 'workspace-synthetic-device', publicKey: '', pending: false, pendingError: null, nativeSidebar: false };
+      if (op === 'browser_request') {
+        const { taskId, type, sessionId } = args.payload;
+        requireValue(!state.offline && state.documents[taskId] && type === 'stream_ticket' && sessionId === `${owner}:${taskId}`, command, args);
+        const ticket = `${sessionId}:${++sequence}`;
+        tickets.add(ticket);
+        return { ticket };
+      }
+      if (op === 'browser_stream_url') {
+        requireValue(tickets.delete(args.ticket) && args.ticket.startsWith(`${owner}:`), command, args);
+        const url = new URL('/fixture/browser/stream', location.href);
+        url.protocol = 'ws:';
+        url.searchParams.set('ticket', args.ticket);
+        return url.href;
+      }
       if (op === 'query') {
         if (state.offline) throw new Error('Synthetic workspace owner offline');
         if (args.kind === 'snapshot') return { protocolVersion: 1, cursor: state.cursor, records: structuredClone(state.records) };
-        if (args.kind === 'runtime') return { configured: true, model: 'workspace-fixture', piManagement: false, browserDirect: false, browserTakeover: true, browserEngine: 'chrome-x11', hostAdministration: false };
+        if (args.kind === 'runtime') return { configured: true, model: 'workspace-fixture', piManagement: false, browserDirect: state.records.some(record => record.kind === 'browser'), browserTakeover: true, browserEngine: 'chromium-headless', browserPageStream: true, browserProtocol: 2, hostAdministration: false };
         if (args.kind === 'models') return { models: ['workspace-fixture'], defaultModel: 'workspace-fixture' };
         if (args.kind === 'events') return { events: [], nextCursor: state.cursor, hasMore: false };
         const payload = args.payload;
@@ -121,7 +127,7 @@ export function installWorkspaceTransport({ registry, states }) {
           if (control.holdReads.some(hold => hold.owner === owner && hold.taskId === payload.taskId && hold.path === payload.path)) return new Promise(resolve => control.heldReads.push({ owner, ...payload, result, resolve }));
           return result;
         }
-        if (args.kind === 'browser.frame') return { frame: frame(), capturedAt: new Date().toISOString(), frameId: String(++sequence), width: 960, height: 600, controlEpoch: 'workspace-frame-epoch', control: null, tabs: [{ tab: 0, url: 'https://workspace-browser.invalid/research', active: true }], session: { state: 'running', mode: 'direct', url: 'https://workspace-browser.invalid/research', action: 'Reading synthetic page' } };
+        if (args.kind === 'browser.frame') return { sessionId: `${owner}:${payload.taskId}`, width: 960, height: 600, controlEpoch: 'workspace-frame-epoch', control: null, tabs: [{ tabId: 'workspace-tab', title: 'Workspace research', url: 'https://workspace-browser.invalid/research', active: true, document: 1, viewport: 0 }], session: { state: 'running', mode: 'direct', url: 'https://workspace-browser.invalid/research', action: 'Reading synthetic page' } };
       }
       if (op === 'stream_events') return new Promise(resolve => {
         const stream = { channel: args.channel, index: 0, resolve }; streams.set(owner, stream);

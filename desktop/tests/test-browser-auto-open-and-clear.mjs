@@ -42,7 +42,7 @@ try {
       { id: T1, kind: 'task', revision: 1, updatedAt: nowIso(), data: { taskId: T1, goal: 'Check movie showtimes', profile: 'browser', state: 'running', model: 'fixture' } },
       { id: T2, kind: 'task', revision: 1, updatedAt: nowIso(), data: { taskId: T2, goal: 'Previous chat', profile: 'browser', state: 'verifying', model: 'fixture' } },
       // Previous chat T2 still has an idle browser held in memory
-      { id: T2, kind: 'browser', revision: 1, updatedAt: nowIso(), data: { taskId: T2, state: 'idle', mode: 'direct', engine: 'chrome-x11', url: 'https://old.example', action: 'Ready' } },
+      { id: T2, kind: 'browser', revision: 1, updatedAt: nowIso(), data: { taskId: T2, state: 'idle', mode: 'direct', engine: 'chromium-headless', url: 'https://old.example', action: 'Ready' } },
     ];
     window.__openBrowsers = new Set([T2]);
 
@@ -86,7 +86,9 @@ try {
               defaultTaskMode: 'full_control',
               browserDirect: true,
               browserTakeover: true,
-              browserEngine: 'chrome-x11',
+              browserPageStream: true,
+              browserProtocol: 2,
+              browserEngine: 'chromium-headless',
               openBrowsers: window.__openBrowsers.size,
               browserControlEpoch: EPOCH,
               unrestrictedCommands: true,
@@ -102,9 +104,8 @@ try {
             const otherOpenBrowserCount = [...window.__openBrowsers].filter(id => id !== taskId).length;
             return {
               session: rec?.data ?? null,
-              frame: null,
-              capturedAt: rec ? nowIso() : null,
-              vncAvailable: false,
+              sessionId: window.__openBrowsers.has(taskId) ? taskId : null,
+              tabs: [],
               control: null,
               controlEpoch: EPOCH,
               openBrowserCount: window.__openBrowsers.size,
@@ -130,7 +131,7 @@ try {
                 kind: 'browser',
                 revision: 2,
                 updatedAt: nowIso(),
-                data: { taskId: id, state: 'closed', mode: 'direct', engine: 'chrome-x11', url: 'https://old.example', action: 'Closed idle browser from another chat' },
+                data: { taskId: id, state: 'closed', mode: 'direct', engine: 'chromium-headless', url: 'https://old.example', action: 'Closed idle browser from another chat' },
               }]);
             }
             return { closedCount, closedTaskIds, skippedCount: 0, remainingCount: window.__openBrowsers.size, serverNow: Date.now() };
@@ -144,7 +145,7 @@ try {
                 kind: 'browser',
                 revision: 3,
                 updatedAt: nowIso(),
-                data: { taskId: id, state: 'closed', mode: 'direct', engine: 'chrome-x11', url: 'https://district.in/movies', action: 'Closed by owner' },
+                data: { taskId: id, state: 'closed', mode: 'direct', engine: 'chromium-headless', url: 'https://district.in/movies', action: 'Closed by owner' },
               }]);
             }
             return { closedCount: closedTaskIds.length, closedTaskIds, skippedCount: 0, remainingCount: 0, serverNow: Date.now() };
@@ -184,11 +185,15 @@ try {
   };
 
   await page.getByRole('button', { name: 'Open workspace' }).click();
-  const clearPrevBtn = workspacePanel.getByRole('button', { name: 'Close 1 open browser from previous chats' });
+  const menu = workspacePanel.getByLabel('More browser actions');
+  await menu.click();
+  const clearPrevBtn = workspacePanel.getByRole('button', { name: 'Close other idle browsers' });
   await clearPrevBtn.waitFor({ state: 'visible', timeout: 5_000 });
   await clearPrevBtn.click();
   await page.waitForFunction(() => window.__browserRequests.some(r => r.type === 'close_others'), null, { timeout: 5_000 });
+  await menu.click();
   await clearPrevBtn.waitFor({ state: 'hidden', timeout: 5_000 });
+  await menu.click();
   await closePane();
   await page.evaluate(() => { window.__browserFrameCalls = 0; });
 
@@ -198,7 +203,7 @@ try {
       kind: 'browser',
       revision,
       updatedAt: new Date().toISOString(),
-      data: { taskId, state, visible, showNonce, mode: 'direct', engine: 'chrome-x11', url: 'https://district.in/movies' },
+      data: { taskId, state, visible, showNonce, mode: 'direct', engine: 'chromium-headless', url: 'https://district.in/movies' },
     }]);
     return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   }, { taskId: T1, revision, state, visible, showNonce });

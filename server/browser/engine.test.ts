@@ -1,17 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { BrowserContext } from 'playwright-core';
 import {
   browserEnvironment,
   browserProfileRootFromEnvironment,
-  findChromeBinary,
-  cloneChromeProfile,
   launchTaskBrowser,
 } from './engine.js';
 
+import { BrowserWorker } from './worker.js';
 import { BrowserEgressProxy } from './ssrf-proxy.js';
 
 test('browser environment strips coordinator secrets and allows only safe display/Chrome vars', () => {
@@ -34,45 +34,20 @@ test('browser environment strips coordinator secrets and allows only safe displa
   assert.equal(browserProfileRootFromEnvironment('/data', { OUTPOST_CHROME_PROFILE_DIR: '/custom/profiles' }), '/custom/profiles');
 });
 
-test('cloneChromeProfile copies persistent cookies/passwords while skipping caches and locks', () => {
-  const root = mkdtempSync(join(tmpdir(), 'outpost-chrome-clone-'));
-  try {
-    const primary = join(root, 'primary');
-    const copy = join(root, 'task-clone');
-    mkdirSync(join(primary, 'Default', 'Cache'), { recursive: true });
-    writeFileSync(join(primary, 'Default', 'Login Data'), 'saved-passwords');
-    writeFileSync(join(primary, 'Default', 'Cache', 'blob'), 'skip-cache');
-    writeFileSync(join(primary, 'SingletonLock'), 'stale-lock');
-    writeFileSync(join(primary, 'DevToolsActivePort'), '9222\n/devtools/browser/1\n');
-
-    cloneChromeProfile(primary, copy);
-    assert.equal(readFileSync(join(copy, 'Default', 'Login Data'), 'utf8'), 'saved-passwords');
-    assert.equal(existsSync(join(copy, 'Default', 'Cache')), false);
-    assert.equal(existsSync(join(copy, 'SingletonLock')), false);
-    assert.equal(existsSync(join(copy, 'DevToolsActivePort')), false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('aborted and invalid browser launches fail before starting Chrome', async () => {
+test('an aborted browser launch does not start Chromium', async () => {
   await assert.rejects(
-    launchTaskBrowser({ profileDir: '/tmp/unused', startUrl: 'https://example.com', signal: AbortSignal.abort() }),
+    launchTaskBrowser({ profileDir: '/tmp/unused', signal: AbortSignal.abort() }),
     { name: 'AbortError' },
-  );
-  await assert.rejects(
-    launchTaskBrowser({ profileDir: '/tmp/unused', startUrl: 'file:///unused' }),
-    /browser_web_url_required/,
   );
 });
 
 test('Playwright observes, clicks, captures, and closes a real Chrome page', async t => {
-  let chromeBinary: string;
-  try { chromeBinary = findChromeBinary(); } catch { t.skip('No system Chrome installed'); return; }
   const root = mkdtempSync(join(tmpdir(), 'outpost-playwright-'));
   const fixture = createServer((_, res) => {
     res.writeHead(200, { 'content-type': 'text/html' });
-    res.end('<title>Outpost test</title><button onclick="this.textContent=\'Clicked\'">Show results</button>');
+    res.end(`<title>Outpost test</title><button onclick="this.textContent='Clicked'">Show results</button>
+      <input type="password" aria-label="Password" value="synthetic-test-secret">
+      <button onclick="alert('Page notice')">Show alert</button>`);
   });
   await new Promise<void>(resolve => fixture.listen(0, '127.0.0.1', resolve));
   const address = fixture.address();
@@ -83,19 +58,61 @@ test('Playwright observes, clicks, captures, and closes a real Chrome page', asy
   });
   let driver;
   try {
-    driver = await launchTaskBrowser({
-      profileDir: join(root, 'profile'), startUrl: 'http://fixture.example/', chromeBinary,
-      proxyServer: proxy.proxyUrl, headless: true, enableVnc: false,
-    });
+    try {
+      driver = await launchTaskBrowser({ profileDir: join(root, 'profile'), proxyServer: proxy.proxyUrl });
+    } catch (error) {
+      if (error instanceof Error && /Executable doesn't exist/.test(error.message)) {
+        t.skip('Playwright headless Chromium is not installed');
+        return;
+      }
+      throw error;
+    }
+    assert.equal((await driver.status()).url, 'about:blank');
+    await assert.rejects(driver.interact({ action: 'navigate', url: 'file:///unused' }), { code: 'browser_web_url_required' });
+    await driver.interact({ action: 'navigate', url: 'http://fixture.example/' });
     const before = await driver.observe({ includeImage: true });
     assert.equal(before.title, 'Outpost test');
     assert.ok(before.imageBase64);
+    assert.equal(JSON.stringify(before).includes('synthetic-test-secret'), false);
     const button = before.elements.find(element => element.label === 'Show results');
     assert.ok(button, JSON.stringify({ text: before.text, elements: before.elements }));
     const after = await driver.act({ action: 'click', ref: button.ref, includeImage: false });
     assert.match(after.text, /Clicked/);
     const screenshot = await driver.screenshot({ format: 'png' });
     assert.equal(screenshot.mimeType, 'image/png');
+    const alert = after.elements.find(element => element.label === 'Show alert');
+    assert.ok(alert);
+    await driver.setOwnerControl(true);
+    const clickedAlert = driver.interact({ action: 'click', ref: alert.ref });
+    let dialog;
+    for (let attempt = 0; attempt < 20 && !dialog; attempt++) {
+      dialog = (await driver.status()).tabs[0]?.dialog;
+      if (!dialog) await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(dialog?.message, 'Page notice');
+    await assert.rejects(driver.observe(), { code: 'browser_control_held' });
+    await driver.interact({ action: 'dialog', dialogId: dialog.id, accept: true });
+    await clickedAlert;
+    await driver.setOwnerControl(false);
+
+    await driver.resize(820, 460);
+    await driver.interact({ action: 'new_tab' });
+    const tabs = (await driver.status()).tabs;
+    const context = Reflect.get(driver, 'context') as BrowserContext;
+    const firstPage = context.pages()[0]!;
+    const cdp = await context.newCDPSession(firstPage);
+    const crashed = firstPage.waitForEvent('crash', { timeout: 5_000 });
+    void cdp.send('Page.crash').catch(() => {});
+    await crashed;
+    assert.equal((await driver.status()).tabs[0]?.crashed, true);
+    await driver.interact({ action: 'reload', tabId: tabs[0]!.tabId });
+    const recovered = (await driver.status()).tabs;
+    assert.deepEqual(recovered.map(tab => tab.tabId), tabs.map(tab => tab.tabId));
+    assert.equal(recovered[0]?.pageGeneration, 1);
+    assert.equal(recovered[0]?.crashed, false);
+    assert.equal(recovered[1]?.active, true);
+    assert.deepEqual(context.pages().find(page => page.url() === 'http://fixture.example/')?.viewportSize(), { width: 820, height: 460 });
+
     let closed = 0;
     driver.onClose(() => { closed++; });
     await driver.close();
@@ -105,6 +122,40 @@ test('Playwright observes, clicks, captures, and closes a real Chrome page', asy
     await driver?.close();
     await proxy.close();
     await new Promise<void>(resolve => fixture.close(() => resolve()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('supervised Chromium streams the same tab across viewer detach and changes viewport safely', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-browser-worker-'));
+  const worker = new BrowserWorker();
+  try {
+    const driver = await worker.create({ profileDir: root });
+    const first = (await driver.status()).tabs[0]!;
+    const getFrame = async (tabId: string, width: number, height: number) => {
+      let detach: (() => void) | undefined;
+      let timeout: NodeJS.Timeout | undefined;
+      try {
+        const wait = new Promise<void>((resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error('Page stream timed out')), 5_000);
+          void driver.watch(tabId, frame => {
+            if (frame.width === width && frame.height === height) resolve();
+          }).then(stop => { detach = stop; }, reject);
+        });
+        await wait;
+      } finally { clearTimeout(timeout); detach?.(); }
+    };
+    await getFrame(first.tabId, 1280, 720);
+    await driver.resize(820, 460);
+    await getFrame(first.tabId, 820, 460);
+    await driver.interact({ action: 'new_tab' });
+    const second = (await driver.status()).tabs.find(tab => tab.active)!;
+    assert.notEqual(second.tabId, first.tabId);
+    await driver.interact({ action: 'close_tab', tabId: first.tabId });
+    assert.equal((await driver.status()).tabs[0]?.tabId, second.tabId);
+    await driver.close();
+  } finally {
+    await worker.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

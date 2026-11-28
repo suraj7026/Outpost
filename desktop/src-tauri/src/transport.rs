@@ -790,11 +790,22 @@ impl State {
         let response = self.send_request(request).await
             .map_err(|_| "Browser reply lost. Inspect the current page before acting again.")?;
         if !response.status().is_success() {
-            return Err("Browser request rejected. Refresh the view and check control ownership before acting again.".into());
+            let body = response.json::<Value>().await.ok();
+            let code = body.as_ref().and_then(|body| body.get("error")).and_then(Value::as_str);
+            return Err(match code {
+                Some("browser_launch_failed") => "Could not start Chromium on the server.",
+                Some("browser_navigation_failed") => "The page could not load. The browser is still open.",
+                Some("browser_ssrf_blocked") => "This address is blocked by the server's browser network policy.",
+                Some("browser_web_url_required") => "Enter a public HTTP or HTTPS address.",
+                Some("stale_browser_frame") => "The page changed. Wait for a fresh frame before acting.",
+                Some("browser_capacity") => "All server browser slots are in use.",
+                Some("browser_stream_unavailable") => "Browser viewing is unavailable or held by another device.",
+                _ => "Browser request rejected. Refresh the view and check control ownership before acting again.",
+            }.into());
         }
         response.json().await.map_err(|_| "Invalid browser response. Inspect the current page before acting again.".into())
     }
-    pub(crate) fn browser_vnc_url(&self, ticket: &str) -> Result<String, String> {
+    pub(crate) fn browser_stream_url(&self, ticket: &str) -> Result<String, String> {
         if self.removed.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("Environment removed".into());
         }
@@ -804,8 +815,8 @@ impl State {
         if self.is_legacy_update_only() {
             return Err(LEGACY_UPDATE_ONLY_ERROR.into());
         }
-        if ticket.len() < 32 || ticket.len() > 128 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Invalid VNC stream ticket".into());
+        if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid browser stream ticket".into());
         }
         let endpoint = {
             let client = self.client.lock().map_err(|_| "Connection lock failed")?;
@@ -824,7 +835,7 @@ impl State {
             .set_scheme(ws_scheme)
             .map_err(|_| "Could not construct browser stream URL")?;
         let base = parsed.as_str().trim_end_matches('/');
-        let route = if self.environment_id.is_some() { "v2/browser/vnc" } else { "v1/browser/vnc" };
+        let route = if self.environment_id.is_some() { "v2/browser/stream" } else { "v1/browser/stream" };
         Ok(format!("{base}/{route}?ticket={ticket}"))
     }
     async fn enroll_device(
@@ -999,8 +1010,8 @@ pub async fn browser_request(state: tauri::State<'_, State>, payload: Value) -> 
 }
 
 #[tauri::command]
-pub fn browser_vnc_url(state: tauri::State<'_, State>, ticket: String) -> Result<String, String> {
-    state.browser_vnc_url(&ticket)
+pub fn browser_stream_url(state: tauri::State<'_, State>, ticket: String) -> Result<String, String> {
+    state.browser_stream_url(&ticket)
 }
 
 #[derive(Debug, Serialize)]
@@ -1950,18 +1961,18 @@ mod tests {
     }
 
     #[test]
-    fn browser_vnc_url_validates_ticket_and_builds_loopback_ws() {
+    fn browser_stream_url_validates_ticket_and_builds_loopback_ws() {
         let (state, _request) = fixture("200 OK", json!({}));
         let ticket = "a".repeat(64);
-        let url = state.browser_vnc_url(&ticket).unwrap();
+        let url = state.browser_stream_url(&ticket).unwrap();
         assert!(url.starts_with("ws://127.0.0.1:"));
-        assert!(url.ends_with(&format!("/v1/browser/vnc?ticket={ticket}")));
-        assert!(state.browser_vnc_url("short").is_err());
-        assert!(state.browser_vnc_url(&format!("{}!?", "a".repeat(62))).is_err());
+        assert!(url.ends_with(&format!("/v1/browser/stream?ticket={ticket}")));
+        assert!(state.browser_stream_url("short").is_err());
+        assert!(state.browser_stream_url(&format!("{}!?", "a".repeat(62))).is_err());
         state
             .route_available
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(state.browser_vnc_url(&ticket).is_err());
+        assert!(state.browser_stream_url(&ticket).is_err());
         fs::remove_dir_all(state.directory).unwrap();
     }
 

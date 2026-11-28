@@ -946,12 +946,12 @@ pub async fn environment_browser_request(
 }
 
 #[tauri::command]
-pub fn environment_browser_vnc_url(
+pub fn environment_browser_stream_url(
     registry: tauri::State<'_, Registry>,
     environment_id: String,
     ticket: String,
 ) -> Result<String, String> {
-    registry.get(&environment_id)?.browser_vnc_url(&ticket)
+    registry.get(&environment_id)?.browser_stream_url(&ticket)
 }
 
 #[tauri::command]

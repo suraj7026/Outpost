@@ -1,4 +1,5 @@
-import type { BrowserDriver, BrowserLaunchOptions, BrowserObservationPayload } from './engine.js';
+import { randomUUID } from 'node:crypto';
+import type { BrowserDriver, BrowserLaunchOptions, BrowserObservationPayload, BrowserPageFrame, BrowserTab } from './engine.js';
 
 export const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==',
@@ -7,10 +8,9 @@ export const PNG_1X1 = Buffer.from(
 
 export function createMockDriverFactory() {
   const launched: { options: BrowserLaunchOptions; driver: MockBrowserDriver }[] = [];
-  let nextPort = 5910;
   const createDriver = async (options: BrowserLaunchOptions): Promise<BrowserDriver> => {
     options.signal?.throwIfAborted();
-    const driver = new MockBrowserDriver(options, nextPort++);
+    const driver = new MockBrowserDriver(options);
     launched.push({ options, driver });
     return driver;
   };
@@ -23,7 +23,7 @@ export class MockBrowserDriver implements BrowserDriver {
   title = 'Browser fixture';
   text = 'Continue';
   typed = '';
-  tabs: { tab: number; url: string; active: boolean }[];
+  tabs: BrowserTab[];
   history: string[];
   cookies: Record<string, unknown>[] = [];
   alive = true;
@@ -31,19 +31,18 @@ export class MockBrowserDriver implements BrowserDriver {
   private listeners: (() => void)[] = [];
   actions: Record<string, unknown>[] = [];
 
-  constructor(public options: BrowserLaunchOptions, vncPort: number) {
-    this.info = {
-      display: 99,
-      cdpPort: 9222,
-      vncPort,
-      width: options.width ?? 1280,
-      height: options.height ?? 720,
-      backend: 'xvnc' as const,
-      resizable: true,
-    };
-    this.url = options.startUrl ?? 'about:blank';
+  constructor(public options: BrowserLaunchOptions) {
+    this.info = { width: options.width ?? 1280, height: options.height ?? 720 };
+    this.url = 'about:blank';
     this.history = [this.url];
-    this.tabs = [{ tab: 0, url: this.url, active: true }];
+    this.tabs = [this.makeTab(0, this.url)];
+  }
+
+  private makeTab(tab: number, url: string): BrowserTab {
+    return {
+      tab, tabId: randomUUID(), url, title: this.title, active: true,
+      loading: false, canGoBack: false, canGoForward: false, crashed: false, document: 0, viewport: 0,
+    };
   }
 
   private snapshot(includeImage = true): BrowserObservationPayload {
@@ -59,7 +58,6 @@ export class MockBrowserDriver implements BrowserDriver {
           label: 'Name',
           text: '',
           type: 'text',
-          value: this.typed,
           xNorm: 200,
           yNorm: 200,
           screenBox: { x: 180, y: 120, width: 240, height: 32 },
@@ -99,10 +97,12 @@ export class MockBrowserDriver implements BrowserDriver {
         this.typed = params.clear ? String(params.text ?? '') : this.typed + String(params.text ?? '');
         break;
       case 'navigate':
-        this.url = String(params.url);
-        this.title = new URL(this.url).pathname || '/';
+        this.url = new URL(String(params.url)).href;
+        this.title = new URL(this.url).pathname === '/' ? 'Browser fixture' : new URL(this.url).pathname;
         this.history.push(this.url);
-        this.tabs = this.tabs.map(t => (t.active ? { ...t, url: this.url } : t));
+        this.tabs = this.tabs.map(t => t.active
+          ? { ...t, url: this.url, title: this.title, canGoBack: true, document: t.document + 1 }
+          : t);
         break;
       case 'back':
         if (this.history.length > 1) {
@@ -113,21 +113,22 @@ export class MockBrowserDriver implements BrowserDriver {
         }
         break;
       case 'new_tab':
-        this.url = String(params.url);
+        this.url = String(params.url ?? 'about:blank');
         this.title = new URL(this.url).pathname || '/';
         this.tabs = [
           ...this.tabs.map(t => ({ ...t, active: false })),
-          { tab: this.tabs.length, url: this.url, active: true },
+          this.makeTab(this.tabs.length, this.url),
         ];
         break;
       case 'switch_tab': {
-        const idx = Number(params.tab);
+        const idx = typeof params.tabId === 'string' ? this.tabs.findIndex(t => t.tabId === params.tabId) : Number(params.tab);
         if (idx < 0 || idx >= this.tabs.length) throw new Error('browser_tab_not_found');
         this.tabs = this.tabs.map((t, i) => ({ ...t, active: i === idx }));
         this.url = this.tabs[idx]!.url;
         this.title = new URL(this.url).pathname || '/';
         break;
       }
+      case 'reload': await this.reload(); break;
       case 'close_tab': {
         if (this.tabs.length <= 1) throw new Error('browser_last_tab');
         const activeIdx = this.tabs.findIndex(t => t.active);
@@ -141,7 +142,20 @@ export class MockBrowserDriver implements BrowserDriver {
     return this.snapshot(Boolean(params.includeImage ?? true));
   }
 
-  async screenshot(): Promise<{ imageBase64: string; mimeType: string; width: number; height: number; url: string; title: string; tabs: { tab: number; url: string; active: boolean }[]; crashed?: boolean }> {
+  async setOwnerControl(_enabled: boolean): Promise<void> {}
+
+  async interact(params: Record<string, unknown>): Promise<void> {
+    await this.act({ ...params, includeImage: false });
+  }
+
+  async watch(tabId: string, receive: (frame: BrowserPageFrame) => void): Promise<() => void> {
+    const tab = this.tabs.find(item => item.tabId === tabId);
+    if (!tab) throw new Error('browser_tab_not_found');
+    receive({ data: PNG_1X1, ...this.info, tabId, document: tab.document, viewport: tab.viewport });
+    return () => {};
+  }
+
+  async screenshot(): Promise<{ imageBase64: string; mimeType: string; width: number; height: number; url: string; title: string; tabs: BrowserTab[]; crashed?: boolean }> {
     return {
       imageBase64: PNG_1X1.toString('base64'),
       mimeType: 'image/png',
@@ -159,19 +173,18 @@ export class MockBrowserDriver implements BrowserDriver {
       alive: this.alive,
       url: this.url,
       title: this.title,
-      tabs: this.tabs,
+      tabs: this.tabs.map(tab => ({ ...tab, crashed: tab.active && this.crashed })),
       width: this.info.width,
       height: this.info.height,
       crashed: this.crashed,
-      backend: this.info.backend,
-      resizable: this.info.resizable,
     };
   }
 
   async resize(width: number, height: number) {
     this.info.width = width;
     this.info.height = height;
-    return { width, height, backend: this.info.backend, resizable: this.info.resizable };
+    this.tabs = this.tabs.map(tab => ({ ...tab, viewport: tab.viewport + 1 }));
+    return { width, height };
   }
 
   async reload() {

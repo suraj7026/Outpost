@@ -222,27 +222,6 @@ UPDATER_UNITS = (
 )
 CTL_BIN = Path('/usr/local/bin/outpost-ctl')
 UPDATER_RUN_DIR = Path('/run/outpost-updater')
-CHROME_POLICY_DIR = Path('/etc/opt/chrome/policies/managed')
-CHROME_MANAGED_POLICY = {
-    'URLBlocklist': [
-        'file://*',
-        'chrome://*',
-        'chrome-extension://*',
-        'devtools://*',
-        'view-source:*',
-        'javascript:*',
-    ],
-    'URLAllowlist': [
-        'chrome://new-tab-page',
-        'chrome://newtab',
-        'chrome://new-tab-page-third-party',
-        'chrome://theme',
-        'chrome://favicon2',
-        'chrome://image',
-    ],
-    'BrowserSignin': 0,
-    'PasswordManagerEnabled': False,
-}
 STAGES = ('Preflight', 'Service accounts', 'Private Node runtime', 'Locked server dependencies',
           'Browser runtime', 'Protected configuration', 'Device enrollment', 'Persistent services',
           'Health verification', 'Server ready', 'Private connection', 'Authenticated registration')
@@ -262,10 +241,7 @@ COMMAND_STAGES = {
     'dependencies.npm-ci': 'server-dependencies',
     'dependencies.typescript-version': 'server-dependencies',
     'browser.system-dependencies': 'browser-runtime',
-    'browser.python-sync': 'browser-runtime',
     'browser.validate-launcher': 'browser-runtime',
-    'browser.runtime-ownership': 'browser-runtime',
-    'browser.runtime-permissions': 'browser-runtime',
     'configuration.release-ownership': 'protected-configuration',
     'configuration.release-permissions': 'protected-configuration',
     'enrollment.initialize': 'device-enrollment',
@@ -694,94 +670,41 @@ class Installer:
         self.run([str(self.node), str(self.release / 'node_modules/typescript/bin/tsc'), '--version'], command_id='dependencies.typescript-version', user='outpost-build')
 
     def browsers(self) -> None:
-        """Provision Xvnc/Xvfb + openbox + Google Chrome for the TypeScript Playwright X11 engine."""
+        """Provision shared libraries and qualify the packaged headless browser."""
         if not self.request['browser']:
             return
         apt_env = {**self.environment, 'DEBIAN_FRONTEND': 'noninteractive'}
-        self.run(
-            ['/usr/bin/apt-get', 'update'],
-            command_id='browser.system-dependencies',
-            env=apt_env,
-            timeout=300,
-        )
+        self.run(['/usr/bin/apt-get', 'update'], command_id='browser.system-dependencies', env=apt_env, timeout=300)
         self.run(
             ['/usr/bin/apt-get', 'install', '-y', '--no-install-recommends',
-             'tigervnc-standalone-server', 'x11-xserver-utils', 'xauth',
-             'xvfb', 'openbox', 'x11vnc',
-             'fonts-liberation', 'libnss3', 'libgbm1', 'libasound2t64',
-             'ca-certificates', 'curl', 'gnupg', 'wget'],
-            command_id='browser.system-dependencies',
-            env=apt_env,
-            timeout=900,
+             'apparmor', 'ca-certificates', 'fonts-liberation', 'libasound2t64',
+             'libatk-bridge2.0-0t64', 'libatk1.0-0t64', 'libcairo2', 'libcups2t64',
+             'libdbus-1-3', 'libdrm2', 'libexpat1', 'libgbm1', 'libglib2.0-0t64',
+             'libnspr4', 'libnss3', 'libpango-1.0-0', 'libx11-6', 'libx11-xcb1',
+             'libxcb1', 'libxcomposite1', 'libxdamage1', 'libxext6', 'libxfixes3',
+             'libxkbcommon0', 'libxrandr2'],
+            command_id='browser.system-dependencies', env=apt_env, timeout=900,
         )
-        arch = os.uname().machine
-        if arch in ('x86_64', 'amd64'):
-            if not any(Path(p).is_file() for p in ('/usr/bin/google-chrome-stable', '/usr/bin/google-chrome')):
-                deb = self.operation / 'google-chrome-stable.deb'
-                self.run(
-                    ['/usr/bin/wget', '-q', '-O', str(deb),
-                     'https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb'],
-                    command_id='browser.system-dependencies',
-                    env=apt_env,
-                    timeout=600,
-                )
-                try:
-                    self.run(
-                        ['/usr/bin/apt-get', 'install', '-y', str(deb)],
-                        command_id='browser.system-dependencies',
-                        env=apt_env,
-                        timeout=600,
-                    )
-                finally:
-                    deb.unlink(missing_ok=True)
-        elif not any(Path(p).is_file() for p in ('/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser')):
-            self.run(
-                ['/usr/bin/apt-get', 'install', '-y', '--no-install-recommends', 'chromium-browser'],
-                command_id='browser.system-dependencies',
-                env=apt_env,
-                timeout=600,
-            )
-        CHROME_POLICY_DIR.mkdir(parents=True, mode=0o755, exist_ok=True)
-        CHROME_POLICY_DIR.chmod(0o755)
-        atomic_json(CHROME_POLICY_DIR / 'outpost.json', CHROME_MANAGED_POLICY, 0o644)
+        source = self.release / 'deploy/environment/outpost-native-chromium.apparmor'
+        restrict_userns = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
+        if restrict_userns.exists() and restrict_userns.read_text().strip() == '1':
+            profile = Path('/etc/apparmor.d/outpost-native-chromium')
+            self.run(['/usr/bin/install', '-m', '0644', str(source), str(profile)],
+                     command_id='browser.system-dependencies')
+            self.run(['/usr/sbin/apparmor_parser', '-r', str(profile)],
+                     command_id='browser.system-dependencies')
+
         profiles_root = DATA / 'coordinator/chrome-profiles'
-        profiles = profiles_root / 'primary'
-        ephemeral = profiles_root / 'ephemeral'
-        for pdir in (profiles_root, profiles, ephemeral):
-            pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            pdir.chmod(0o700)
-            shutil.chown(pdir, user='outpost-coord', group='outpost-coord')
-        engine_entry = 'server/browser/engine.js' if (self.release / 'server/browser/engine.js').is_file() else 'server/browser/engine.ts'
-        node_args = [str(self.node)]
-        if engine_entry.endswith('.ts'):
-            node_args.extend(['--import', 'tsx'])
-        node_args.extend([
-            '--input-type=module', '-e',
-            (
-                'import { pathToFileURL } from "node:url"; '
-                'import { mkdtemp, rm } from "node:fs/promises"; '
-                'import { tmpdir } from "node:os"; '
-                'import { join } from "node:path"; '
-                'const { launchTaskBrowser } = await import(pathToFileURL(process.argv[1]).href); '
-                'const profileDir = await mkdtemp(join(tmpdir(), "outpost-browser-check-")); '
-                'let driver; '
-                'try { '
-                'driver = await launchTaskBrowser({ profileDir, enableVnc: true }); '
-                'const page = await driver.observe({ includeImage: true }); '
-                'if (page.url !== "about:blank" || page.text || !page.imageBase64 || '
-                '(!driver.info.vncSocketPath && !driver.info.vncPort)) '
-                'throw new Error("Could not observe Chrome on the virtual display"); '
-                '} finally { await driver?.close(); await rm(profileDir, { recursive: true, force: true }); }'
-            ),
-            str(self.release / engine_entry),
-        ])
-        self.run(
-            node_args,
-            command_id='browser.validate-launcher',
-            user='outpost-build',
-            env=self.environment,
-            timeout=90,
-        )
+        for directory in (profiles_root, profiles_root / 'primary', profiles_root / 'ephemeral'):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            directory.chmod(0o700)
+            shutil.chown(directory, user='outpost-coord', group='outpost-coord')
+        smoke = self.release / 'server/browser/smoke.js'
+        args = [str(self.node), str(smoke)]
+        if not smoke.is_file():
+            args = [str(self.node), '--import', 'tsx', str(smoke.with_suffix('.ts'))]
+        self.run(args, command_id='browser.validate-launcher', user='outpost-coord',
+                 env={**self.environment, 'HOME': str(DATA / 'coordinator')}, timeout=45)
 
     def configuration(self) -> None:
         """Write separate runtime credentials and static current-symlink config."""

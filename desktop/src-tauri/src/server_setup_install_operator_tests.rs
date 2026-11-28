@@ -484,7 +484,7 @@ fn health_requires_signed_identity_capabilities_and_exact_worker_manifest() {
     let plan = fresh_entry(&entries, &identity).unwrap().plan.unwrap();
     let environment = json!({"environmentId":plan.environment_id,"protocolVersion":2,"supportedProtocolVersions":[2],"legacyUnboundRequests":false,
         "runtime":{"release":RELEASE},"services":{"worker":{"configured":true},"hostAdministration":{"configured":true}}});
-    let runtime = json!({"piManagement":true,"configured":true,"hostAdministration":true,"browserEngine":"chrome-x11","browserDirect":true,"browserTakeover":true});
+    let runtime = json!({"piManagement":true,"configured":true,"hostAdministration":true,"browserEngine":"chromium-headless","browserPageStream":true,"browserProtocol":2,"browserDirect":true,"browserTakeover":true});
     let manifest = json!({"manifest":{"id":RELEASE,"piVersion":"fixture","extensions":[]}});
     let inventory = json!({"releaseId":RELEASE,"manifest":manifest["manifest"],"piVersion":"fixture","extensions":[]});
     verify_health(&environment, &runtime, &inventory, &plan, &manifest).unwrap();

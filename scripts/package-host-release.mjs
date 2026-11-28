@@ -72,6 +72,36 @@ function gitShortSha(sourceRoot) {
   }
 }
 
+function bundleBrowser(stage, cacheRoot, pin, playwrightVersion) {
+  if (pin?.platform !== 'linux-x64' || pin.playwrightVersion !== playwrightVersion
+      || !/^[a-f0-9]{64}$/.test(pin.sha256) || !Number.isSafeInteger(pin.bytes)
+      || pin.bytes <= 0 || pin.bytes > 160 * 1024 * 1024
+      || !/^https:\/\/cdn\.playwright\.dev\/builds\/cft\//.test(pin.url)) {
+    throw new Error('Invalid signed browser artifact pin');
+  }
+  mkdirSync(cacheRoot, { recursive: true });
+  const archive = join(cacheRoot, `browser-${pin.sha256}.zip`);
+  const matches = candidate => {
+    if (!existsSync(candidate) || lstatSync(candidate).size !== pin.bytes) return false;
+    return sha256(readFileSync(candidate)) === pin.sha256;
+  };
+  if (!matches(archive)) {
+    const download = mkdtempSync(join(cacheRoot, '.browser-download-'));
+    try {
+      const candidate = join(download, 'shell.zip');
+      execFileSync('/usr/bin/curl', ['-fsSL', '--max-time', '180', '--max-filesize', String(pin.bytes), '-o', candidate, pin.url], { timeout: 200_000 });
+      if (!matches(candidate)) throw new Error('Pinned Chromium artifact checksum mismatch');
+      renameSync(candidate, archive);
+    } finally {
+      rmSync(download, { recursive: true, force: true });
+    }
+  }
+  const target = join(stage, 'browser-runtime');
+  mkdirSync(target);
+  execFileSync('/usr/bin/unzip', ['-q', archive, '-d', target], { timeout: 60_000 });
+  return collectFiles(stage, 'browser-runtime', () => true);
+}
+
 /** Build a prebuilt, self-contained server release tarball (compiled JS + prod node_modules). */
 export function buildHostRelease({
   outputDir = join(root, 'desktop/src-tauri/resources'),
@@ -92,6 +122,7 @@ export function buildHostRelease({
     'package-lock.json',
     'deploy/agent/host-executor.mjs',
     'deploy/environment/chrome-policy.json',
+    'deploy/environment/outpost-native-chromium.apparmor',
     'deploy/environment/common.py',
     'deploy/environment/host_install.py',
     'deploy/environment/outpost-ctl.mjs',
@@ -143,20 +174,27 @@ export function buildHostRelease({
       'server/gateway/coordinator.js',
       'server/gateway/http.js',
       'server/browser/engine.js',
-      'server/browser/display.js',
+      'server/browser/worker-entry.js',
+      'server/browser/page-stream.js',
+      'server/browser/smoke.js',
       'server/scheduler/tools.js',
       'server/artifacts/workspace-review.js',
       'skills/browse-web/SKILL.md',
       'deploy/agent/host-executor.mjs',
       'deploy/environment/outpost-ctl.mjs',
+      'deploy/environment/outpost-native-chromium.apparmor',
     ];
     for (const entry of required) {
       if (!existsSync(join(stage, entry))) throw new Error(`Incomplete prebuilt server release: ${entry}`);
     }
 
-    // 3. Deterministic content hash from all compiled + static + skill files.
+    const dependencies = JSON.parse(readFileSync(join(stage, 'package.json'), 'utf8')).dependencies;
+    const runtimePins = JSON.parse(readFileSync(join(stage, 'deploy/environment/runtime-pins.json'), 'utf8'));
+    const browserFiles = bundleBrowser(stage, cacheRoot, runtimePins.browserArtifact, dependencies['playwright-core']);
+
+    // 3. Deterministic content hash from compiled, static, skill, and browser files.
     const hash = createHash('sha256');
-    const hashedFiles = [...new Set([...staticFiles, ...skillFiles, ...compiledFiles])].sort();
+    const hashedFiles = [...new Set([...staticFiles, ...skillFiles, ...compiledFiles, ...browserFiles])].sort();
     for (const rel of hashedFiles) {
       hash.update(rel + '\0').update(readFileSync(join(stage, rel)));
     }
@@ -166,7 +204,6 @@ export function buildHostRelease({
     if (!Number.isSafeInteger(policy.sequence) || policy.sequence < 1 || policy.compatibility !== 'native-v1') {
       throw new Error('Invalid qualified release policy');
     }
-    const dependencies = JSON.parse(readFileSync(join(stage, 'package.json'), 'utf8')).dependencies;
     const manifest = {
       schema: 2,
       id,

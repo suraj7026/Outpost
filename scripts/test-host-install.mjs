@@ -142,8 +142,9 @@ if(result.data.state!=='succeeded'||result.data.result.exitCode!==0||result.data
   check(inside([...confined, node, '--input-type=module', '-e', hostSmoke]).includes('root-gate-ok'), 'Non-root coordinator performs gated root host inspection with recorded evidence');
   check(inside(['systemctl', 'is-enabled', 'outpost-native-host']).trim() === 'enabled', 'Full server control persists across boots');
   if (request.browser) {
-    const smoke = "import {launchTaskBrowser} from './server/browser/engine.js';const driver=await launchTaskBrowser({profileDir:'/var/lib/outpost-native/coordinator/chrome-profiles/smoke',enableVnc:true});try{const obs=await driver.observe({includeImage:true});if(obs.url!=='about:blank'||obs.text||!obs.imageBase64||(!driver.info.vncSocketPath&&!driver.info.vncPort))throw Error('Chrome X11 verification failed');console.log('chrome-x11-ok')}finally{await driver.close()}";
-    check(inside([...confined, node, '--input-type=module', '-e', smoke], { timeout: 180000 }).includes('chrome-x11-ok'), 'Installed Chrome renders and exposes a live VNC endpoint under service confinement');
+    const smoke = '/opt/outpost-native/current/server/browser/smoke.js';
+    check(inside([...confined, node, smoke], { timeout: 180000 }).includes('chromium-headless-ok'),
+      'Pinned Chromium renders and streams a page under service confinement');
   }
   const conflict = { ...request, operationId: randomUUID(), environmentId: randomUUID() };
   inside(['/usr/bin/python3', '/test/host_install.py', '--bootstrap'], { input: Buffer.concat([Buffer.from(JSON.stringify(conflict) + '\n'), archive]) });

@@ -425,7 +425,7 @@ export class Coordinator {
     }
   }
   runtimeStatus() {
-    return { controlModes: [...controlModes], autoPolicyVersion, piManagement: !!this.options.worker, configured: !!this.options.worker, messageQueue: true, steerAndRestart: !!this.options.worker, defaultTaskMode: runtimeConfig(this.db).defaultTaskMode,model: this.options.inference?.model ?? null,hostAdministration: !!this.options.hosts,browserEngine: this.browsers?.engine ?? null,browserDirect: !!this.browsers,browserTakeover: !!this.browserControl,browserVnc: !!this.browsers,openBrowsers: this.browsers?.listOpen().length ?? 0,browserControlEpoch: this.browserControl?.epoch ?? null,unrestrictedCommands: !!this.options.unrestrictedCommands };
+    return { controlModes: [...controlModes], autoPolicyVersion, piManagement: !!this.options.worker, configured: !!this.options.worker, messageQueue: true, steerAndRestart: !!this.options.worker, defaultTaskMode: runtimeConfig(this.db).defaultTaskMode,model: this.options.inference?.model ?? null,hostAdministration: !!this.options.hosts,browserEngine: this.browsers?.engine ?? null,browserDirect: !!this.browsers,browserTakeover: !!this.browserControl,browserPageStream: !!this.browsers, browserProtocol: this.browsers ? 2 : null,openBrowsers: this.browsers?.listOpen().length ?? 0,browserControlEpoch: this.browserControl?.epoch ?? null,unrestrictedCommands: !!this.options.unrestrictedCommands };
   }
   environmentDescriptor() {
     return this.environment.descriptor({ worker: !!this.options.worker, hostAdministration: !!this.options.hosts });
@@ -437,7 +437,7 @@ export class Coordinator {
       runtime: { ...this.runtimeStatus(),hosts: Object.keys(this.options.hosts?.endpoints ?? {}) },
     });
   }
-  query(type: string, payload: Record<string,Json>) {
+  query(type: string, payload: Record<string,Json>, viewerDeviceId?: string) {
     if (type === 'automation.preview') {
       try {
         const request = z.strictObject({
@@ -463,14 +463,20 @@ export class Coordinator {
     }
     if (type === 'recovery.diagnostics') { RecoveryInput.parse(payload); return wire(this.recoveryDiagnostics()); }
     if (type === 'browser.frame') {
-      const { taskId, lastFrameId, includeImage } = z.strictObject({
+      const { taskId } = z.strictObject({
         taskId: z.uuid(),
         lastFrameId: z.string().min(1).max(128).optional(),
         includeImage: z.boolean().optional(),
       }).parse(payload);
       this.db.need('task',taskId);
       requireThat(this.browsers,'browser_unavailable');
-      return this.browsers.frame(taskId, lastFrameId, includeImage !== undefined ? { includeImage } : {}).then(frame => {
+      const browserId = this.browsers.sessionId(taskId);
+      const visible = !viewerDeviceId || !browserId || this.browserControl?.canWatch({
+        taskId, sessionId: browserId, deviceId: viewerDeviceId, expiresAt: 0,
+      });
+      return (visible ? this.browsers.viewStatus(taskId) : Promise.resolve({
+        session: { state: 'idle' }, sessionId: browserId, tabs: [],
+      })).then(frame => {
         const open = this.browsers?.listOpen() ?? [];
         const otherOpenBrowserCount = open.filter(item => item.taskId !== taskId).length;
         return wire({

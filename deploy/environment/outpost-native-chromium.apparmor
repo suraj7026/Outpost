@@ -1,0 +1,6 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+profile outpost-native-chromium /opt/outpost-native/releases/*/browser-runtime/chrome-headless-shell-linux64/chrome-headless-shell flags=(unconfined) {
+  userns,
+}

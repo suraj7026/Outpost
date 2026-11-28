@@ -38,6 +38,7 @@ export function assertSafeBrowserUrl(raw: string): string {
     requireThat(false, 'browser_web_url_required');
   }
   requireThat(parsed.protocol === 'https:' || parsed.protocol === 'http:', 'browser_web_url_required');
+  requireThat(!parsed.username && !parsed.password, 'browser_web_url_required');
   const host = normalizeHostname(parsed.hostname);
   requireThat(!isBlockedBrowserHostname(host), 'browser_ssrf_blocked', 'Navigation to local or private network addresses is blocked.');
   if (isIP(host) !== 0) {

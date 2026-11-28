@@ -109,37 +109,33 @@ def inspect(root: Path, browser: bool, full_control: bool, uv_dirs: list[Path],
         if browser:
             def browser_runtime() -> bool:
                 pins = json.loads(metadata(release / 'deploy/environment/runtime-pins.json'))
-                if pins.get('browserRuntime') != 'playwright-x11-v2':
+                if pins.get('browserRuntime') != 'chromium-headless-v1':
                     return False
                 ext = 'js' if is_v2 else 'ts'
                 browser_dir = release / 'server/browser'
-                if not all((browser_dir / f'{name}.{ext}').is_file() for name in ('engine', 'display', 'sessions')):
+                if not all((browser_dir / f'{name}.{ext}').is_file() for name in ('engine', 'worker-entry', 'page-stream', 'smoke')):
                     return False
                 if not (release / 'node_modules/playwright-core/package.json').is_file():
                     return False
-                policy_path = root / 'etc/opt/chrome/policies/managed/outpost.json'
-                if policy_path.exists() or root == Path('/'):
-                    try:
-                        policy = json.loads(metadata(policy_path))
-                    except (OSError, ValueError):
-                        return False
-                    if policy.get('DeveloperToolsAvailability') == 2 or policy.get('BrowserSignin') != 0:
-                        return False
-                    blocklist = policy.get('URLBlocklist')
-                    allowlist = policy.get('URLAllowlist')
-                    if not isinstance(blocklist, list) or 'chrome://*' not in blocklist:
-                        return False
-                    if not isinstance(allowlist, list) or 'chrome://new-tab-page' not in allowlist:
-                        return False
-                if root != Path('/'):
-                    return True
-                core_x11_bins = ('/usr/bin/openbox', '/usr/bin/xauth')
-                has_xvnc = Path('/usr/bin/Xvnc').is_file()
-                has_xvfb_vnc = Path('/usr/bin/Xvfb').is_file() and Path('/usr/bin/x11vnc').is_file()
-                chrome_bins = ('/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser')
-                return all(Path(p).is_file() for p in core_x11_bins) and (has_xvnc or has_xvfb_vnc) and any(Path(p).is_file() for p in chrome_bins)
+                binary = release / 'browser-runtime/chrome-headless-shell-linux64/chrome-headless-shell'
+                return executable(binary, prefix)
 
-            check('Browser runtime: missing playwright-x11-v2 engine modules, playwright-core, valid Chrome policy, or system X11/Chrome binaries', browser_runtime)
+            check('Browser runtime: missing pinned sandboxed Chromium or server browser modules', browser_runtime)
+
+            def chromium_apparmor() -> bool:
+                restrict = root / 'proc/sys/kernel/apparmor_restrict_unprivileged_userns'
+                try:
+                    restricted = restrict.read_text().strip() == '1'
+                except (FileNotFoundError, NotADirectoryError):
+                    return True
+                if not restricted:
+                    return True
+                installed = root / 'etc/apparmor.d/outpost-native-chromium'
+                expected = release / 'deploy/environment/outpost-native-chromium.apparmor'
+                return metadata(installed) == metadata(expected)
+
+            check('Browser sandbox: /etc/apparmor.d/outpost-native-chromium is missing or stale; '
+                  'run a server update to install it', chromium_apparmor)
 
     for name, mode in [('coordinator', 0o700), ('worker', 0o700), ('workspaces', 0o2770)]:
         def data_mode() -> bool:

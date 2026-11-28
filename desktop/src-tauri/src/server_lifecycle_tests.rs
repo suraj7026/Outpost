@@ -506,7 +506,7 @@ fn legacy_signing_server_is_restricted_to_updates_and_upgrades_to_v2() {
             );
         }
         assert!(state
-            .browser_vnc_url(&"a".repeat(32))
+            .browser_stream_url(&"a".repeat(64))
             .unwrap_err()
             .contains("Server update required"));
 

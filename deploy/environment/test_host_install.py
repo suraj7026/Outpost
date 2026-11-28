@@ -38,7 +38,7 @@ class HostInstallationTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         self.paths = {name: self.root / name.lower() for name in (
-            'PREFIX', 'DATA', 'CONFIG', 'OPERATIONS', 'UNIT_DIRECTORY', 'CHROME_POLICY_DIR',
+            'PREFIX', 'DATA', 'CONFIG', 'OPERATIONS', 'UNIT_DIRECTORY',
         )}
         self.patcher = patch.multiple(host, **self.paths)
         self.patcher.start()
@@ -203,26 +203,24 @@ class HostInstallationTests(unittest.TestCase):
     def prepare_browser_project(self) -> None:
         """Stage the browser build inputs that a prebuilt archive supplies."""
         self.installer.request['browser'] = True
-        engine = self.installer.release / 'server/browser/engine.js'
+        engine = self.installer.release / 'server/browser/smoke.js'
         engine.parent.mkdir(parents=True)
         engine.touch()
 
-    def test_chrome_x11_install_provisions_dependencies_and_managed_policy(self) -> None:
+    def test_headless_chromium_install_provisions_dependencies_and_checks_the_service_user(self) -> None:
         self.prepare_browser_project()
         with patch.object(self.installer, 'run') as run, patch.object(host.shutil, 'chown') as chown:
             self.installer.browsers()
         self.assertTrue((host.DATA / 'coordinator/chrome-profiles/primary').is_dir())
         chown.assert_any_call(host.DATA / 'coordinator/chrome-profiles/primary', user='outpost-coord', group='outpost-coord')
         calls = [call.args[0] for call in run.call_args_list]
-        apt_install = next(cmd for cmd in calls if cmd[:3] == ['/usr/bin/apt-get', 'install', '-y'] and 'xvfb' in cmd)
-        for pkg in ('tigervnc-standalone-server', 'x11-xserver-utils', 'xauth', 'xvfb', 'openbox', 'x11vnc'):
-            self.assertIn(pkg, apt_install)
-        policy = json.loads((host.CHROME_POLICY_DIR / 'outpost.json').read_text())
-        self.assertEqual(policy, json.loads(Path(__file__).with_name('chrome-policy.json').read_text()))
+        apt_install = next(cmd for cmd in calls if cmd[:3] == ['/usr/bin/apt-get', 'install', '-y'])
+        self.assertIn('libnss3', apt_install)
+        self.assertNotIn('xvfb', apt_install)
+        self.assertNotIn('google-chrome-stable', apt_install)
         validate_call = next(call for call in run.call_args_list if call.kwargs['command_id'] == 'browser.validate-launcher')
-        self.assertEqual(validate_call.kwargs['user'], 'outpost-build')
-        self.assertIn('driver.observe', validate_call.args[0][-2])
-        self.assertTrue(validate_call.args[0][-1].endswith('/server/browser/engine.js'))
+        self.assertEqual(validate_call.kwargs['user'], 'outpost-coord')
+        self.assertTrue(validate_call.args[0][-1].endswith('/server/browser/smoke.js'))
 
     def test_chrome_profile_directory_is_private_under_private_umask(self) -> None:
         """The persistent Chrome owner profile remains 0700 under private umask."""
@@ -235,7 +233,6 @@ class HostInstallationTests(unittest.TestCase):
         finally:
             os.umask(original_umask)
         self.assertEqual((host.DATA / 'coordinator/chrome-profiles/primary').stat().st_mode & 0o777, 0o700)
-        self.assertEqual((host.CHROME_POLICY_DIR / 'outpost.json').stat().st_mode & 0o777, 0o644)
 
     def test_progress_measures_finished_stages_and_does_not_claim_registration(self) -> None:
         """Server readiness is only 10/12; authentication happens later on the Mac."""

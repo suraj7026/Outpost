@@ -10,7 +10,7 @@ Current release: `evidence-order-20261031T055909Z`. Execution-evidence handling 
 - `surajhomeserver2`: K3s worker, persistent `pi-workspace` pod with **three containers** (`workspace`, `coordinator`, and restricted `pi-worker`), local Chrome-X11 browser runtime, authenticated `host-worker` executor.
 - Home volume: `/srv/remotejobs/pi-workspace` on worker → `/home/node` in workspace/coordinator. The Pi worker mounts only profile, sessions, task workspaces and read-only runtime subsets, not the full home or ledger. Projects: `/workspace`. Outpost data: `/home/node/.outpost`.
 - Selected runtime: `/home/node/.outpost/releases/evidence-order-20261031T055909Z`, mounted read-only at `/opt/outpost`. Both worker and managed CLI use this release and `/home/node/.pi/agent`. Run `pi --outpost-runtime` for identity. `/home/node/outpost-runtime` is retained as the previous runtime, not the active source.
-- Current browser source: direct Pi + Chrome-X11 (`Xvfb` + `openbox` + desktop Google Chrome + `xdotool` + passive zero-JS CDP + `x11vnc`), with the locked engine under `server/browser-engine`. Existing server releases migrate cleanly via the unified sequence-9 server update.
+- Current native releases use the [server-side task browser](../../specs/server-side-task-browser.md) with bundled Chromium and a page stream. The topology below documents a legacy deployment.
 - Pi 1.4.0 routes through the registered `outpost_action` tool. `tools: ['outpost_action']` is intentional: an empty array also disables custom tools in this SDK version. Startup verifies activation.
 - Ollama: `http://192.168.1.37:11434/v1`, default `glm-5.3-flash:cloud`. Exact per-task model names are preserved. No substitute models downloaded.
 - Private app path: Tauri/Rust → Mac loopback SSH forward → server-1 user port-forward service → pod loopback 4318. No public root/browser endpoint.
@@ -56,11 +56,7 @@ Installed release extensions are enabled automatically in worker sessions and th
 
 `install.sh` expects staging under `~/outpost-agent` on server 1, `hosts.json` rendered by `render-hosts.mjs`, an existing workspace, its runtime source/dependencies already uploaded, and the original pairing token file. Do not print or commit token files. It creates authenticated executors and patches the workspace deployment, which **replaces the pod**.
 
-The coordinator currently runs TypeScript and dependencies from a versioned persistent release, not an immutable application image. Do not edit the active release in place or upload updates to the old `/home/node/outpost-runtime`. Stage a new release, validate the CLI/worker installation identity and worker-only source subset, prepare the maintenance checkpoint, then activate matching read-only mounts. `provider-worker-patch.mjs RELEASE_ID` renders the patch; review and server-side dry-run it before applying. The Chrome-X11 browser engine source belongs to that versioned runtime at `/home/node/outpost-runtime/server/browser-engine`. The deployment's private `uv` environment may live at `/home/node/server/browser-engine`; keep its manifest and lockfile synchronized with the release. Provision `xvfb`, `openbox`, `xdotool`, `xclip`, `x11vnc`, and `google-chrome-stable` before activating it. Use:
-
-```sh
-/home/node/.local/bin/uv sync --frozen --project /home/node/server/browser-engine --index-url https://pypi.org/simple
-```
+The coordinator runs TypeScript and dependencies from a versioned persistent release. Stage a new release, validate the CLI and worker installation identity and worker-only source subset, prepare the maintenance checkpoint, then activate matching read-only mounts. Review and dry-run the patch rendered by `provider-worker-patch.mjs RELEASE_ID` before applying it. The signed native server package includes the pinned Chromium runtime. Qualify the runtime and sandbox for this historical Kubernetes layout separately before activating the new task browser here.
 
 The original stopped `outpost/outpost-coordinator` deployment, PVC, image, secret, and `~/outpost-cluster/pre-integration-data.tar.gz` remain for recovery. They are **not** a continuously updated backup of the new ledger. Do not run two coordinators against the same data directory.
 

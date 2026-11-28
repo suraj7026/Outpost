@@ -42,14 +42,14 @@ class DoctorTest(unittest.TestCase):
                                str(self.root), *args], text=True, capture_output=True, timeout=10)
 
     def put_browser_runtime(self, extension):
-        for module in ('engine', 'display', 'sessions'):
+        for module in ('engine', 'worker-entry', 'page-stream', 'smoke'):
             self.put(self.release / 'server/browser' / f'{module}.{extension}', 0o644)
         self.put(self.release / 'node_modules/playwright-core/package.json', 0o644, '{}')
         self.put(self.release / 'deploy/environment/runtime-pins.json', 0o644,
-                 json.dumps({'browserRuntime': 'playwright-x11-v2'}))
-        policy = self.root / 'etc/opt/chrome/policies/managed/outpost.json'
-        self.put(policy, 0o644, Path(__file__).with_name('chrome-policy.json').read_text())
-        return policy
+                 json.dumps({'browserRuntime': 'chromium-headless-v1'}))
+        binary = self.release / 'browser-runtime/chrome-headless-shell-linux64/chrome-headless-shell'
+        self.put(binary, 0o755)
+        return binary
 
     def test_clean_fixture(self):
         result = self.doctor('--check')
@@ -116,11 +116,22 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual(result.stdout.count('Config permissions'), 2)
         self.assertEqual(target.stat().st_mode & 0o777, 0o644)
 
-    def test_browser_profile_and_chrome_x11_metadata(self):
-        policy = self.put_browser_runtime('ts')
+    def test_browser_profile_and_pinned_headless_binary(self):
+        binary = self.put_browser_runtime('ts')
         result = self.doctor('--check', '--browser')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        value = json.loads(policy.read_text())
-        del value['BrowserSignin']
-        policy.write_text(json.dumps(value))
+        binary.chmod(0o644)
         self.assertIn('Browser runtime', self.doctor('--check', '--browser').stdout)
+
+    def test_browser_apparmor_profile_required_when_userns_restricted(self):
+        self.put_browser_runtime('ts')
+        self.put(self.root / 'proc/sys/kernel/apparmor_restrict_unprivileged_userns', 0o644, '1\n')
+        shipped = self.release / 'deploy/environment/outpost-native-chromium.apparmor'
+        self.put(shipped, 0o644, 'profile outpost-native-chromium {\n  userns,\n}\n')
+        self.assertIn('Browser sandbox', self.doctor('--check', '--browser').stdout)
+        installed = self.root / 'etc/apparmor.d/outpost-native-chromium'
+        self.put(installed, 0o644, 'stale\n')
+        self.assertIn('Browser sandbox', self.doctor('--check', '--browser').stdout)
+        installed.write_text(shipped.read_text())
+        result = self.doctor('--check', '--browser')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

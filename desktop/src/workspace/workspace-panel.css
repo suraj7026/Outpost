@@ -29,15 +29,11 @@
   border-left: 1px solid var(--control);
   box-shadow: -16px 0 40px rgb(0 0 0 / 32%);
 }
-/* Keep the browser toolbar clear of the floating task controls in split view. */
-.task-unified.workspace-enabled .workspace-panel:not(.workspace-panel-full) .browser-heading-row {
-  padding-right: 102px;
-}
 .task-unified.workspace-enabled .workspace-panel:not(.workspace-panel-full)[data-files-open="true"] .workspace-files-heading {
-  padding-right: 58px;
+  padding-inline-end: 58px;
 }
 .task-unified.workspace-enabled .workspace-panel:not(.workspace-panel-full)[data-files-open="false"] .workspace-tabs {
-  padding-right: 58px;
+  padding-inline-end: 58px;
 }
 /* True Full-Window Browser: edge-to-edge over the entire Outpost window */
 .task-unified.workspace-enabled .workspace-panel.workspace-panel-full {
@@ -50,12 +46,6 @@
 }
 .task-unified.workspace-enabled .workspace-panel.workspace-panel-full .workspace-tabs {
   display: none;
-}
-.task-unified.workspace-enabled .workspace-panel.workspace-panel-full .browser-heading-row {
-  box-sizing: border-box;
-  block-size: calc(48px + var(--shell-inset, 12px));
-  min-block-size: calc(48px + var(--shell-inset, 12px));
-  padding: var(--shell-inset, 12px) calc(var(--shell-inset, 12px) + 14px) 0 calc(var(--shell-inset, 12px) + 14px);
 }
 .task-unified.workspace-enabled .workspace-panel.workspace-panel-full .workspace-files {
   top: calc(48px + var(--shell-inset, 12px));

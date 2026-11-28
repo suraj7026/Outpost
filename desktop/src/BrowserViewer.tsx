@@ -1,112 +1,22 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
-  ArrowLeft,
-  ChevronRight,
-  ClipboardPaste,
-  Globe,
-  Maximize2,
-  Minimize2,
-  MoreHorizontal,
-  Play,
-  Power,
-  RotateCw,
-  Undo2,
-  X,
+  ArrowLeft, ArrowRight, Ellipsis, Globe, Maximize, Minimize, MousePointer2, Plus, RotateCw, Square, X,
 } from 'lucide-react';
-import type RFB from '@novnc/novnc';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import type { EnvironmentApi } from './api';
-import { nativeApp, recordedPreview } from './api';
-import { formatBrowserAddress } from './layman-copy';
+import { browserAddress, decodeBrowserFrame, type BrowserLease, type BrowserViewFrame, type BrowserViewState } from './browser-stream';
 import type { ServerRecord } from './types';
-import { text } from './types';
 import './browser-viewer.css';
 
-export interface BrowserControlLease {
-  leaseId: string;
-  holder: string;
-  state: 'pending' | 'human' | 'releasing' | 'released' | 'expired';
-  expiresAt: number;
-}
+type Input = { action: string } & Record<string, unknown>;
 
-interface BrowserFrame {
-  unchanged?: boolean;
-  session?: {
-    state?: string;
-    mode?: string;
-    action?: string;
-    url?: string;
-    vnc?: boolean;
-    width?: number;
-    height?: number;
-    crashed?: boolean;
-    backend?: 'xvnc' | 'xvfb';
-    resizable?: boolean;
-  } | null;
-  frame?: string | null;
-  capturedAt: string | null;
-  frameId?: string;
-  width?: number;
-  height?: number;
-  tabs?: { tab: number; url: string; active: boolean }[];
-  vncAvailable?: boolean;
-  crashed?: boolean;
-  backend?: 'xvnc' | 'xvfb';
-  resizable?: boolean;
-  control?: BrowserControlLease | null;
-  controlEpoch?: string;
-  openBrowserCount?: number;
-  otherOpenBrowserCount?: number;
-  serverNow?: number;
-}
+const PAGE_KEYS = new Set([
+  'Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown',
+  'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown',
+]);
 
-function clampViewport(width: number, height: number): { width: number; height: number } {
-  const w = Math.max(480, Math.min(1920, Math.floor(width / 2) * 2));
-  const h = Math.max(400, Math.min(1200, Math.floor(height / 2) * 2));
-  return { width: w, height: h };
-}
+function tabAddress(url: string | undefined) { return url === 'about:blank' ? '' : url ?? ''; }
 
-export function formatBrowserUrl(rawUrl: string): string {
-  if (!rawUrl) return '';
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.replace(/^www\./, '');
-    const path = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/$/, '');
-    return `${host}${path}`;
-  } catch {
-    return rawUrl;
-  }
-}
-
-function parseLease(record: ServerRecord | undefined): BrowserControlLease | null {
-  if (!record?.data) return null;
-  const leaseId = text(record, 'leaseId');
-  const holder = text(record, 'holder');
-  const state = text(record, 'state') as BrowserControlLease['state'];
-  const expiresAt = typeof record.data.expiresAt === 'number' ? record.data.expiresAt : 0;
-  if (!leaseId || !holder || !['pending', 'human', 'releasing', 'released', 'expired'].includes(state)) return null;
-  return { leaseId, holder, state, expiresAt };
-}
-
-export default function BrowserViewer({
-  taskId,
-  api,
-  connected,
-  session,
-  controlRecord,
-  otherOpenBrowserCount = 0,
-  taskState = '',
-  engine,
-  takeover = false,
-  deviceId = '',
-  active: viewActive = true,
-  embedded = false,
-  fullWindow = false,
-  onFullWindowChange,
-  canResumeAfterRelease = false,
-  onResumeTask,
-  filesButton,
-  fullWindowCycleButton,
-}: {
+interface BrowserViewerProps {
   taskId: string;
   api: EnvironmentApi;
   connected: boolean;
@@ -114,968 +24,454 @@ export default function BrowserViewer({
   controlRecord?: ServerRecord | undefined;
   otherOpenBrowserCount?: number;
   taskState?: string;
-  engine?: string | null;
+  supported: boolean;
   takeover?: boolean;
   deviceId?: string;
   active?: boolean;
   embedded?: boolean;
   fullWindow?: boolean;
-  onFullWindowChange?: (full: boolean) => void;
+  onFullWindowChange?: ((full: boolean) => void) | undefined;
   canResumeAfterRelease?: boolean;
-  onResumeTask?: () => Promise<void> | void;
+  onResumeTask?: (() => Promise<void> | void) | undefined;
   filesButton?: ReactNode;
   fullWindowCycleButton?: ReactNode;
-}) {
-  const [expanded, setExpanded] = useState(true);
-  const [enlarged, setEnlarged] = useState(false);
-  const [frame, setFrame] = useState<BrowserFrame | null>(null);
-  const [liveLease, setLiveLease] = useState<BrowserControlLease | null>(() => parseLease(controlRecord));
-  const [vncConnected, setVncConnected] = useState(false);
-  const [vncBackend, setVncBackend] = useState<'xvnc' | 'xvfb'>('xvfb');
-  const [vncError, setVncError] = useState('');
-  const [vncRetry, setVncRetry] = useState(0);
+}
+
+export default function BrowserViewer({
+  taskId, api, connected, session, controlRecord, supported, takeover = false, deviceId = '',
+  active = true, embedded = false, fullWindow = false, onFullWindowChange, taskState,
+  canResumeAfterRelease, onResumeTask, otherOpenBrowserCount, filesButton, fullWindowCycleButton,
+}: BrowserViewerProps) {
+  const [view, setView] = useState<BrowserViewState | null>(null);
+  const [frame, setFrame] = useState<BrowserViewFrame | null>(null);
+  const [watchTab, setWatchTab] = useState<string>();
+  const [socketState, setSocketState] = useState<'idle' | 'connecting' | 'live' | 'reconnecting'>('idle');
   const [error, setError] = useState('');
-  const [controlError, setControlError] = useState('');
-  const [actionFeedback, setActionFeedback] = useState('');
-  const [busyAction, setBusyAction] = useState<'open' | 'close' | 'close_others' | 'take' | 'release' | 'reload' | null>(null);
-  const [now, setNow] = useState(Date.now());
+  const [draft, setDraft] = useState('');
+  const [pending, setPending] = useState<string>();
+  const [visible, setVisible] = useState(() => !document.hidden);
   const [menuOpen, setMenuOpen] = useState(false);
+  const address = useRef<HTMLInputElement>(null);
+  const stage = useRef<HTMLDivElement>(null);
+  const dialogInput = useRef<HTMLInputElement>(null);
+  const pageInput = useRef<HTMLTextAreaElement>(null);
+  const menu = useRef<HTMLDetailsElement>(null);
+  const image = useRef<BrowserViewFrame | null>(null);
+  const currentSocket = useRef<WebSocket | null>(null);
+  const current = useRef({ sessionId: '', leaseId: '', tabId: '' });
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const queued = useRef(0);
+  const isComposing = useRef(false);
+  const lostInput = useRef(0);
+  const drag = useRef<{ pointer: number; x: number; y: number; frameId: string; button: number } | null>(null);
+  const lastMove = useRef(0);
+  const lastClick = useRef<{ at: number; x: number; y: number } | null>(null);
 
-  const dialog = useRef<HTMLDialogElement>(null);
-  const enlargeButton = useRef<HTMLButtonElement>(null);
-  const wasEnlarged = useRef(false);
-  const stageRef = useRef<HTMLDivElement>(null);
-  const vncHost = useRef<HTMLDivElement>(null);
-  const rfbRef = useRef<RFB | null>(null);
-  const vncConnectedRef = useRef(false);
-  const interactiveRef = useRef(false);
-  const alive = useRef(false);
-  const sending = useRef(false);
-  const current = useRef<BrowserFrame | null>(null);
-  const clockOffsetRef = useRef(0);
-  const includeImageParamSupported = useRef(true);
-  const resizeSupported = useRef(true);
-  const lastRequestedSize = useRef<{ width: number; height: number } | null>(null);
-  const toolbarRef = useRef<HTMLDivElement>(null);
-  const moreTriggerRef = useRef<HTMLButtonElement>(null);
-  const morePopoverRef = useRef<HTMLDivElement>(null);
-  const moreMenuRef = useRef<HTMLDivElement>(null);
-  const moreTriggerId = useId();
-  const morePopoverId = useId();
+  const viewSessionId = view?.sessionId ?? null;
+  const epoch = view?.controlEpoch;
+  const recordLease = controlRecord?.data as BrowserLease | undefined;
+  const lease = view?.control ?? recordLease;
+  const held = lease && ['pending', 'human', 'releasing'].includes(lease.state);
+  const mine = held && lease.holder === deviceId;
+  const owns = Boolean(mine && lease.state === 'human');
+  const blocked = Boolean(held && !mine);
+  const tabs = view?.tabs ?? [];
+  const agentTab = tabs.find(tab => tab.active);
+  const tab = tabs.find(item => item.tabId === watchTab) ?? agentTab;
+  const tabId = tab?.tabId;
+  const shownFrame = frame?.sessionId === viewSessionId && frame?.tabId === tabId &&
+    frame?.document === tab?.document && frame?.viewport === tab?.viewport ? frame : null;
+  const interactive = Boolean(connected && active && owns && socketState === 'live' && shownFrame && !tab?.crashed && !tab?.dialog);
+  current.current = { sessionId: viewSessionId ?? '', leaseId: owns ? lease?.leaseId ?? '' : '', tabId: tabId ?? '' };
 
-  const busy = busyAction !== null;
-
-  // Sync live SSE browser_control record immediately (<50ms latency, zero poll wait).
-  useEffect(() => {
-    const next = parseLease(controlRecord);
-    if (next) setLiveLease(next);
-  }, [controlRecord?.id, controlRecord?.revision, controlRecord?.updatedAt]);
-
-  useEffect(() => {
-    if (!viewActive) {
-      dialog.current?.close();
-      setEnlarged(false);
-      try { morePopoverRef.current?.hidePopover(); } catch { /* ignore */ }
-    }
-  }, [viewActive]);
-
-  useEffect(() => {
-    if (enlarged) dialog.current?.showModal();
-    else if (wasEnlarged.current) enlargeButton.current?.focus({ preventScroll: true });
-    wasEnlarged.current = enlarged;
-  }, [enlarged]);
-
-  const syncServerClock = (serverNow: unknown) => {
-    if (typeof serverNow === 'number' && Number.isFinite(serverNow)) {
-      clockOffsetRef.current = serverNow - Date.now();
-    }
-  };
-
-  const measureStage = useCallback(() => {
-    const el = stageRef.current;
-    if (!el) return null;
-    const width = el.clientWidth;
-    const height = el.clientHeight;
-    if (width < 200 || height < 200) return null;
-    return clampViewport(width, height);
+  const setImage = useCallback((next: BrowserViewFrame | null) => {
+    const previous = image.current;
+    image.current = next;
+    setFrame(next);
+    if (previous) requestAnimationFrame(() => URL.revokeObjectURL(previous.url));
   }, []);
 
-  const refreshStatus = useCallback(async (forceImage = false) => {
-    const previous = current.current;
-    const wantImage = forceImage || !vncConnectedRef.current;
-    const payload: Record<string, string | boolean> = { taskId };
-    if (previous?.frame && previous.frameId) payload.lastFrameId = previous.frameId;
-    if (!wantImage && includeImageParamSupported.current) payload.includeImage = false;
-    try {
-      let next: BrowserFrame;
-      try {
-        next = await api.query<BrowserFrame>('browser.frame', payload);
-      } catch (err) {
-        if ('includeImage' in payload) {
-          // Graceful backward compatibility with older servers whose Zod schema rejects includeImage.
-          includeImageParamSupported.current = false;
-          delete payload.includeImage;
-          next = await api.query<BrowserFrame>('browser.frame', payload);
-        } else {
-          throw err;
-        }
-      }
-      if (!alive.current) return null;
-      syncServerClock(next.serverNow);
-      const merged: BrowserFrame = next.unchanged && previous?.frame
-        ? { ...previous, ...next, frame: previous.frame, frameId: next.frameId ?? previous.frameId }
-        : next;
-      current.current = merged;
-      setFrame(merged);
-      if (merged.control !== undefined) setLiveLease(merged.control ?? null);
-      if (merged.backend === 'xvnc' || merged.backend === 'xvfb') setVncBackend(merged.backend);
-      setError('');
-      return merged;
-    } catch {
-      if (!alive.current) return null;
-      setError('Remote browser status unavailable. Retrying…');
-      return null;
-    }
-  }, [api, taskId]);
-
-  // Lightweight status loop: zero-screenshot metadata poll (4s) when VNC is live, 1.2s JPEG fallback otherwise.
   useEffect(() => {
-    alive.current = true;
-    current.current = null;
-    lastRequestedSize.current = null;
-    setFrame(null);
-    setLiveLease(parseLease(controlRecord));
-    setError('');
-    setControlError('');
-    setVncError('');
-    setVncConnected(false);
+    const sync = () => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', sync);
+    return () => document.removeEventListener('visibilitychange', sync);
+  }, []);
 
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let clock: ReturnType<typeof setInterval> | undefined;
-    const canQuery = connected && viewActive && expanded && !recordedPreview();
+  const refresh = useCallback(async () =>
+    api.query<BrowserViewState>('browser.frame', { taskId, includeImage: false }), [api, taskId]);
 
-    const tick = async () => {
-      if (cancelled || !canQuery || document.hidden) return;
-      await refreshStatus();
-      if (!cancelled && !document.hidden) {
-        timer = setTimeout(() => void tick(), vncConnectedRef.current ? 4000 : 1200);
-      }
-    };
-
-    const onVisibility = () => {
-      clearTimeout(timer);
-      clearInterval(clock);
-      if (document.hidden) return;
-      if (canQuery) {
-        setNow(Date.now());
-        clock = setInterval(() => setNow(Date.now()), 1000);
-        void tick();
-      }
-    };
-    onVisibility();
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      cancelled = true;
-      alive.current = false;
-      clearTimeout(timer);
-      clearInterval(clock);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [api, taskId, connected, viewActive, expanded, deviceId, refreshStatus]);
-
-  const state = frame?.session?.state ?? (session ? text(session, 'state') : '');
-  const url = frame?.session?.url ?? (session ? text(session, 'url') : '');
-  const active = ['starting', 'running', 'idle'].includes(state);
-  const crashed = Boolean(frame?.crashed ?? frame?.session?.crashed ?? session?.data.crashed);
-  const viewportWidth = frame?.width ?? (typeof session?.data.width === 'number' ? session.data.width : 1280);
-  const viewportHeight = frame?.height ?? (typeof session?.data.height === 'number' ? session.data.height : 720);
-  const lease = liveLease ?? frame?.control ?? null;
-  const held = !!lease && ['pending', 'human', 'releasing'].includes(lease.state);
-  const mine = held && lease.holder === deviceId;
-  const serverNow = now + clockOffsetRef.current;
-  const interactive = connected && active && mine && lease.state === 'human' && lease.expiresAt > serverNow;
-  interactiveRef.current = interactive;
-  const vncEpoch = frame?.controlEpoch ?? '';
-  const vncReady = Boolean(connected && viewActive && expanded && active && frame?.vncAvailable && vncEpoch && nativeApp() && !recordedPreview());
-
-  // Background-safe lease renewal: keeps your control lease alive even while switching to 1Password / OTP apps.
   useEffect(() => {
-    if (!connected || !active || !mine || !lease || !['pending', 'human'].includes(lease.state) || !vncEpoch || recordedPreview()) {
+    if (!supported || !connected || !active) return;
+    let alive = true;
+    void refresh().then(state => { if (alive) setView(state); }).catch(() => {});
+    return () => { alive = false; };
+  }, [refresh, supported, connected, active, session?.data.state, controlRecord?.revision]);
+
+  useEffect(() => {
+    if (!active || !visible || !supported || !connected || !viewSessionId || !epoch || blocked) {
+      setSocketState('idle');
+      setImage(null);
       return;
     }
     let cancelled = false;
-    const leaseId = lease.leaseId;
-    const renewIfNeeded = async (force = false) => {
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let attempts = 0;
+    const reconnect = () => {
       if (cancelled) return;
-      const remaining = lease.expiresAt - (Date.now() + clockOffsetRef.current);
-      if (!force && remaining > 90_000) return;
-      try {
-        const renewed = await api.browserRequest<BrowserControlLease & { serverNow?: number }>({
-          type: 'renew',
-          taskId,
-          epoch: vncEpoch,
-          leaseId,
-        });
-        if (!cancelled && renewed && typeof renewed.expiresAt === 'number') {
-          syncServerClock(renewed.serverNow);
-          setLiveLease({ leaseId: renewed.leaseId, holder: renewed.holder, state: renewed.state, expiresAt: renewed.expiresAt });
-          setControlError('');
-        }
-      } catch {
-        if (!cancelled) setControlError('Control lease could not be renewed. Take control again if needed.');
-      }
+      setSocketState('reconnecting');
+      retry = setTimeout(() => void connect(), Math.min(5_000, 300 * 2 ** Math.min(attempts++, 5)));
     };
-    const interval = setInterval(() => void renewIfNeeded(false), 20_000);
-    const onVisible = () => { if (!document.hidden) void renewIfNeeded(true); };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [api, taskId, connected, active, mine, lease?.leaseId, lease?.state, lease?.expiresAt, vncEpoch]);
-
-  // Sync RFB viewOnly live & immediately focus keyboard input whenever ownership flips.
-  useEffect(() => {
-    const rfb = rfbRef.current;
-    if (!rfb) return;
-    rfb.viewOnly = !interactive;
-    if (interactive) {
-      rfb.focus();
-      requestAnimationFrame(() => rfbRef.current?.focus());
-    }
-  }, [interactive]);
-
-  // Scale the live view while the agent works. Resize Chrome only during owner control.
-  useEffect(() => {
-    if (rfbRef.current) {
-      rfbRef.current.resizeSession = interactive && vncBackend === 'xvnc';
-    }
-  }, [vncBackend, interactive]);
-
-  // Connect embedded @novnc/novnc RFB canvas — never tears down when toggling Split <-> Full window.
-  useEffect(() => {
-    if (!vncReady || !vncHost.current) {
-      if (rfbRef.current) {
-        rfbRef.current.disconnect();
-        rfbRef.current = null;
-      }
-      vncConnectedRef.current = false;
-      setVncConnected(false);
-      return;
-    }
-
-    let cancelled = false;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let instance: RFB | null = null;
-    const container = vncHost.current;
-
-    const connectVnc = async () => {
+    const connect = async () => {
+      if (cancelled) return;
+      if (!attempts) setSocketState('connecting');
       try {
-        const ticketResult = await api.browserRequest<{ ticket: string; backend?: 'xvnc' | 'xvfb'; serverNow?: number }>({
-          type: 'vnc_ticket',
-          taskId,
-          epoch: vncEpoch,
+        const { ticket } = await api.browserRequest<{ ticket: string }>({
+          type: 'stream_ticket', taskId, epoch, sessionId: viewSessionId, ...(watchTab ? { tabId: watchTab } : {}),
         });
+        const url = await api.browserStreamUrl(ticket);
         if (cancelled) return;
-        syncServerClock(ticketResult.serverNow);
-        const backend = ticketResult.backend === 'xvnc' ? 'xvnc' : 'xvfb';
-        setVncBackend(backend);
-        const wsUrl = await api.browserVncUrl(ticketResult.ticket);
-        if (cancelled || !container) return;
-
-        const { default: RFBClient } = await import('@novnc/novnc');
-        if (cancelled || !container) return;
-
-        container.innerHTML = '';
-        instance = new RFBClient(container, wsUrl, { shared: true, wsProtocols: ['binary'] });
-        instance.scaleViewport = true;
-        instance.resizeSession = interactiveRef.current && backend === 'xvnc';
-        instance.focusOnClick = true;
-        instance.showDotCursor = true;
-        instance.background = '#0f1011';
-        instance.viewOnly = !interactiveRef.current;
-        rfbRef.current = instance;
-
-        instance.addEventListener('connect', () => {
-          if (!cancelled) {
-            vncConnectedRef.current = true;
-            setVncConnected(true);
-            setVncError('');
-            if (interactiveRef.current) {
-              instance?.focus();
-              requestAnimationFrame(() => instance?.focus());
-            }
+        const ws = new WebSocket(url);
+        currentSocket.current = ws;
+        ws.binaryType = 'arraybuffer';
+        ws.onopen = () => {
+          if (cancelled) return ws.close();
+          attempts = 0;
+          setSocketState('live');
+        };
+        ws.onmessage = event => {
+          if (cancelled || currentSocket.current !== ws) return;
+          if (typeof event.data === 'string') {
+            try {
+              const next = JSON.parse(event.data);
+              if (next?.type === 'status' && next.sessionId === viewSessionId && Array.isArray(next.tabs)) {
+                setView(previous => ({ ...previous, ...next }));
+                if (watchTab && !next.tabs.some((item: { tabId: string }) => item.tabId === watchTab)) setWatchTab(undefined);
+              }
+            } catch { /* Ignore malformed server events. */ }
+          } else if (event.data instanceof ArrayBuffer) {
+            const next = decodeBrowserFrame(event.data);
+            if (!next) return;
+            if (next.sessionId !== viewSessionId) URL.revokeObjectURL(next.url);
+            else setImage(next);
           }
-        });
-        instance.addEventListener('disconnect', () => {
-          if (!cancelled) {
-            vncConnectedRef.current = false;
-            setVncConnected(false);
-            if (rfbRef.current === instance) rfbRef.current = null;
-            retryTimer = setTimeout(() => {
-              if (!cancelled) setVncRetry(value => value + 1);
-            }, 2000);
-          }
-        });
-        instance.addEventListener('clipboard', (event: Event) => {
-          const detail = (event as CustomEvent<{ text?: string }>).detail;
-          if (detail?.text && navigator.clipboard?.writeText) {
-            void navigator.clipboard.writeText(detail.text).catch(() => {});
-          }
-        });
+        };
+        ws.onclose = () => {
+          if (currentSocket.current === ws) currentSocket.current = null;
+          if (cancelled) return;
+          void refresh().then(state => { if (!cancelled) setView(state); }).catch(() => {});
+          reconnect();
+        };
+        ws.onerror = () => ws.close();
       } catch {
-        if (!cancelled) {
-          vncConnectedRef.current = false;
-          setVncConnected(false);
-          setVncError('Live stream unavailable; showing snapshot fallback.');
-          retryTimer = setTimeout(() => {
-            if (!cancelled) setVncRetry(value => value + 1);
-          }, 3000);
-        }
+        reconnect();
       }
     };
-
-    void connectVnc();
+    void connect();
     return () => {
       cancelled = true;
-      clearTimeout(retryTimer);
-      if (instance) {
-        try { instance.disconnect(); } catch { /* ignore */ }
-      }
-      if (rfbRef.current === instance) rfbRef.current = null;
-      vncConnectedRef.current = false;
-      setVncConnected(false);
+      clearTimeout(retry);
+      currentSocket.current?.close();
+      currentSocket.current = null;
     };
-  }, [api, taskId, vncReady, vncEpoch, enlarged, vncRetry]);
+  }, [active, visible, supported, connected, viewSessionId, epoch, blocked, watchTab, taskId, api, refresh, setImage]);
 
-  const canDynamicResize = Boolean(frame?.resizable === true);
+  useEffect(() => () => {
+    if (image.current) URL.revokeObjectURL(image.current.url);
+  }, []);
 
-  // Dynamically resize remote Chrome display to match the exact Split / Full-window pane dimensions.
   useEffect(() => {
-    const stage = stageRef.current;
-    if (!stage || !interactive || !viewActive || !expanded || !vncEpoch || !canDynamicResize || !nativeApp() || recordedPreview()) {
+    setDraft(tabAddress(tab?.url));
+  }, [tabId]);
+
+  useEffect(() => {
+    if (address.current !== document.activeElement) setDraft(tabAddress(tab?.url));
+  }, [tab?.url]);
+
+  const controlRequest = useCallback(async (type: string, args: Record<string, unknown> = {}) => {
+    const controlEpoch = epoch ?? (await refresh()).controlEpoch;
+    if (!controlEpoch) throw new Error('The browser connection is unavailable.');
+    return api.browserRequest<BrowserLease & { resumed?: boolean; opened?: boolean }>({ type, taskId, epoch: controlEpoch, ...args });
+  }, [api, epoch, refresh, taskId]);
+
+  const runControl = async (type: string, args: Record<string, unknown> = {}) => {
+    if (pending) return;
+    setError('');
+    setPending(type);
+    try {
+      const result = await controlRequest(type, args);
+      if (type === 'release' && args.resume === true && result.state === 'released' && !result.resumed) await onResumeTask?.();
+    } catch (fault) {
+      setError(String(fault instanceof Error ? fault.message : fault));
+    } finally {
+      await refresh().then(setView).catch(() => {});
+      setPending(undefined);
+    }
+  };
+
+  useEffect(() => {
+    if (!connected || !active || !mine || !lease?.leaseId || !epoch || !['pending', 'human'].includes(lease.state)) return;
+    const keepAlive = setInterval(() => {
+      void controlRequest('renew', { leaseId: lease.leaseId }).catch(() => {
+        void refresh().then(setView).catch(() => {});
+      });
+    }, 45_000);
+    return () => clearInterval(keepAlive);
+  }, [connected, active, mine, lease?.state, lease?.leaseId, epoch, controlRequest, refresh]);
+
+  useEffect(() => {
+    const element = stage.current;
+    if (!element || !active || !owns || !lease?.leaseId || !viewSessionId || !connected) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let previous = '';
+    const observer = new ResizeObserver(entries => {
+      const rect = entries[0]?.contentRect;
+      if (!rect || !rect.width || !rect.height) return;
+      const width = Math.max(480, Math.min(1920, Math.round(rect.width)));
+      const height = Math.max(400, Math.min(1200, Math.round(rect.height)));
+      const key = width + ':' + height;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (previous === key) return;
+        previous = key;
+        void controlRequest('resize', { leaseId: lease.leaseId, sessionId: viewSessionId, width, height }).catch(() => {});
+      }, 180);
+    });
+    observer.observe(element);
+    return () => { clearTimeout(timer); observer.disconnect(); };
+  }, [active, owns, lease?.leaseId, viewSessionId, connected, controlRequest]);
+
+  function sendInput(input: Input, targetTab = tabId, frameId?: string) {
+    if (!owns || !lease?.leaseId || !viewSessionId || !targetTab || queued.current >= 48) return;
+    const claims = { sessionId: viewSessionId, leaseId: lease.leaseId, tabId: targetTab, ...(frameId ? { frameId } : {}), input };
+    const before = lostInput.current;
+    const send = async () => {
+      if (current.current.sessionId !== claims.sessionId || current.current.leaseId !== claims.leaseId ||
+          (input.action !== 'switch_tab' && input.action !== 'close_tab' && current.current.tabId !== claims.tabId) ||
+          lostInput.current !== before) return;
+      try {
+        await controlRequest('input', claims);
+      } catch (fault) {
+        lostInput.current++;
+        setError(String(fault instanceof Error ? fault.message : fault));
+        void refresh().then(setView).catch(() => {});
+      }
+    };
+    if (input.action === 'stop' || input.action === 'dialog') { void send(); return; }
+    queued.current++;
+    queue.current = queue.current.then(send).finally(() => { queued.current--; });
+  }
+
+  useEffect(() => {
+    if (owns && watchTab && agentTab?.tabId === watchTab) setWatchTab(undefined);
+  }, [owns, watchTab, agentTab?.tabId]);
+
+  function selectTab(target: string) {
+    if (owns) sendInput({ action: 'switch_tab' }, target);
+    else setWatchTab(target === agentTab?.tabId ? undefined : target);
+  }
+
+  function sendAddress() {
+    try {
+      const url = browserAddress(draft);
+      if (!url) return;
+      setError('');
+      address.current?.blur();
+      if (viewSessionId) sendInput({ action: 'navigate', url });
+      else void runControl('open', { url });
+    } catch (fault) {
+      setError(String(fault instanceof Error ? fault.message : fault));
+    }
+  }
+
+  function viewportPoint(clientX: number, clientY: number, clamp = false) {
+    const rect = stage.current?.getBoundingClientRect();
+    if (!rect || !shownFrame) return null;
+    const scale = Math.min(rect.width / shownFrame.width, rect.height / shownFrame.height);
+    if (scale <= 0) return null;
+    const width = shownFrame.width * scale, height = shownFrame.height * scale;
+    const x = (clientX - rect.left - (rect.width - width) / 2) / width;
+    const y = (clientY - rect.top) / height;
+    if (!clamp && (x < 0 || y < 0 || x > 1 || y > 1)) return null;
+    return { x: Math.max(0, Math.min(1000, x * 1000)), y: Math.max(0, Math.min(1000, y * 1000)) };
+  }
+
+  function pointerDown(event: PointerEvent<HTMLDivElement>) {
+    if (!interactive || !shownFrame || event.button > 2 || (event.target instanceof Element && event.target.closest('.browser-page-message, .browser-page-dialog'))) return;
+    const point = viewportPoint(event.clientX, event.clientY);
+    if (!point) return;
+    event.preventDefault();
+    pageInput.current?.focus({ preventScroll: true });
+    drag.current = { pointer: event.pointerId, ...point, frameId: shownFrame.frameId, button: event.button };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function pointerUp(event: PointerEvent<HTMLDivElement>) {
+    const start = drag.current;
+    drag.current = null;
+    if (!interactive || !start || start.pointer !== event.pointerId) return;
+    const end = viewportPoint(event.clientX, event.clientY, true);
+    if (!end) return;
+    if (start.button === 0 && Math.hypot(end.x - start.x, end.y - start.y) >= 8) {
+      sendInput({ action: 'drag', fromX: start.x, fromY: start.y, toX: end.x, toY: end.y }, tabId, start.frameId);
       return;
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let disposed = false;
+    const previous = lastClick.current;
+    const now = performance.now();
+    const double = start.button === 0 && previous && now - previous.at < 330 && Math.hypot(end.x - previous.x, end.y - previous.y) < 8;
+    lastClick.current = double ? null : { at: now, ...end };
+    sendInput({ action: 'click', ...end, button: start.button === 2 ? 'right' : start.button === 1 ? 'middle' : 'left', double: Boolean(double) }, tabId, start.frameId);
+  }
 
-    const scheduleResize = () => {
-      clearTimeout(timer);
-      timer = setTimeout(async () => {
-        if (disposed || !resizeSupported.current || sending.current) return;
-        const measured = measureStage();
-        if (!measured) return;
-        const prev = lastRequestedSize.current ?? { width: viewportWidth, height: viewportHeight };
-        if (Math.abs(measured.width - prev.width) < 12 && Math.abs(measured.height - prev.height) < 12) {
-          return;
-        }
-        lastRequestedSize.current = measured;
-        try {
-          const res = await api.browserRequest<{ width: number; height: number; serverNow?: number }>({
-            type: 'resize',
-            taskId,
-            epoch: vncEpoch,
-            width: measured.width,
-            height: measured.height,
-          });
-          if (!disposed && res) {
-            syncServerClock(res.serverNow);
-            setFrame(prevFrame => prevFrame ? { ...prevFrame, width: res.width || measured.width, height: res.height || measured.height } : prevFrame);
-          }
-        } catch (err) {
-          // Disable dynamic resize RPC only if an older server rejects it as invalid.
-          if (/rejected|invalid/i.test(String(err))) {
-            resizeSupported.current = false;
-          }
-        }
-      }, 240);
-    };
-
-    const observer = new ResizeObserver(scheduleResize);
-    observer.observe(stage);
-    scheduleResize();
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-      observer.disconnect();
-    };
-  }, [api, taskId, interactive, viewActive, expanded, vncEpoch, canDynamicResize, measureStage, viewportWidth, viewportHeight]);
-
-  // Toolbar roving-tabindex fallback when native focusgroup is unsupported.
-  useEffect(() => {
-    const bar = toolbarRef.current;
-    if (!bar || 'focusGroup' in HTMLElement.prototype) return;
-    const getItems = () => [...bar.querySelectorAll<HTMLButtonElement>('button')].filter(b => b.offsetParent !== null);
-    const syncTabs = (activeEl?: Element | null) => {
-      const items = getItems();
-      if (!items.length) return;
-      const target = activeEl && items.includes(activeEl as HTMLButtonElement) ? activeEl : items[0];
-      for (const b of items) b.tabIndex = b === target ? 0 : -1;
-    };
-    syncTabs();
-    const onFocusIn = (event: FocusEvent) => {
-      if (event.target instanceof HTMLButtonElement) syncTabs(event.target);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-      const items = getItems();
-      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-      if (idx < 0) return;
+  function pageKey(event: KeyboardEvent<HTMLTextAreaElement>) {
+    event.stopPropagation();
+    if (isComposing.current || !interactive) return;
+    const modifier = event.metaKey || event.ctrlKey;
+    if (modifier && event.key.toLowerCase() === 'l') {
       event.preventDefault();
-      const rtl = getComputedStyle(bar).direction === 'rtl';
-      const step = event.key === 'ArrowRight' ? (rtl ? -1 : 1) : event.key === 'ArrowLeft' ? (rtl ? 1 : -1) : 0;
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (idx + step + items.length) % items.length;
-      syncTabs(items[next]);
-      items[next]?.focus({ preventScroll: true });
-    };
-    bar.addEventListener('focusin', onFocusIn);
-    bar.addEventListener('keydown', onKeyDown);
-    return () => {
-      bar.removeEventListener('focusin', onFocusIn);
-      bar.removeEventListener('keydown', onKeyDown);
-    };
-  }, [active, mine, fullWindow, busy]);
-
-  // Overflow popover menu: sync aria-expanded, position fallback without CSS Anchor Positioning, and keyboard menu nav.
-  useEffect(() => {
-    const pop = morePopoverRef.current;
-    const trigger = moreTriggerRef.current;
-    const menu = moreMenuRef.current;
-    if (!pop || !trigger || !menu) return;
-
-    const nativeFocusgroup = 'focusGroup' in HTMLElement.prototype;
-    if (!nativeFocusgroup) {
-      menu.setAttribute('role', 'menu');
-      menu.querySelectorAll('button:not([role])').forEach(btn => {
-        btn.setAttribute('role', 'menuitem');
-        (btn as HTMLButtonElement).tabIndex = -1;
-      });
+      address.current?.focus();
+      address.current?.select();
+      return;
     }
-
-    const onToggle = (event: Event) => {
-      const openState = (event as ToggleEvent).newState === 'open';
-      setMenuOpen(openState);
-      if (openState) {
-        if (!CSS.supports('position-area', 'block-end')) {
-          const t = trigger.getBoundingClientRect();
-          const m = pop.getBoundingClientRect();
-          const below = t.bottom + 6 + m.height <= window.innerHeight - 12;
-          pop.style.top = `${Math.max(12, below ? t.bottom + 6 : t.top - m.height - 6)}px`;
-          pop.style.left = `${Math.max(12, Math.min(t.right - m.width, window.innerWidth - m.width - 12))}px`;
-        }
-        const first = menu.querySelector<HTMLButtonElement>('button:not(:disabled)');
-        first?.focus({ preventScroll: true });
-      }
-    };
-
-    const onMenuKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Tab') {
-        try { pop.hidePopover(); } catch { /* ignore */ }
-        return;
-      }
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        try { pop.hidePopover(); } catch { /* ignore */ }
-        trigger.focus({ preventScroll: true });
-        return;
-      }
-      if (nativeFocusgroup || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-      const items = [...menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
-      if (!items.length) return;
-      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
-        : (idx + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+    const key = modifier && /^[axz]$/i.test(event.key)
+      ? 'ControlOrMeta+' + event.key.toUpperCase()
+      : event.key === 'Tab' && event.shiftKey ? 'Shift+Tab'
+      : !modifier && PAGE_KEYS.has(event.key) ? event.key : undefined;
+    if (key) {
       event.preventDefault();
-      items[next]?.focus({ preventScroll: true });
-    };
-
-    pop.addEventListener('toggle', onToggle);
-    menu.addEventListener('keydown', onMenuKeyDown);
-    return () => {
-      pop.removeEventListener('toggle', onToggle);
-      menu.removeEventListener('keydown', onMenuKeyDown);
-    };
-  }, [active, mine, interactive, taskState]);
-
-  const closeMenu = () => {
-    try { morePopoverRef.current?.hidePopover(); } catch { /* ignore */ }
-  };
-
-  const announce = (msg: string) => {
-    setActionFeedback(msg);
-    setTimeout(() => { if (alive.current) setActionFeedback(''); }, 3000);
-  };
-
-  const sendControl = async (
-    type: 'open' | 'close' | 'close_others' | 'take' | 'release' | 'reload',
-    options?: { resume?: boolean; ignoreCache?: boolean },
-  ) => {
-    if (sending.current || !connected || recordedPreview()) return;
-    closeMenu();
-    sending.current = true;
-    setBusyAction(type);
-    setControlError('');
-    try {
-      let latest = current.current;
-      if (!latest?.controlEpoch) {
-        latest = await refreshStatus();
-      }
-      if (!latest?.controlEpoch) {
-        setControlError('Browser control channel is not ready yet. Try again in a moment.');
-        return;
-      }
-      const measured = type === 'open' ? measureStage() : null;
-      const activeLeaseId = lease?.leaseId ?? latest.control?.leaseId;
-      const requestPayload: Record<string, unknown> = {
-        type,
-        taskId,
-        epoch: latest.controlEpoch,
-        ...(type === 'open' ? { url: 'https://www.google.com', ...(measured ? { width: measured.width, height: measured.height } : {}) } : {}),
-        ...(type === 'release' && activeLeaseId ? { leaseId: activeLeaseId, ...(options?.resume !== undefined ? { resume: options.resume } : {}) } : {}),
-        ...(type === 'reload' ? { ...(options?.ignoreCache ? { ignoreCache: true } : {}), ...(options?.resume ? { resume: true } : {}) } : {}),
-      };
-      const result = await api.browserRequest<Record<string, unknown>>(requestPayload);
-      if (!alive.current) return;
-      syncServerClock(result?.serverNow);
-      if (result && typeof result.leaseId === 'string' && typeof result.state === 'string') {
-        setLiveLease({
-          leaseId: result.leaseId,
-          holder: String(result.holder ?? deviceId),
-          state: result.state as BrowserControlLease['state'],
-          expiresAt: Number(result.expiresAt ?? 0),
-        });
-      } else if (type === 'close') {
-        setLiveLease(null);
-      }
-      if (type === 'close_others') {
-        const closed = typeof result?.closedCount === 'number' ? result.closedCount : 0;
-        const skipped = typeof result?.skippedCount === 'number' ? result.skippedCount : 0;
-        announce(
-          closed > 0
-            ? `Closed ${closed} open browser${closed === 1 ? '' : 's'} from other chats.${skipped > 0 ? ` (${skipped} busy/active kept open.)` : ''}`
-            : skipped > 0
-              ? `${skipped} other chat browser${skipped === 1 ? ' is' : 's are'} still actively in use.`
-              : 'No idle browsers open in other chats.',
-        );
-      } else if (type === 'release' && options?.resume) {
-        if (!result?.resumed && canResumeAfterRelease && onResumeTask) {
-          await onResumeTask();
-        }
-        announce('Control returned — Outpost is resuming.');
-      } else if (type === 'reload') {
-        if (options?.resume && !result?.resumed && canResumeAfterRelease && onResumeTask) {
-          await onResumeTask();
-        }
-        announce(options?.resume ? 'Tab reloaded — Outpost is continuing.' : 'Tab reloaded.');
-      }
-    } catch {
-      if (alive.current) {
-        setControlError(
-          type === 'open'
-            ? 'Could not launch Google Chrome on the server. Ensure the server update installed Chrome and Xvfb/Xvnc.'
-            : type === 'close_others'
-              ? 'Could not close browsers from previous chats. Ensure the server is updated and try again.'
-              : type === 'reload'
-                ? 'Could not reload the active tab. Try taking control to reload directly in Chrome.'
-                : 'Browser control request did not confirm. Refresh and check ownership before retrying.',
-        );
-      }
-    } finally {
-      if (alive.current) await refreshStatus();
-      sending.current = false;
-      if (alive.current) setBusyAction(null);
+      sendInput({ action: 'key', key });
     }
-  };
+  }
 
-  const handlePaste = useCallback(() => {
-    closeMenu();
-    if (!interactive || !rfbRef.current || !navigator.clipboard?.readText) return;
-    void navigator.clipboard.readText().then(clip => {
-      if (clip && rfbRef.current) {
-        rfbRef.current.clipboardPasteFrom(clip);
-        announce('Clipboard synced — press Ctrl+V in Chrome.');
+  const canNavigate = supported && connected && !pending && (!viewSessionId || owns);
+  const status = view?.session?.state ?? session?.data.state;
+  const empty = !viewSessionId;
+  const message = !connected ? 'Reconnect to view the server browser.'
+    : !supported ? 'Update the server to use the new browser.'
+    : blocked ? 'Another device has control of this browser.'
+    : pending === 'open' || status === 'starting' ? 'Starting the server browser…'
+    : tab?.crashed ? 'This tab crashed.'
+    : empty ? status === 'interrupted' ? 'The session was interrupted. Open the browser again.' : 'Open the browser or enter an address.'
+    : socketState === 'reconnecting' ? 'Reconnecting to the browser…'
+    : !shownFrame ? 'Waiting for the webpage…' : '';
+
+  return <section className={`browser-viewer${embedded ? ' browser-viewer-embedded' : ''}`} data-full-window={fullWindow} aria-label="Task browser"
+    onKeyDown={event => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'l') {
+        event.preventDefault(); event.stopPropagation();
+        if (canNavigate) { address.current?.focus(); address.current?.select(); }
       }
-    }).catch(() => {
-      announce('Clipboard unavailable.');
-    });
-  }, [interactive]);
-
-  const fresh = !!frame?.capturedAt && now - Date.parse(frame.capturedAt) < 6000;
-  const hasSnapshot = Boolean(connected && active && !error && !recordedPreview() && frame?.frame && fresh);
-  const isLive = vncConnected || hasSnapshot;
-  const displayUrl = url ? formatBrowserAddress(url) : '';
-
-  const statusTone: 'live' | 'control' | 'warning' | 'danger' | 'idle' = !connected
-    ? 'idle'
-    : error || crashed
-      ? 'warning'
-      : interactive
-        ? 'control'
-        : held
-          ? 'warning'
-          : state === 'running'
-            ? 'live'
-            : active
-              ? 'live'
-              : 'idle';
-
-  const status = !connected
-    ? 'Offline'
-    : crashed
-      ? 'Tab crashed'
-      : error
-        ? 'Unavailable'
-        : interactive
-          ? 'Live control'
-          : held
-            ? (lease?.state === 'releasing' ? 'Handing back…' : 'Taking control…')
-            : state === 'running'
-              ? 'Agent active'
-              : active
-                ? (vncConnected ? 'Watching live' : 'Live view')
-                : 'Ready';
-
-  const ownership = !connected
-    ? 'Offline · reconnect to use remote Chrome'
-    : !active
-      ? 'Click Open Browser to launch Google Chrome directly in this pane.'
-      : crashed
-        ? 'Paused · Reload tab or click Take control to step in'
-        : !held
-          ? lease?.state === 'expired'
-            ? 'Control expired · click Resume or send a message to continue'
-            : taskState === 'paused'
-              ? 'Paused · Resume Outpost or click Take control to step in'
-              : 'Watching live · click Take control to use your mouse and keyboard'
-          : lease.state === 'pending'
-            ? 'Waiting for the current agent action to finish…'
-            : lease.state === 'releasing'
-              ? 'Handing control back to Outpost…'
-              : mine
-                ? 'You control Chrome directly · click Hand back & continue when ready'
-                : 'Another device controls this browser.';
-
-  const message = !connected
-    ? 'Offline. Reconnect to open or watch remote Chrome.'
-    : recordedPreview()
-      ? 'Recorded preview. Live remote Chrome requires the connected Outpost app.'
-      : error || (state === 'closed'
-        ? 'Chrome is closed. Your persistent profile, logins, and saved passwords are preserved.'
-        : state === 'interrupted'
-          ? 'Browser disconnected. Click Open Browser to relaunch Chrome.'
-          : active
-            ? 'Connecting to live Chrome display…'
-            : 'Open remote Google Chrome anytime to search, browse, or sign into accounts.');
-
-  const useFullWindowToggle = Boolean(embedded && onFullWindowChange);
-  const canHandBack = connected && !!frame?.controlEpoch && !busy && (!held || (mine && lease?.state !== 'releasing'));
-  const otherOpenCount = typeof frame?.otherOpenBrowserCount === 'number' ? frame.otherOpenBrowserCount : otherOpenBrowserCount;
-
-  const content = (
-    <>
-      <div className="browser-heading-row browser-toolbar">
-        {enlarged || embedded ? (
-          <div className="browser-header-identity">
-            {fullWindow && onFullWindowChange && (
-              <button
-                type="button"
-                className="browser-back-to-chat"
-                onClick={() => onFullWindowChange(false)}
-              >
-                <ArrowLeft size={14} aria-hidden="true" />
-                <span>Back to chat</span>
-              </button>
-            )}
-            <div className="browser-url-pill" title={url || 'Remote Chrome'}>
-              <Globe size={14} aria-hidden="true" />
-              <span className="browser-viewer-url">{displayUrl || 'Remote Chrome'}</span>
-            </div>
-            <span className="browser-status-pill" data-tone={statusTone} data-live={isLive}>{status}</span>
-          </div>
-        ) : (
-          <button className="browser-viewer-heading" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
-            <ChevronRight size={13} className={expanded ? 'expanded' : ''} />
-            <Globe size={15} />
-            <span>Remote Chrome</span>
+    }}>
+    <div className="browser-tab-strip">
+      <div className="browser-tabs" role="tablist" aria-label="Browser tabs">
+        {tabs.length === 0 && <div className="browser-tab" data-active="true"><span><Globe size={15} />New tab</span></div>}
+        {tabs.map((item, index) => <div className="browser-tab" key={item.tabId} data-active={item.tabId === tabId}>
+          <button type="button" role="tab" aria-selected={item.tabId === tabId} tabIndex={item.tabId === tabId ? 0 : -1}
+            title={item.title || item.url} onClick={() => selectTab(item.tabId)}
+            onKeyDown={event => {
+              if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+              event.preventDefault();
+              const next = (index + (event.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length;
+              selectTab(tabs[next]!.tabId);
+              const list = event.currentTarget.closest('[role="tablist"]');
+              list?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+            }}>
+            <Globe size={15} aria-hidden="true" /><span>{item.title || tabAddress(item.url) || 'New tab'}</span>
           </button>
-        )}
-
-        <div
-          ref={toolbarRef}
-          className="browser-toolbar-actions"
-          role="toolbar"
-          aria-label="Browser controls"
-          {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
-        >
-          {takeover && !active && (
-            <button
-              type="button"
-              className="browser-control-toggle browser-control-primary"
-              disabled={!connected || busy || recordedPreview()}
-              onClick={() => void sendControl('open')}
-            >
-              {busyAction === 'open' ? 'Opening…' : 'Open Browser'}
-            </button>
-          )}
-          {takeover && active && (
-            <button
-              type="button"
-              className={`browser-control-toggle${mine ? ' browser-control-primary' : ''}`}
-              disabled={!canHandBack}
-              onClick={() => void sendControl(mine ? 'release' : 'take', mine ? { resume: true } : undefined)}
-            >
-              {busyAction === 'take'
-                ? 'Taking control…'
-                : busyAction === 'release'
-                  ? 'Handing back…'
-                  : mine
-                    ? 'Hand back & continue'
-                    : 'Take control'}
-            </button>
-          )}
-
-          {active && (
-            <>
-              <button
-                ref={moreTriggerRef}
-                id={moreTriggerId}
-                type="button"
-                className="browser-icon-action icon-button"
-                aria-label="More browser options"
-                title="More browser options"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                popoverTarget={morePopoverId}
-                disabled={!connected || recordedPreview()}
-              >
-                <MoreHorizontal size={16} aria-hidden="true" />
-              </button>
-              <div ref={morePopoverRef} id={morePopoverId} popover="auto" className="browser-more-popover">
-                <div
-                  ref={moreMenuRef}
-                  className="browser-more-menu"
-                  aria-labelledby={moreTriggerId}
-                  {...({ focusgroup: 'menu nomemory' } as Record<string, string>)}
-                >
-                  {mine && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void sendControl('release', { resume: false })}
-                    >
-                      <Undo2 size={14} aria-hidden="true" />
-                      <span>Return control (keep paused)</span>
-                    </button>
-                  )}
-                  {!mine && (taskState === 'paused' || canResumeAfterRelease) && onResumeTask && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => { closeMenu(); void onResumeTask(); }}
-                    >
-                      <Play size={14} aria-hidden="true" />
-                      <span>Resume Outpost</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={busy || (held && !mine)}
-                    onClick={() => void sendControl('reload', { resume: !mine && (taskState === 'paused' || canResumeAfterRelease) })}
-                  >
-                    <RotateCw size={14} aria-hidden="true" />
-                    <span>Reload tab</span>
-                  </button>
-                  {interactive && (
-                    <button type="button" onClick={handlePaste}>
-                      <ClipboardPaste size={14} aria-hidden="true" />
-                      <span>Sync clipboard</span>
-                    </button>
-                  )}
-                  <hr />
-                  {otherOpenCount > 0 && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void sendControl('close_others')}
-                    >
-                      <Power size={14} aria-hidden="true" />
-                      <span>
-                        {busyAction === 'close_others'
-                          ? 'Closing other browsers…'
-                          : `Close other chat browsers (${otherOpenCount})`}
-                      </span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="browser-menu-danger"
-                    disabled={busy || (held && !mine)}
-                    onClick={() => void sendControl('close')}
-                  >
-                    <Power size={14} aria-hidden="true" />
-                    <span>Close remote Chrome</span>
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
-
-          {filesButton}
-
-          <button
-            ref={enlarged ? undefined : enlargeButton}
-            type="button"
-            className="browser-enlarge browser-icon-action icon-button"
-            aria-label={useFullWindowToggle ? (fullWindow ? 'Exit full window' : 'Open browser full window') : (enlarged ? 'Close enlarged browser' : 'Enlarge browser view')}
-            title={useFullWindowToggle ? (fullWindow ? 'Exit full window' : 'Open browser full window') : (enlarged ? 'Close enlarged browser' : 'Enlarge browser view')}
-            onClick={() => {
-              if (useFullWindowToggle) {
-                onFullWindowChange?.(!fullWindow);
-              } else {
-                setExpanded(true);
-                setEnlarged(value => !value);
-              }
-            }}
-          >
-            {useFullWindowToggle ? (fullWindow ? <Minimize2 size={15} aria-hidden="true" /> : <Maximize2 size={15} aria-hidden="true" />) : (enlarged ? <X size={16} aria-hidden="true" /> : <Maximize2 size={15} aria-hidden="true" />)}
-          </button>
-        </div>
-        {fullWindow && fullWindowCycleButton}
+          <button type="button" className="browser-icon browser-tab-close" aria-label={'Close ' + (item.title || 'tab')}
+            disabled={!owns} onClick={() => sendInput({ action: 'close_tab' }, item.tabId)}><X size={14} /></button>
+        </div>)}
       </div>
-
-      {expanded && (
-        <div className="browser-viewer-body">
-          {controlError && <p className="browser-control-error" role="alert">{controlError}</p>}
-          {vncError && !vncConnected && active && <p className="browser-control-note">{vncError}</p>}
-          {active && /^https:\/\/accounts\.google\.com\/v3\/signin\/rejected(?:[/?#]|$)/i.test(url) && (
-            <p className="browser-control-note" role="status">
-              Google rejected sign-in in this task browser. Open the Google service in your regular browser to sign in there.
-            </p>
-          )}
-          <p className="sr-only" role="status" aria-live="polite">{actionFeedback}</p>
-
-          <div className="browser-workspace" data-controls={false}>
-            <div className="browser-viewer-main">
-              <div
-                ref={stageRef}
-                className="browser-frame"
-                data-empty={!active}
-                data-interactive={interactive}
-                data-crashed={crashed}
-              >
-                {active ? (
-                  <>
-                    <div
-                      ref={vncHost}
-                      className="browser-vnc-stage"
-                      data-connected={vncConnected}
-                      aria-label={interactive ? 'Interactive remote Google Chrome screen' : 'Live remote Google Chrome stream'}
-                    />
-                    {!vncConnected && hasSnapshot && (
-                      <img
-                        src={`data:image/jpeg;base64,${frame?.frame}`}
-                        draggable={false}
-                        alt="Current screen of remote Google Chrome"
-                      />
-                    )}
-                    {!vncConnected && !hasSnapshot && <p role="status">{message}</p>}
-
-                    {crashed && (
-                      <div className="browser-crash-banner" role="alert">
-                        <p>
-                          <strong>Outpost noticed this tab crashed.</strong>{' '}
-                          Reload to reopen {displayUrl || 'this page'} cleanly.
-                        </p>
-                        <div className="browser-crash-actions">
-                          <button
-                            type="button"
-                            className="browser-control-primary"
-                            disabled={!connected || busy}
-                            onClick={() => void sendControl('reload', { resume: !mine && taskState === 'paused' })}
-                          >
-                            {busyAction === 'reload' ? 'Reloading…' : 'Reload & continue'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="browser-empty-cta">
-                    <p role="status">{message}</p>
-                    <p className="browser-empty-sub">
-                      {engine === 'chrome-x11' ? 'Desktop Chrome · persistent profile & saved logins' : 'Virtual display browser'}
-                    </p>
-                    {takeover && connected && !recordedPreview() && (
-                      <>
-                        <button
-                          type="button"
-                          className="browser-control-toggle browser-control-primary"
-                          disabled={busy}
-                          onClick={() => void sendControl('open')}
-                        >
-                          {busyAction === 'open' ? 'Launching Chrome…' : 'Open Remote Chrome'}
-                        </button>
-                        {otherOpenCount > 0 && (
-                          <button
-                            type="button"
-                            className="browser-control-toggle"
-                            disabled={busy}
-                            onClick={() => void sendControl('close_others')}
-                          >
-                            {busyAction === 'close_others'
-                              ? 'Closing previous browsers…'
-                              : `Close ${otherOpenCount} open browser${otherOpenCount === 1 ? '' : 's'} from previous chats`}
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="browser-viewer-footer">
-                <span role="status" className="browser-footer-hint">
-                  {state === 'running' && frame?.session?.action && !interactive ? frame.session.action : ownership}
-                </span>
-                <span className="browser-footer-meta">
-                  {active && vncConnected && `Live ${viewportWidth}×${viewportHeight} · Saved logins`}
-                  {active && !vncConnected && frame?.capturedAt && (
-                    <time dateTime={frame.capturedAt}>
-                      {viewportWidth}×{viewportHeight} · Updated {new Date(frame.capturedAt).toLocaleTimeString()}
-                    </time>
-                  )}
-                  {!active && (engine === 'chrome-x11' ? 'Desktop Chrome · Saved logins' : 'Remote Chrome')}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </>
-  );
-
-  return enlarged ? (
-    <dialog
-      ref={dialog}
-      className="browser-viewer browser-viewer-dialog"
-      data-empty={!active}
-      aria-label="Remote Chrome"
-      onCancel={event => {
-        event.preventDefault();
-        setEnlarged(false);
+      <button type="button" className="browser-icon" aria-label="New tab" title="New tab" disabled={!canNavigate}
+        onClick={() => empty ? void runControl('open') : sendInput({ action: 'new_tab' })}><Plus size={17} /></button>
+      <div className="browser-tab-actions">
+        {onFullWindowChange && <button type="button" className="browser-icon" aria-label={fullWindow ? 'Restore split view' : 'Expand browser'}
+          title={fullWindow ? 'Restore split view' : 'Expand browser'} onClick={() => onFullWindowChange(!fullWindow)}>
+          {fullWindow ? <Minimize size={17} /> : <Maximize size={17} />}
+        </button>}
+        {fullWindow ? fullWindowCycleButton : null}
+      </div>
+    </div>
+    <div className="browser-toolbar">
+      <div className="browser-history">
+        <button type="button" className="browser-icon" aria-label="Back" title="Back" disabled={!owns || !tab?.canGoBack} onClick={() => sendInput({ action: 'back' })}><ArrowLeft size={17} /></button>
+        <button type="button" className="browser-icon" aria-label="Forward" title="Forward" disabled={!owns || !tab?.canGoForward} onClick={() => sendInput({ action: 'forward' })}><ArrowRight size={17} /></button>
+        <button type="button" className="browser-icon" aria-label={tab?.loading ? 'Stop loading' : 'Reload'} title={tab?.loading ? 'Stop loading' : 'Reload'} disabled={!owns || !tab}
+          onClick={() => sendInput({ action: tab?.loading ? 'stop' : 'reload' })}>{tab?.loading ? <Square size={15} /> : <RotateCw size={16} />}</button>
+      </div>
+      <form className="browser-address" onSubmit={event => { event.preventDefault(); sendAddress(); }}>
+        <Globe size={15} aria-hidden="true" />
+        <input ref={address} aria-label="Search or enter a URL" placeholder="Search or enter a URL" autoComplete="off" spellCheck={false}
+          value={draft} readOnly={!canNavigate} onChange={event => setDraft(event.target.value)} onBlur={() => setDraft(tabAddress(tab?.url))} />
+      </form>
+      {takeover && viewSessionId && <button type="button" className="browser-take-control"
+        aria-label={owns ? 'Return to agent' : mine ? 'Taking control' : 'Take control'}
+        title={owns ? 'Return to agent' : 'Take control'} disabled={!connected || blocked || Boolean(pending) || Boolean(mine && !owns)}
+        onClick={() => owns ? void runControl('release', { leaseId: lease?.leaseId, resume: Boolean(canResumeAfterRelease || taskState === 'paused') })
+          : void runControl('take', { ...(watchTab ? { tabId: watchTab } : {}) })}>
+        <MousePointer2 size={15} /><span>{owns ? 'Return to agent' : mine ? 'Taking control…' : 'Take control'}</span>
+      </button>}
+      <details ref={menu} className="browser-menu" onToggle={event => setMenuOpen(event.currentTarget.open)}>
+        <summary className="browser-icon" aria-label="More browser actions" title="More browser actions"><Ellipsis size={19} /></summary>
+        {menuOpen && <div className="browser-menu-items" onClick={() => { if (menu.current) menu.current.open = false; }}>
+          {watchTab && <button type="button" onClick={() => setWatchTab(undefined)}>Follow agent</button>}
+          {filesButton}
+          {(view?.otherOpenBrowserCount ?? otherOpenBrowserCount ?? 0) > 0 && <button type="button" disabled={!connected} onClick={() => void runControl('close_others')}>Close other idle browsers</button>}
+          <button type="button" disabled={empty || blocked || !connected} onClick={() => void runControl('close')}>Close browser session</button>
+        </div>}
+      </details>
+    </div>
+    <div ref={stage} className="browser-page-stage" data-interactive={interactive} onPointerDown={pointerDown} onPointerUp={pointerUp}
+      onPointerCancel={() => { drag.current = null; }}
+      onPointerMove={event => {
+        if (!interactive || !shownFrame || drag.current || queued.current || performance.now() - lastMove.current < 120) return;
+        const point = viewportPoint(event.clientX, event.clientY);
+        if (point) { lastMove.current = performance.now(); sendInput({ action: 'move', ...point }, tabId, shownFrame.frameId); }
       }}
-    >
-      {content}
-    </dialog>
-  ) : (
-    <section
-      className={`browser-viewer${embedded ? ' browser-viewer-embedded' : ''}${fullWindow ? ' browser-viewer-full' : ''}`}
-      aria-label="Remote Chrome"
-    >
-      {content}
-    </section>
-  );
+      onWheel={event => {
+        if (!interactive || !shownFrame || queued.current > 4) return;
+        const point = viewportPoint(event.clientX, event.clientY);
+        const clamp = (delta: number) => Math.max(-5000, Math.min(5000, event.deltaMode === 1 ? delta * 24 : delta));
+        if (point) sendInput({ action: 'scroll', ...point, deltaX: clamp(event.deltaX), deltaY: clamp(event.deltaY) }, tabId, shownFrame.frameId);
+      }}
+      onContextMenu={event => { if (interactive) event.preventDefault(); }}>
+      {shownFrame && !blocked && <img src={shownFrame.url} alt={tab?.title ? 'Webpage preview: ' + tab.title : 'Webpage preview'} draggable={false} />}
+      {interactive && <textarea ref={pageInput} className="browser-page-input" aria-label="Remote webpage keyboard" autoComplete="off" spellCheck={false}
+        onKeyDown={pageKey} onCompositionStart={() => { isComposing.current = true; }}
+        onCompositionEnd={event => {
+          isComposing.current = false;
+          const value = event.currentTarget.value;
+          event.currentTarget.value = '';
+          if (value) sendInput({ action: 'text', text: value });
+        }} onInput={event => {
+          if (isComposing.current) return;
+          const value = event.currentTarget.value;
+          event.currentTarget.value = '';
+          if (value) sendInput({ action: 'text', text: value });
+        }} onPaste={event => {
+          event.preventDefault();
+          const text = event.clipboardData.getData('text/plain');
+          if (text) sendInput({ action: 'text', text });
+        }} />}
+      {owns && tab?.dialog && <form className="browser-page-dialog" key={tab.dialog.id} role="alertdialog"
+        aria-label="Webpage dialog" onSubmit={event => {
+          event.preventDefault();
+          sendInput({ action: 'dialog', dialogId: tab.dialog!.id, accept: true,
+            ...(dialogInput.current ? { text: dialogInput.current.value } : {}) });
+        }}>
+        <p>{tab.dialog.message}</p>
+        {tab.dialog.kind === 'prompt' && <input ref={dialogInput} aria-label="Reply to webpage" autoComplete="off" spellCheck={false} />}
+        <div>
+          {tab.dialog.kind !== 'alert' && <button type="button"
+            onClick={() => sendInput({ action: 'dialog', dialogId: tab.dialog!.id, accept: false })}>Cancel</button>}
+          <button type="submit">OK</button>
+        </div>
+      </form>}
+      {(message || error) && <div className="browser-page-message" role={error ? 'alert' : 'status'}>
+        <span>{error || message}</span>
+        {error && <button type="button" onClick={() => setError('')}>Dismiss</button>}
+        {empty && supported && connected && !pending && <button type="button" onClick={() => void runControl('open')}>Open browser</button>}
+        {tab?.crashed && owns && <button type="button" onClick={() => sendInput({ action: 'reload' })}>Reload tab</button>}
+      </div>}
+    </div>
+  </section>;
 }

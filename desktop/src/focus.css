@@ -27,7 +27,7 @@
 /* Keep image pixels unchanged; their surrounding controls carry keyboard focus. */
 .browser-page-input { --keyboard-focus-bg: transparent; }
 .image-stage { --keyboard-focus-bg: var(--bg); }
-:is(.browser-viewer, .browser-viewer-dialog):has(.browser-page-input:focus-visible) .browser-toolbar,
+.browser-viewer:has(.browser-page-input:focus-visible) .browser-toolbar,
 .image-viewer:has(.image-stage:focus-visible) .image-viewer-toolbar {
   background-color: var(--focus-surface);
 }
@@ -76,7 +76,7 @@ html:root[data-glass="true"] .web-sidebar :is(.sidebar-chrome, .sidebar-section)
   :root .browser-page-input:focus-visible { --keyboard-focus-bg: transparent; color: CanvasText; }
   :root .image-stage:focus-visible { --keyboard-focus-bg: Canvas; color: CanvasText; }
 
-  :is(.browser-viewer, .browser-viewer-dialog):has(.browser-page-input:focus-visible) .browser-toolbar,
+  .browser-viewer:has(.browser-page-input:focus-visible) .browser-toolbar,
   .image-viewer:has(.image-stage:focus-visible) .image-viewer-toolbar {
     --text: HighlightText;
     --muted: HighlightText;
@@ -84,11 +84,11 @@ html:root[data-glass="true"] .web-sidebar :is(.sidebar-chrome, .sidebar-section)
     color: HighlightText;
     forced-color-adjust: none;
   }
-  :is(.browser-viewer:has(.browser-page-input:focus-visible), .browser-viewer-dialog:has(.browser-page-input:focus-visible), .image-viewer:has(.image-stage:focus-visible)) :is(.browser-toolbar, .image-viewer-toolbar) button {
+  :is(.browser-viewer:has(.browser-page-input:focus-visible), .image-viewer:has(.image-stage:focus-visible)) :is(.browser-toolbar, .image-viewer-toolbar) button {
     background-color: ButtonFace;
     color: ButtonText;
   }
-  :is(.browser-viewer:has(.browser-page-input:focus-visible), .browser-viewer-dialog:has(.browser-page-input:focus-visible), .image-viewer:has(.image-stage:focus-visible)) :is(.browser-toolbar, .image-viewer-toolbar) button[aria-pressed="true"] {
+  :is(.browser-viewer:has(.browser-page-input:focus-visible), .image-viewer:has(.image-stage:focus-visible)) :is(.browser-toolbar, .image-viewer-toolbar) button[aria-pressed="true"] {
     background-color: Highlight;
     color: HighlightText;
   }

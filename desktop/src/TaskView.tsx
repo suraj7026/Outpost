@@ -503,10 +503,6 @@ export default function TaskView({
   return <section className="task-view task-unified workspace-enabled" data-browser-full={browserFullWindow ? 'true' : undefined} aria-label={`${ownerLabel || 'Workspace'}: ${title(task)}`}>
     <header className="task-workspace-heading">
       <h1 className="sr-only">{title(task)}</h1>
-      <span className="sr-only" role="status">{contextCopy}</span>
-      {!browserFullWindow && <button type="button" className="task-context-copy" aria-label="Copy task context" title={contextCopy || 'Copy task context'} onClick={() => void copyTaskContext()}>
-        {contextCopy.startsWith('Task context copied') ? <Check size={18} aria-hidden="true" /> : <Copy size={18} aria-hidden="true" />}
-      </button>}
       {!resourcesOpen && attention.first && <button type="button" className="task-attention-indicator" data-cached={!connection.connected || connection.retired} title={attentionLabel} aria-label={`Review ${attentionLabel}`} onClick={() => attention.first && reviewAction(attention.first)}><ShieldCheck size={14} aria-hidden="true" /><span>{attentionLabel}</span></button>}
       {browserActive && !resourcesOpen && !browserFullWindow && (
         <button type="button" className="task-workspace-toggle" aria-label="Show live browser" title="Show live browser" onClick={() => openBrowser()}>
@@ -544,6 +540,12 @@ export default function TaskView({
               onRetryTask={resumable && !mutationBlocked && !policyBlocker && !modeError ? () => void resumeTask() : undefined}
               retryLabel={retryLabel}
               onOpenBrowser={hasBrowser ? () => openBrowser(false) : undefined}
+              footer={<footer className="conversation-footer">
+                <button type="button" className="task-context-copy" aria-label="Copy task context" title={contextCopy || 'Copy task context'} onClick={() => void copyTaskContext()}>
+                  {contextCopy.startsWith('Task context copied') ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+                </button>
+                <span className="sr-only" role="status">{contextCopy}</span>
+              </footer>}
             />
             {blockerNotice && (
               <div className="task-status-card" role="status">

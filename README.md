@@ -2,13 +2,16 @@
 
 A server-owned agent workspace. The new macOS client uses **Tauri, TypeScript/React and Rust**, with a genuine AppKit sidebar and Ink-styled conversation/evidence views. Tauri is the application client. The Swift clients, design prototypes and historical specification/documentation directories have been removed.
 
-**Start here:** [Tauri desktop](desktop/README.md) · [Private two-server agent deployment](deploy/agent/README.md). The current source uses the Pi SDK and a real headed **Google Chrome** virtual display (`Xvfb` + `openbox` + `xdotool` + passive zero-JS Chrome CDP + live `x11vnc`/`noVNC`). Root executors remain separately and explicitly enabled.
+**Start here:** [Tauri desktop](desktop/README.md) · [Private two-server agent deployment](deploy/agent/README.md). The current source uses the Pi SDK and a server-side Chromium browser. Outpost streams the active page into the desktop only when a viewer attaches. Root executors remain separately and explicitly enabled.
 
 **Status: development implementation, not all specifications complete.** The server has durable tasks, signed device commands, exact-action approvals, verified artifacts and domain-level tool libraries. The desktop talks to the real coordinator. Many libraries still need end-to-end wiring and live qualification; do not treat the development implementation as production-ready.
 
 ## Run locally
 
-Requirements: Node 24+, npm, and Rust/macOS/Xcode command-line tools for the desktop app. On Ubuntu 24.04 servers, the native installer and server updater provision `xvfb`, `openbox`, `xdotool`, `xclip`, `x11vnc`, `google-chrome-stable`, and the locked lightweight Python helper (`mss`, `pillow`, `websockets`) under `server/browser-engine/`. No Cloud credentials are required to run deterministic fixtures or explicitly propose a machine inspection.
+Requirements: Node 24+, npm, and Rust/macOS/Xcode command-line tools for the desktop app. On Ubuntu x86-64 servers, the native installer provisions the shared libraries for the release's pinned Chromium and tests it under the Outpost service account. No Cloud credentials are required to run deterministic fixtures or explicitly propose a machine inspection.
+
+See the [server-side browser specification](specs/server-side-task-browser.md) for the desktop layout, private stream, and takeover model. Update the desktop and server together. For the first upgrade from a release with an older updater, load the signed release's scoped `outpost-native-chromium.apparmor` profile before activation if Ubuntu restricts unprivileged user namespaces. Fresh installs and the new updater stage that profile and run a sandboxed launch check.
+
 
 ```sh
 npm ci
@@ -47,9 +50,7 @@ Developer builds now require a publisher signing key: run `node scripts/sign-rel
 
 ### Manual server Pi and bundled-extension updates
 
-This source pins **Pi 1.5.2**, **pi-ollama-cloud 0.13.1**, and **pi-subagents 0.88.1**, plus the unified **sequence-9** `chrome-x11-v1` server release. Build the Mac app with `npm --prefix desktop run desktop:build` to bundle the signed server release. In the app, select the saved server, open **Server updates**, choose **Check for server updates**, review the release ID and sequence, and **Authorize server update**. Server updates automatically install `xvfb`, `openbox`, `xdotool`, `xclip`, `x11vnc`, `google-chrome-stable`, and the locked Python X11/CDP helper, update `coordinator.env`, and purge legacy Camoufox binaries/caches after 8 seconds of verified health.
-
-Both existing native servers (legacy sequence-7 and sequence-8) migrate cleanly onto the single unified sequence-9 release as long as the core Node runtime pin matches; credentials, sessions, and task history are preserved.
+This source pins **Pi 1.5.2**, **pi-ollama-cloud 0.13.1**, **pi-subagents 0.88.1**, and a Linux x64 Chromium headless shell. Build the Mac app with `npm --prefix desktop run desktop:build` to bundle the signed server release. In the app, select the saved server, open **Server updates**, choose **Check for server updates**, review the release ID and sequence, and **Authorize server update**. The new native updater exercises the bundled browser before draining existing work. The first update from a legacy updater on a host that restricts unprivileged user namespaces requires the Chromium AppArmor profile to be loaded before activation.
 
 For compatible native installations, dependencies stage before work drains; activation restarts the server with health checks and a retained rollback release. Credentials, sessions, task history and the existing browser installation are preserved. Legacy/container or unqualified installations require a separately reviewed migration; this flow does not reinstall them. A successful local build/test is not evidence that a live server was upgraded.
 
@@ -110,7 +111,7 @@ Use disposable fixtures for tests, not live accounts or server data. The recover
 | `OUTPOST_FULL_CONTROL` | `true` permits arbitrary workspace executables; task policy still controls dispatch |
 | `OUTPOST_HOST_ENDPOINTS`, `OUTPOST_HOST_TOKEN_FILE` | Named root executors and a protected token file; native full-control setup enrolls `{"local":"http://127.0.0.1:4519"}`. No public executor listener |
 | `OUTPOST_HOST_TOKEN`, `OUTPOST_HOST_MAIN`, `OUTPOST_HOST_WORKER` | Legacy two-server root executor configuration; still supported. Keep the token private |
-| `OUTPOST_BROWSER_ENABLED` | `true` enables Playwright-controlled desktop Chrome on a Linux virtual display, live noVNC viewing, and owner takeover |
+| `OUTPOST_BROWSER_ENABLED` | `true` enables server-side Chromium, the live page stream, and owner takeover |
 | `OUTPOST_SEARXNG_URL` | Optional SearXNG instance base URL with JSON results enabled. Exposes `web.search` in either task mode. `web.fetch` is available without search configuration |
 | `OUTPOST_CHROME_PROFILE_DIR` | Chrome profile directory. Owner-started sessions can use a persistent profile. Agent-started sessions use temporary task profiles by default |
 | `OUTPOST_BROWSER_VISION` | `true` (default) or `false`; attaches ephemeral viewport screenshots alongside clickable element refs for vision-capable models |
@@ -121,7 +122,7 @@ Use disposable fixtures for tests, not live accounts or server data. The recover
 
 Do not flip `qualified` to `true` merely to bypass the model gate. The flag is an operator declaration, not a benchmark. The operator/reviewer must be distinct; actual reviewer size, licences, reliability and acceptable false-allow thresholds still need evidence. The legacy vision role is reserved. Browser reasoning uses Pi's selected model; vision support still depends on that exact model.
 
-The bundled `browse-web` skill uses public web tools for source lookups and starts Chrome when site interaction is needed. Chrome runs quietly by default. Asking Outpost to show the browser reveals the same task session in the desktop pane. You can also open it with **Show live browser**. If Outpost needs you to sign in or complete another required step, its handoff opens the pane for **Take control**. The viewer uses an authenticated, lease-gated noVNC connection over your SSH tunnel.
+The bundled `browse-web` skill uses public web tools for lookups and opens Chromium when site interaction is needed. The server runs the task browser with the Mac app closed. **Show live browser** attaches to the same session through your private connection. An agent handoff opens the pane for **Take control** so you can complete a step and return the tab to the agent.
 
 ## Repository map
 

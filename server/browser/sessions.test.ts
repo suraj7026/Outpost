@@ -17,15 +17,15 @@ import type { BrowserLaunchOptions } from './engine.js';
 
 const signal = () => new AbortController().signal;
 
-test('direct tools, model-agnostic coordinates/refs, ephemeral vision, and signed viewer work on chrome-x11', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'outpost-chrome-x11-')), db = new Ledger();
+test('direct tools, model-agnostic coordinates/refs, ephemeral vision, and signed viewer work on chromium-headless', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-chromium-headless-')), db = new Ledger();
   const mock = createMockDriverFactory();
   const coordinator = new Coordinator(db, root, { browser: { createDriver: mock.createDriver } });
   const server = httpServer(coordinator, 'fixture-token'.repeat(4));
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const task = coordinator.tasks.create(id(), { goal: 'Exercise Chrome X11 browser', profile: 'browser', mode: 'full_control' });
+  const task = coordinator.tasks.create(id(), { goal: 'Exercise headless Chromium browser', profile: 'browser', mode: 'full_control' });
   const gate = coordinator.gate(task.id);
   const dispatch = async (tool: string, args: Record<string, Json> = {}): Promise<Record<string, Json>> => {
     const proposed = await gate.propose(task.id, tool, args);
@@ -40,8 +40,8 @@ test('direct tools, model-agnostic coordinates/refs, ephemeral vision, and signe
       gate.catalogue().map(tool => tool.name).filter(name => name.startsWith('browser.')).sort(),
       ['browser.act', 'browser.capture', 'browser.close', 'browser.observe', 'browser.open', 'browser.request_human'],
     );
-    assert.equal(coordinator.runtimeStatus().browserEngine, 'chrome-x11');
-    assert.equal(coordinator.runtimeStatus().browserVnc, true);
+    assert.equal(coordinator.runtimeStatus().browserEngine, 'chromium-headless');
+    assert.equal(coordinator.runtimeStatus().browserPageStream, true);
 
     const opened = await dispatch('browser.open', { url: 'https://example.com' });
     assert.equal(db.need('browser', task.id).data.visible, false);
@@ -90,9 +90,10 @@ test('direct tools, model-agnostic coordinates/refs, ephemeral vision, and signe
     const before = db.cursor();
     const res = await fetch(`http://127.0.0.1:${address.port}/v1/query`, { method: 'POST', body: bytes, headers: { 'x-outpost-signature': sig } });
     assert.equal(res.status, 200);
-    const frame = await res.json() as { frame: string; frameId: string; vncAvailable: boolean; session: { engine: string } };
-    assert.equal(frame.session.engine, 'chrome-x11');
-    assert.equal(frame.vncAvailable, true);
+    const frame = await res.json() as { frame?: string; sessionId: string; tabs: { tabId: string }[]; session: { engine: string } };
+    assert.equal(frame.session.engine, 'chromium-headless');
+    assert.equal(frame.frame, undefined);
+    assert.ok(frame.sessionId && frame.tabs[0]?.tabId);
     assert.equal(db.cursor(), before);
 
     // Agent browser.close is rejected while a human takeover lease is held (Tier 1 §7)
@@ -108,7 +109,7 @@ test('direct tools, model-agnostic coordinates/refs, ephemeral vision, and signe
     // After release, browser.close succeeds cleanly
     coordinator.browsers!.release(task.id);
     await dispatch('browser.close');
-    assert.equal((await coordinator.browsers!.frame(task.id)).frame, null);
+    assert.equal((await coordinator.browsers!.viewStatus(task.id)).sessionId, null);
     assert.equal(db.need('browser', task.id).data.visible, false);
 
     const blank = await dispatch('browser.observe', { show: true });
@@ -156,12 +157,15 @@ test('Chrome profiles are isolated under profileRoot/ephemeral/<taskId> (mode 07
     await sessions.openForHuman(ownerTask1, 'https://example.com/owner1');
     assert.equal(mock.launched[1]!.options.profileDir, primaryDir);
 
+    const cookie = { name: 'session', value: 'test-session', domain: 'example.com', path: '/' };
+    await sessions.importCookies(ownerTask1, [cookie]);
     await sessions.openForHuman(ownerTask2, 'https://example.com/owner2');
+    assert.deepEqual(await sessions.exportCookies(ownerTask2), [cookie]);
     const clonedProfile = mock.launched[2]!.options.profileDir;
     assert.equal(clonedProfile, join(profileRoot, 'ephemeral', ownerTask2));
     assert.equal(clonedProfile.includes('workspaces'), false);
     assert.equal(statSync(clonedProfile).mode & 0o777, 0o700);
-    assert.equal(existsSync(join(clonedProfile, 'Default', 'Login Data')), true);
+    assert.equal(existsSync(join(clonedProfile, 'Default', 'Login Data')), false);
 
     // 3. stop() deletes ephemeral & cloned profiles while preserving primary
     await sessions.stop(agentTask);
@@ -188,7 +192,7 @@ test('parallel browser actions are blocked, concurrent openForHuman respects max
   const createSlowDriver = async (options: BrowserLaunchOptions) => {
     launches++;
     await delay(40);
-    const driver = new MockBrowserDriver(options, 5910 + launches);
+    const driver = new MockBrowserDriver(options);
     const origResize = driver.resize.bind(driver);
     driver.resize = async (w, h) => {
       concurrentRpcOps++;

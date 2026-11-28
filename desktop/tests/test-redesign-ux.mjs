@@ -57,7 +57,7 @@ try {
       row('browser', 'maps-task', 1, {
         state: 'idle',
         mode: 'human',
-        engine: 'chrome-x11',
+        engine: 'chromium-headless',
         url: 'https://www.google.com/maps/dir/Chennai,+Tamil+Nadu/Vellore,+Tamil+Nadu/Salem,+Tamil+Nadu/',
       }),
       row('browser_control', 'maps-task', 1, {
@@ -119,14 +119,14 @@ try {
         }
         if (command === 'query') {
           if (args.kind === 'snapshot') return { protocolVersion: 1, cursor: 1, records };
-          if (args.kind === 'runtime') return { configured: true, model: 'deepseek:v4.1', browserEngine: 'chrome-x11', browserDirect: true, browserTakeover: true, browserVnc: false };
+          if (args.kind === 'runtime') return { configured: true, model: 'deepseek:v4.1', browserEngine: 'chromium-headless', browserDirect: true, browserTakeover: true, browserPageStream: true, browserProtocol: 2 };
           if (args.kind === 'models') return { models: ['deepseek:v4.1'], defaultModel: 'deepseek:v4.1' };
           if (args.kind === 'events') return { events: [], hasMore: false, nextCursor: 1 };
           if (args.kind === 'workspace.files') return { files: [], truncated: false };
           if (args.kind === 'browser.frame') {
             return {
-              frame: null,
-              capturedAt: new Date().toISOString(),
+              sessionId: null,
+              tabs: [{ tabId: 'maps-tab', title: 'Google Maps', url: records[2].data.url, active: true, loading: false, document: 1, viewport: 0 }],
               controlEpoch: 'ep-1',
               control: { leaseId: 'lease-1', holder: 'mac-1', state: 'human', expiresAt: Date.now() + 30000 },
               session: { state: 'idle', mode: 'human', url: 'https://www.google.com/maps/dir/Chennai,+Tamil+Nadu/Vellore,+Tamil+Nadu/Salem,+Tamil+Nadu/' },
@@ -169,6 +169,15 @@ try {
   check(conversationText.includes('You’re in control of Chrome'), 'Takeover card renders plain-English title');
   check(conversationText.includes('The AI service didn’t respond in time'), 'Provider error renders plain-English recovery card');
 
+  const copy = page.getByRole('button', { name: 'Copy task context', exact: true });
+  check(await copy.count() === 1 && await page.locator('.conversation-run').last().locator('footer').getByRole('button', { name: 'Copy task context' }).count() === 1,
+    'Copy task context appears once beneath the latest Outpost response');
+  check(await page.locator('.task-workspace-heading').getByRole('button', { name: 'Copy task context' }).count() === 0, 'The workspace header has no copy button');
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.__copiedTaskContext = value; } } }));
+  await copy.click();
+  await page.waitForFunction(() => window.__copiedTaskContext?.startsWith('# Prior Outpost task\n') && window.__copiedTaskContext.includes('## Goal\nshow me the best way'));
+  check((await copy.getAttribute('title'))?.startsWith('Task context copied'), 'Copy still writes the full task handoff and confirms success');
+
   const cardBorder = await page.locator('.task-status-card').first().evaluate(node => {
     const s = getComputedStyle(node);
     return { leftW: s.borderLeftWidth, topW: s.borderTopWidth, leftC: s.borderLeftColor, topC: s.borderTopColor };
@@ -183,7 +192,7 @@ try {
   const columnsBox = await page.locator('.task-columns').boundingBox();
   check(taskViewBox && columnsBox && Math.abs(columnsBox.y - taskViewBox.y) <= 1, `No task top bar steals vertical space (taskView.y=${taskViewBox?.y}, columns.y=${columnsBox?.y})`);
   check(await page.locator('.task-layout-modes').count() === 0, 'Header omits Chat/Split/Full window segmented pill');
-  const toggle = page.locator('.task-workspace-toggle');
+  const toggle = page.locator('.task-workspace-toggle[data-workspace-stage]');
   const closedToggleBox = await toggle.boundingBox();
   check(await toggle.getAttribute('data-workspace-stage') === 'closed', 'Workspace toggle starts in closed stage');
 
@@ -192,9 +201,11 @@ try {
   await page.locator('#task-resources').waitFor({ state: 'visible' });
   check(await toggle.getAttribute('data-workspace-stage') === 'split', 'First click opens split browser workspace');
   check(await page.locator('#workspace-files').isHidden(), 'Files drawer starts closed on Browser tab so Chrome has full width');
-  check((await page.locator('.browser-url-pill').innerText()).trim() === 'google.com/maps', 'Browser bar displays clean domain google.com/maps');
+  const address = page.getByRole('textbox', { name: 'Search or enter a URL' });
+  await page.waitForFunction(() => document.querySelector('.browser-address input')?.value.startsWith('https://www.google.com/maps/'));
+  check((await address.inputValue()).includes('www.google.com/maps/'), 'Browser address bar displays the active tab URL');
   const splitToggleBox = await toggle.boundingBox();
-  const enlargeBox = await page.locator('.browser-enlarge').boundingBox();
+  const enlargeBox = await page.getByRole('button', { name: 'Expand browser', exact: true }).boundingBox();
   check(closedToggleBox && splitToggleBox && Math.abs(splitToggleBox.x - closedToggleBox.x) <= 1 && Math.abs(splitToggleBox.y - closedToggleBox.y) <= 1, 'Toggle button stays pinned in same spot after opening split');
   check(splitToggleBox && enlargeBox && enlargeBox.x + enlargeBox.width <= splitToggleBox.x - 4, 'Floating workspace toggle does not overlap browser toolbar buttons');
 
@@ -205,11 +216,11 @@ try {
   check(await toggle.getAttribute('data-workspace-stage') === 'full', 'Second click expands browser to full window');
   const fullBox = await page.locator('#task-resources').boundingBox();
   check(fullBox && Math.abs(fullBox.width - 1440) <= 2 && Math.abs(fullBox.height - 920) <= 2, 'Full window browser covers 100% of the Outpost window');
-  check(await page.getByRole('button', { name: 'Back to chat', exact: true }).isVisible(), 'Full window bar provides Back to chat button');
+  check(await page.getByRole('button', { name: 'Close workspace', exact: true }).isVisible(), 'Full window tab strip provides a Close workspace button');
   const fullToggleBox = await toggle.boundingBox();
   check(
-    closedToggleBox && fullToggleBox && Math.abs(fullToggleBox.x - closedToggleBox.x) <= 1.5 && Math.abs(fullToggleBox.y - closedToggleBox.y) <= 1.5,
-    `Full-window toggle button stays in exact top-right slot (closed=${closedToggleBox?.x},${closedToggleBox?.y} vs full=${fullToggleBox?.x},${fullToggleBox?.y})`,
+    fullBox && fullToggleBox && fullToggleBox.x + fullToggleBox.width >= fullBox.width - 20 && fullToggleBox.y < 30,
+    `Full-window toggle sits at the right end of the tab strip (${fullToggleBox?.x},${fullToggleBox?.y})`,
   );
 
   // Press 3: Full Window Browser -> Closed (Chat only)

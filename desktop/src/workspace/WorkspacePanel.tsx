@@ -309,7 +309,7 @@ export default function WorkspacePanel({
             session={browserSession}
             controlRecord={browserControlRecord}
             otherOpenBrowserCount={otherOpenBrowsers}
-            engine={connection.runtime?.browserEngine}
+            supported={connection.runtime?.browserPageStream === true && connection.runtime.browserProtocol === 2}
             takeover={!!connection.runtime?.browserTakeover}
             deviceId={connection.info?.deviceId ?? ''}
             active={open && tab === 'browser'}

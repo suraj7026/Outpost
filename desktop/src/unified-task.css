@@ -22,6 +22,9 @@
 .task-unified .message-byline { gap: 10px; }
 
 .task-unified .run-content { margin-left: 0; min-width: 0; }
+.task-unified .conversation-footer { display: flex; align-items: center; margin-top: 8px; }
+.task-unified .task-context-copy { display: grid; place-items: center; width: 32px; height: 32px; min-width: 32px; min-height: 32px; padding: 0; border: 0; border-radius: 7px; color: var(--muted); background: transparent; }
+.task-unified .task-context-copy:is(:hover, :focus-visible) { color: var(--text); background: var(--active); }
 .task-unified .run-message:empty { display: none; }
 .task-unified .run-message:not(:empty) { margin-bottom: 20px; }
 .task-unified .thinking-block { margin: 0 0 16px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }

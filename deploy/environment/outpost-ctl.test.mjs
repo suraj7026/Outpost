@@ -10,7 +10,6 @@ import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import {
-  CHROME_MANAGED_POLICY,
   createController,
   readEnvPort,
   renderServiceUnits,
@@ -65,7 +64,7 @@ function buildCraftedTarGz(entries) {
   return gzipSync(Buffer.concat(parts));
 }
 
-function makeReleaseTarball(workDir, releaseId, keyPair, { includeNodeModules = true, compiled = true, extraFiles = {}, extraSymlinks = {} } = {}) {
+function makeReleaseTarball(workDir, releaseId, keyPair, { includeNodeModules = true, compiled = true, extraFiles = {}, extraSymlinks = {}, executables = [] } = {}) {
   const stage = join(workDir, `build-${releaseId}-${Math.random().toString(16).slice(2, 8)}`);
   mkdirSync(join(stage, 'server/pi-worker'), { recursive: true });
   mkdirSync(join(stage, 'deploy/agent'), { recursive: true });
@@ -109,6 +108,7 @@ function makeReleaseTarball(workDir, releaseId, keyPair, { includeNodeModules = 
     mkdirSync(dirname(join(stage, rel)), { recursive: true });
     symlinkSync(target, join(stage, rel));
   }
+  for (const rel of executables) chmodSync(join(stage, rel), 0o755);
   const tarPath = join(workDir, `${releaseId}-${Math.random().toString(16).slice(2, 6)}.tar.gz`);
   execFileSync('/usr/bin/tar', ['-czf', tarPath, '-C', stage, '.'], { env: { ...process.env, COPYFILE_DISABLE: '1' } });
   const bytes = readFileSync(tarPath);
@@ -201,7 +201,7 @@ describe('outpost-ctl', () => {
     }
   });
 
-  it('applies a signed release atomically, preserves node_modules symlinks, updates ctl & updater units, deploys Chrome policy, and prunes old releases', async () => {
+  it('applies a signed release atomically, preserves node_modules symlinks, updates ctl & updater units, checks the staged Chromium runtime, and prunes old releases', async () => {
     const key = makePublisherKey();
     const { root, paths, oldReleaseId } = makeSandbox(key);
     try {
@@ -210,25 +210,24 @@ describe('outpost-ctl', () => {
         mkdirSync(join(paths.prefix, 'releases', id), { recursive: true });
       }
       const targetId = 'host-22222222222222222222';
-      const packagedPolicy = {
-        ...JSON.parse(readFileSync(new URL('./chrome-policy.json', import.meta.url), 'utf8')),
-        SafeBrowsingEnabled: true,
-      };
+      const executable = 'browser-runtime/chrome-headless-shell-linux64/chrome-headless-shell';
       const { tarPath, jsonPath } = makeReleaseTarball(root, targetId, key, {
         extraFiles: {
-          'deploy/environment/chrome-policy.json': JSON.stringify(packagedPolicy),
+          [executable]: '#!/bin/sh\n',
+          'server/browser/smoke.js': 'console.log("chromium-headless-ok");\n',
           'deploy/environment/outpost-ctl.mjs': '#!/bin/sh\n# new ctl v2\n',
+          'deploy/environment/outpost-native-chromium.apparmor': 'profile outpost-native-chromium /x flags=(unconfined) {\n  userns,\n}\n',
         },
+        executables: [executable],
       });
+      mkdirSync(join(root, 'proc/sys/kernel'), { recursive: true });
+      writeFileSync(join(root, 'proc/sys/kernel/apparmor_restrict_unprivileged_userns'), '1\n');
+      const appArmorProfile = join(root, 'etc/apparmor.d/outpost-native-chromium');
+      let appArmorLoaded = false;
 
       writeFileSync(join(paths.dataDir, 'update/incoming/incoming.tar.gz'), readFileSync(tarPath));
       writeFileSync(join(paths.dataDir, 'update/incoming/incoming.json'), readFileSync(jsonPath));
 
-      const hostBin = join(root, 'usr/bin');
-      mkdirSync(hostBin, { recursive: true });
-      for (const bin of ['google-chrome-stable', 'Xvfb', 'x11vnc', 'xauth', 'openbox']) {
-        writeFileSync(join(hostBin, bin), '', { mode: 0o755 });
-      }
       let browserChecked = false;
       let activeRelease = oldReleaseId;
       let drainAuth = null;
@@ -244,8 +243,15 @@ describe('outpost-ctl', () => {
         healthTimeoutMs: 5000,
         stableWindowMs: 0,
         exec: (cmd, args) => {
+          if (cmd === '/usr/sbin/apparmor_parser') {
+            assert.deepEqual(args, ['-r', appArmorProfile]);
+            assert.match(readFileSync(appArmorProfile, 'utf8'), /userns,/);
+            appArmorLoaded = true;
+          }
           if (cmd === '/usr/sbin/runuser') {
-            assert.deepEqual(args, ['-u', 'outpost-coord', '--', '/usr/bin/google-chrome-stable', '--version']);
+            assert.equal(appArmorLoaded, true, 'AppArmor profile must load before the Chromium smoke test');
+            assert.deepEqual(args.slice(0, 5), ['-u', 'outpost-coord', '--', '/usr/bin/env', '-i']);
+            assert.match(args.at(-1), /\.staging-[^/]+\/server\/browser\/smoke\.js$/);
             browserChecked = true;
           }
           if (cmd === '/usr/bin/systemctl') {
@@ -288,6 +294,7 @@ describe('outpost-ctl', () => {
       assert.equal(result.previousRelease, oldReleaseId);
       assert.equal(result.error, null);
       assert.equal(drainAuth, `Bearer ${'d'.repeat(64)}`);
+      assert.equal(appArmorLoaded, true);
       assert.equal(readlinkSync(join(paths.prefix, 'current')), join(paths.prefix, 'releases', targetId));
       assert.equal(readlinkSync(join(paths.prefix, 'previous')), join(paths.prefix, 'releases', oldReleaseId));
       assert.equal(JSON.parse(readFileSync(join(paths.configDir, 'installation.json'), 'utf8')).release, targetId);
@@ -296,10 +303,8 @@ describe('outpost-ctl', () => {
       assert.equal(lstatSync(join(paths.prefix, 'releases', targetId, 'node_modules/.bin/zod')).isSymbolicLink(), true);
       assert.equal(readlinkSync(join(paths.prefix, 'releases', targetId, 'node_modules/.bin/zod')), '../zod/index.js');
 
-      // Chrome managed policy deployed.
-      const chromePolicy = JSON.parse(readFileSync(join(paths.chromePolicyDir, 'outpost.json'), 'utf8'));
-      assert.deepEqual(chromePolicy, packagedPolicy);
-      assert.deepEqual(CHROME_MANAGED_POLICY, JSON.parse(readFileSync(new URL('./chrome-policy.json', import.meta.url), 'utf8')));
+      assert.equal(existsSync(join(paths.chromePolicyDir, 'outpost.json')), false);
+      assert.equal(lstatSync(join(paths.prefix, 'releases', targetId, executable)).mode & 0o111, 0o111);
 
       // Updater units refreshed during selfUpdateCtl.
       assert.ok(readFileSync(join(paths.unitDir, 'outpost-update.service'), 'utf8').includes('TimeoutStartSec=900'));
@@ -327,7 +332,7 @@ describe('outpost-ctl', () => {
     const key = makePublisherKey();
     const { root, paths, oldReleaseId } = makeSandbox(key);
     try {
-      writeFileSync(join(paths.configDir, 'coordinator.env'), 'OUTPOST_BROWSER_ENABLED=true\nOUTPOST_VNC_BACKEND=xvnc\n');
+      writeFileSync(join(paths.configDir, 'coordinator.env'), 'OUTPOST_BROWSER_ENABLED=true\n');
       const { tarPath, jsonPath } = makeReleaseTarball(root, 'host-22222222222222222222', key);
       const commands = [];
       const ctrl = createController({
@@ -345,7 +350,7 @@ describe('outpost-ctl', () => {
 
       const result = await ctrl.apply({ tarballPath: tarPath, manifestPath: jsonPath });
       assert.equal(result.state, 'failed');
-      assert.match(result.error, /Browser dependencies missing: .*google-chrome-stable.*xauth.*openbox.*tigervnc-standalone-server/);
+      assert.match(result.error, /Browser dependencies missing: .*pinned Chromium/);
       assert.equal(ctrl.status().error, result.error);
       assert.equal(readlinkSync(join(paths.prefix, 'current')), join(paths.prefix, 'releases', oldReleaseId));
       assert.equal(existsSync(paths.chromePolicyDir), false);

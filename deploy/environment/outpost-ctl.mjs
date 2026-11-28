@@ -1670,43 +1670,49 @@ export function createController(options = {}) {
 
   const chromePolicyPath = paths.chromePolicyDir ? join(paths.chromePolicyDir, 'outpost.json') : null;
 
-  function verifyBrowserDependencies(env) {
-    const executable = (path) => {
-      try {
-        const hostPath = join(hostRoot, path);
-        accessSync(hostPath, fsConstants.X_OK);
-        return statSync(hostPath).isFile();
-      } catch {
-        return false;
-      }
-    };
-    const chrome = env.OUTPOST_CHROME_BINARY || [
-      '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
-    ].find(executable);
-    const missing = [];
-    if (!chrome || !executable(chrome)) {
-      missing.push(env.OUTPOST_CHROME_BINARY ? 'the browser configured by OUTPOST_CHROME_BINARY' : 'Google Chrome (google-chrome-stable)');
+  // Ubuntu 23.10+ denies capabilities inside unprivileged user namespaces unless an
+  // AppArmor profile grants `userns`; without it Chromium's sandbox aborts at launch.
+  // Install the release's profile during every update so hosts never need a manual step.
+  function ensureChromiumAppArmorProfile(releaseDir) {
+    const restrictNamespace = join(hostRoot, '/proc/sys/kernel/apparmor_restrict_unprivileged_userns');
+    if (!existsSync(restrictNamespace) || readFileSync(restrictNamespace, 'utf8').trim() !== '1') return;
+    const profile = join(hostRoot, '/etc/apparmor.d/outpost-native-chromium');
+    let candidate;
+    try {
+      candidate = readRegularFileSync(join(releaseDir, 'deploy/environment/outpost-native-chromium.apparmor'), 8192);
+    } catch {
+      throw new Error('Browser dependencies missing: the release must contain the Chromium AppArmor profile.');
     }
-    const headless = /^(1|true|yes)$/i.test(env.OUTPOST_BROWSER_HEADLESS ?? '');
-    if (!headless) {
-      const backend = (env.OUTPOST_VNC_BACKEND ?? '').trim().toLowerCase();
-      if (!executable('/usr/bin/xauth')) missing.push('xauth');
-      if (!executable('/usr/bin/openbox')) missing.push('openbox');
-      const hasXvnc = executable('/usr/bin/Xvnc');
-      const hasXvfb = executable('/usr/bin/Xvfb') && executable('/usr/bin/x11vnc');
-      const displayReady = backend === 'xvnc' ? hasXvnc : backend === 'xvfb' ? hasXvfb : hasXvnc || hasXvfb;
-      if (!displayReady) {
-        missing.push(backend === 'xvnc' ? 'tigervnc-standalone-server'
-          : backend === 'xvfb' ? 'xvfb and x11vnc' : 'tigervnc-standalone-server or xvfb and x11vnc');
-      }
-    }
-    if (missing.length) {
-      throw new Error(`Browser dependencies missing: ${missing.join(', ')}. Install or repair them on the server, then retry the update.`);
+    if (!existsSync(profile) || !readFileSync(profile).equals(candidate)) {
+      atomicWriteFile(profile, candidate, 0o644, chownRoot ? { uid: 0, gid: 0 } : {});
+      log('Installed Chromium AppArmor profile.');
     }
     try {
-      exec('/usr/sbin/runuser', ['-u', 'outpost-coord', '--', chrome, '--version'], { timeout: 5000 });
+      exec('/usr/sbin/apparmor_parser', ['-r', profile], { timeout: 20_000 });
     } catch {
-      throw new Error('Chrome failed to run as the Outpost service user. Repair the server browser installation, then retry the update.');
+      throw new Error('Could not load the Chromium AppArmor profile with apparmor_parser.');
+    }
+  }
+
+  function verifyBrowserDependencies(releaseDir, nodePlan, env) {
+    const binary = join(releaseDir, 'browser-runtime/chrome-headless-shell-linux64/chrome-headless-shell');
+    const smoke = join(releaseDir, 'server/browser/smoke.js');
+    try {
+      accessSync(binary, fsConstants.X_OK);
+      accessSync(smoke, fsConstants.R_OK);
+    } catch {
+      throw new Error('Browser dependencies missing: the release must contain pinned Chromium and the launch smoke test.');
+    }
+    ensureChromiumAppArmorProfile(releaseDir);
+    const node = nodePlan ? join(nodePlan.targetDir, 'bin/node') : join(runtimesDir, 'node/bin/node');
+    const home = join(paths.dataDir, 'coordinator');
+    try {
+      exec('/usr/sbin/runuser', ['-u', 'outpost-coord', '--', '/usr/bin/env', '-i',
+        'PATH=/usr/bin:/bin', `HOME=${home}`, 'LANG=C.UTF-8',
+        ...(env.OUTPOST_CHROME_BINARY ? [`OUTPOST_CHROME_BINARY=${env.OUTPOST_CHROME_BINARY}`] : []),
+        node, smoke], { timeout: 45_000 });
+    } catch {
+      throw new Error('Sandboxed Chromium failed its launch and streaming check as the Outpost service user.');
     }
   }
 
@@ -1790,7 +1796,7 @@ export function createController(options = {}) {
     syncCoordinatorReleaseEnv(releaseDir, useCompiled);
     const coordEnv = readEnvFile(join(paths.configDir, 'coordinator.env'));
     const browser = coordEnv.OUTPOST_BROWSER_ENABLED === 'true';
-    if (browser) ensureChromeManagedPolicy(releaseDir);
+    if (browser && !existsSync(join(releaseDir, 'server/browser/smoke.js'))) ensureChromeManagedPolicy(releaseDir);
     const fullControl = Boolean(installation.fullControl || existsSync(join(paths.unitDir, 'outpost-native-host.service')));
     const desired = renderServiceUnits({
       prefix: paths.prefix,
@@ -1997,20 +2003,20 @@ export function createController(options = {}) {
 
       const coordEnv = readEnvFile(join(paths.configDir, 'coordinator.env'));
       const browserEnabled = coordEnv.OUTPOST_BROWSER_ENABLED === 'true';
+
+      // Materialize immutable runtimes before testing the staged release or switching pointers.
+      nodePlan = prepareSharedNode(stagingDir);
+      venvPlan = prepareBrowserVenvIfNeeded(stagingDir);
+      if (chownRoot) exec('/bin/chown', ['-R', 'root:root', stagingDir], { timeout: 60_000 });
+      exec('/bin/chmod', ['-R', 'a+rX,go-w', stagingDir], { timeout: 60_000 });
+
       if (browserEnabled && verifyHost) {
         writeStatus({
           state: 'running', stage: 'Checking server browser dependencies', operationId,
           targetRelease: targetReleaseId, startedAt, finishedAt: null, error: null, logTail: null,
         });
-        verifyBrowserDependencies(coordEnv);
+        verifyBrowserDependencies(stagingDir, nodePlan, coordEnv);
       }
-
-      // Prepare immutable versioned runtimes WITHOUT flipping live symlinks yet.
-      nodePlan = prepareSharedNode(stagingDir);
-      venvPlan = prepareBrowserVenvIfNeeded(stagingDir);
-
-      if (chownRoot) exec('/bin/chown', ['-R', 'root:root', stagingDir], { timeout: 60_000 });
-      exec('/bin/chmod', ['-R', 'a+rX,go-w', stagingDir], { timeout: 60_000 });
 
       releaseDir = join(releasesDir, targetReleaseId);
       if (existsSync(releaseDir)) {

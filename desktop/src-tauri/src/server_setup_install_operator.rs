@@ -752,7 +752,9 @@ fn verify_health(
         runtime["piManagement"] == true
             && runtime["configured"] == true
             && runtime["hostAdministration"] == true
-            && runtime["browserEngine"] == "chrome-x11"
+            && runtime["browserEngine"] == "chromium-headless"
+            && runtime["browserPageStream"] == true
+            && runtime["browserProtocol"] == 2
             && runtime["browserDirect"] == true
             && runtime["browserTakeover"] == true,
         "Signed runtime capabilities do not match approval",

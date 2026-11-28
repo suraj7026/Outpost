@@ -39,10 +39,11 @@ export interface RuntimeInfo {
   configured: boolean;
   model: string | null;
   hostAdministration: boolean;
-  browserEngine?: 'chrome-x11' | null;
+  browserEngine?: 'chromium-headless' | 'chrome-x11' | null;
   browserDirect?: boolean;
   browserTakeover?: boolean;
-  browserVnc?: boolean;
+  browserPageStream?: boolean;
+  browserProtocol?: number | null;
   openBrowsers?: number;
   browserControlEpoch?: string | null;
   unrestrictedCommands: boolean;

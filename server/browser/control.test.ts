@@ -4,6 +4,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { WebSocket } from 'ws';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Ledger } from '../core/ledger.js';
 import { id } from '../core/contracts.js';
@@ -20,7 +21,7 @@ async function until(check: () => boolean) {
 }
 const signal = () => new AbortController().signal;
 
-test('owner can open remote Chrome on demand, obtain a single-use VNC ticket, fence Pi, and transfer cookies', async () => {
+test('owner can open remote Chrome on demand, obtain a single-use browser stream ticket, fence Pi, and transfer cookies', async () => {
   const root = mkdtempSync(join(tmpdir(), 'outpost-takeover-')), db = new Ledger();
   const mock = createMockDriverFactory();
   const coordinator = new Coordinator(db, root, { browser: { createDriver: mock.createDriver } });
@@ -56,22 +57,36 @@ test('owner can open remote Chrome on demand, obtain a single-use VNC ticket, fe
     // Owner opens Chrome directly without prompting Pi first
     const opened = await request({ type: 'open', url: 'https://www.google.com' });
     assert.equal(opened.status, 200);
-    const lease = await opened.json() as { state: string; leaseId: string; opened: boolean };
+    const lease = await opened.json() as { state: string; leaseId: string; sessionId: string; opened: boolean };
     assert.equal(lease.opened, true);
     assert.equal(lease.state, 'human');
-    assert.equal(control.canSendVncInput(task.id, devices[0]!.deviceId), true);
-    assert.equal(control.canSendVncInput(task.id, devices[1]!.deviceId), false);
+    assert.equal(control.canInput(task.id, devices[0]!.deviceId), true);
+    assert.equal(control.canInput(task.id, devices[1]!.deviceId), false);
 
-    // Single-use VNC ticket works once and rejects replay
-    const ticketRes = await request({ type: 'vnc_ticket' });
+    const { sessionId } = lease;
+    assert.notEqual((await request({ type: 'stream_ticket', sessionId }, 1)).status, 200);
+    const ticketRes = await request({ type: 'stream_ticket', sessionId });
     assert.equal(ticketRes.status, 200);
-    const ticketBody = await ticketRes.json() as { ticket: string; width: number; height: number };
-    assert.equal(ticketBody.width, 1280);
-    assert.equal(ticketBody.height, 720);
-    const consumed = control.consumeVncTicket(ticketBody.ticket);
-    assert.equal(consumed.taskId, task.id);
-    assert.equal(consumed.deviceId, devices[0]!.deviceId);
-    assert.throws(() => control.consumeVncTicket(ticketBody.ticket), /invalid_vnc_ticket/);
+    const { ticket } = await ticketRes.json() as { ticket: string };
+    const ws = new WebSocket(`ws://127.0.0.1:${address.port}/v2/browser/stream?ticket=${ticket}`);
+    let frame: { frameId: string; tabId: string; sessionId: string };
+    try {
+      frame = await new Promise((resolve, reject) => {
+        ws.once('error', reject);
+        ws.on('message', (message, binary) => {
+          if (!binary || !Buffer.isBuffer(message)) return;
+          const headerSize = message.readUInt32BE(0);
+          resolve(JSON.parse(message.subarray(4, 4 + headerSize).toString('utf8')));
+        });
+      });
+      assert.equal(frame.sessionId, sessionId);
+      assert.throws(() => control.consumeStreamTicket(ticket), /invalid_browser_stream_ticket/);
+      const click = { type: 'input', leaseId: lease.leaseId, sessionId, tabId: frame.tabId, frameId: frame.frameId, input: { action: 'click', x: 500, y: 500 } };
+      assert.notEqual((await request({ ...click, frameId: id() })).status, 200);
+      assert.equal((await request(click)).status, 200);
+    } finally {
+      ws.terminate();
+    }
 
     // Cookie import/export over passive CDP while lease is held
     const imported = await request({
@@ -86,20 +101,18 @@ test('owner can open remote Chrome on demand, obtain a single-use VNC ticket, fe
     assert.equal(cookies[0]?.value, 'signed-in');
 
     // Secret text input never enters durable ledger or events
-    const frame = await sessions.frame(task.id);
-    assert.ok(frame.frameId);
     const secret = 'synthetic-private-input-41284';
-    const input = { type: 'input', requestId: id(), leaseId: lease.leaseId, frameId: frame.frameId, input: { action: 'text', text: secret } };
+    const input = { type: 'input', requestId: id(), leaseId: lease.leaseId, sessionId, tabId: frame.tabId, input: { action: 'text', text: secret } };
     const issuedAt = Date.now();
     assert.equal((await request(input, 0, { issuedAt })).status, 200);
     assert.notEqual((await request(input, 0, { issuedAt })).status, 200, 'Replaying signed input must be rejected');
     assert.equal(JSON.stringify(db.snapshot(publicKinds)).includes(secret), false);
     assert.equal(JSON.stringify(db.events(0, 200)).includes(secret), false);
 
-    // Release control flips server-side VNC input gate back to view-only
+    // Release control flips server-side browser input gate back to view-only
     assert.equal((await request({ type: 'release', leaseId: lease.leaseId })).status, 200);
     await until(() => control.status(task.id)?.state === 'released');
-    assert.equal(control.canSendVncInput(task.id, devices[0]!.deviceId), false);
+    assert.equal(control.canInput(task.id, devices[0]!.deviceId), false);
 
     // Owner can also close the browser directly
     assert.equal((await request({ type: 'close' })).status, 200);
@@ -167,7 +180,8 @@ test('hand back & continue atomically resumes paused task with handoff prompt, r
       url: 'https://www.google.com/maps',
       width: 740,
       height: 860,
-    }) as { leaseId: string; state: string; serverNow: number };
+    });
+    assert.ok('leaseId' in opened && 'sessionId' in opened && opened.sessionId);
     assert.equal(opened.state, 'human');
     assert.ok(opened.serverNow > 0);
     assert.equal(mock.launched[0]!.driver.info.width, 740);
@@ -179,6 +193,8 @@ test('hand back & continue atomically resumes paused task with handoff prompt, r
       taskId: task.id,
       requestId: id(),
       epoch: control.epoch,
+      sessionId: opened.sessionId,
+      leaseId: opened.leaseId,
       width: 1400,
       height: 880,
     }) as { width: number; height: number; queued: boolean };
@@ -188,9 +204,9 @@ test('hand back & continue atomically resumes paused task with handoff prompt, r
 
     // Lightweight includeImage=false status poll returns serverNow + dimensions without JPEG payload
     const statusFrame = await coordinator.query('browser.frame', { taskId: task.id, includeImage: false }) as {
-      unchanged: boolean; width: number; height: number; serverNow: number; frame?: string;
+      sessionId: string; width: number; height: number; serverNow: number; frame?: string;
     };
-    assert.equal(statusFrame.unchanged, true);
+    assert.equal(statusFrame.sessionId, opened.sessionId);
     assert.equal(statusFrame.width, 1400);
     assert.equal(statusFrame.height, 880);
     assert.ok(statusFrame.serverNow > 0);

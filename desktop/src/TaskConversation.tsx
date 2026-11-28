@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo, useRef } from 'react';
+import { memo, useContext, useMemo, useRef, type ReactNode } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowUpRight, ChevronRight, FileText, UserRound } from 'lucide-react';
@@ -58,7 +58,7 @@ function RunReasoning({ records }: { records: ServerRecord[] }) {
 }
 
 
-function Run({ group, connection, streams, taskState, hasTaskBlocker, onReview, onOpenFile, onOpenSubagent, onRetryTask, retryLabel, onOpenBrowser }: {
+function Run({ group, connection, streams, taskState, hasTaskBlocker, onReview, onOpenFile, onOpenSubagent, onRetryTask, retryLabel, onOpenBrowser, footer }: {
   group: Extract<ConversationGroup, { kind: 'run' }>;
   connection: Connection;
   streams: Map<string, ServerRecord[]>;
@@ -70,6 +70,7 @@ function Run({ group, connection, streams, taskState, hasTaskBlocker, onReview, 
   onRetryTask?: () => void;
   retryLabel?: string;
   onOpenBrowser?: () => void;
+  footer?: ReactNode;
 }) {
   const detail = useContext(ConversationDetailContext);
   const taskActive = ['running', 'queued', 'reconciling'].includes(taskState ?? '');
@@ -174,10 +175,11 @@ function Run({ group, connection, streams, taskState, hasTaskBlocker, onReview, 
         <FileText size={18} aria-hidden="true" /><span><strong>{path.split('/').at(-1)}</strong><small>{path.split('/').slice(0, -1).join('/') || 'Workspace'}</small></span><span className="conversation-file-review-action">Review file<ArrowUpRight size={14} aria-hidden="true" /></span>
       </button>)}
     </div>
+    {footer}
   </article>;
 }
 
-const TaskConversation = memo(function TaskConversation({ records, connection, taskState, hasTaskBlocker, onReview, onOpenFile, onOpenSubagent, onRetryTask, retryLabel, onOpenBrowser }: {
+const TaskConversation = memo(function TaskConversation({ records, connection, taskState, hasTaskBlocker, onReview, onOpenFile, onOpenSubagent, onRetryTask, retryLabel, onOpenBrowser, footer }: {
   records: ServerRecord[];
   connection: Connection;
   taskState?: string;
@@ -188,10 +190,12 @@ const TaskConversation = memo(function TaskConversation({ records, connection, t
   onRetryTask?: () => void;
   retryLabel?: string;
   onOpenBrowser?: () => void;
+  footer?: ReactNode;
 }) {
   const firstSeen = useRef(new Map<string, number>());
   const groups = useMemo(() => groupConversation(records, firstSeen.current), [records]);
   const streams = useMemo(() => linkedToolStreams(records), [records]);
+  const latestRun = groups.filter(group => group.kind === 'run').at(-1);
   return <>{groups.map(group => group.kind === 'owner'
     ? <article className="message owner" key={`owner:${group.id}`} data-record-id={group.id}>
       <div className="owner-content">
@@ -200,7 +204,9 @@ const TaskConversation = memo(function TaskConversation({ records, connection, t
       </div>
       <span className="message-avatar owner-avatar" aria-hidden="true"><UserRound size={18} /></span>
     </article>
-    : <Run key={group.id} group={group} connection={connection} streams={streams} taskState={taskState} hasTaskBlocker={hasTaskBlocker} onReview={onReview} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} onRetryTask={onRetryTask} retryLabel={retryLabel} onOpenBrowser={onOpenBrowser} />)}</>;
+    : <Run key={group.id} group={group} connection={connection} streams={streams} taskState={taskState} hasTaskBlocker={hasTaskBlocker} onReview={onReview} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} onRetryTask={onRetryTask} retryLabel={retryLabel} onOpenBrowser={onOpenBrowser} footer={group === latestRun ? footer : undefined} />)}
+    {!latestRun && footer}
+  </>;
 });
 
 export default TaskConversation;

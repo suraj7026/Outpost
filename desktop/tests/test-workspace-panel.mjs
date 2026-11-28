@@ -39,7 +39,7 @@ const server = createServer((request, response) => {
 });
 server.requestTimeout = 5000;
 server.headersTimeout = 5000;
-let browser, origin, checks = 0, expired = false;
+let browser, origin, jpeg, checks = 0, expired = false;
 const results = [], failures = [];
 const started = Date.now();
 const check = (value, message) => { assert.ok(value, message); checks++; };
@@ -51,9 +51,9 @@ const body = page => panel(page).locator('.workspace-document-body');
 const download = page => panel(page).getByRole('button', { name: 'Download', exact: true });
 const mode = (page, name) => panel(page).getByRole('group', { name: 'Document view' }).getByRole('button', { name, exact: true });
 const file = (page, path) => panel(page).locator('.workspace-file-row').filter({ has: page.locator(`span`, { hasText: path.split('/').at(-1) }) });
-const countFrames = page => page.evaluate(() => window.__workspacePanelTest.calls.filter(call => call.command === 'environment_query' && call.args.kind === 'browser.frame').length);
+const countTickets = page => page.evaluate(() => window.__workspacePanelTest.calls.filter(call => call.command === 'environment_browser_request' && call.args.payload.type === 'stream_ticket').length);
 async function open(page) {
-  if (await page.locator('.task-workspace-toggle').getAttribute('aria-expanded') !== 'true') await page.locator('.task-workspace-toggle').click();
+  if (await page.locator('.task-workspace-toggle[data-workspace-stage]').getAttribute('aria-expanded') !== 'true') await page.locator('.task-workspace-toggle[data-workspace-stage]').click();
   await panel(page).waitFor(); await settle(page);
 }
 async function selectChat(page, owner = A, task = taskId) {
@@ -84,7 +84,18 @@ async function scenario(name, options, run) {
       if (new URL(request.url()).origin === origin && request.method() === 'GET') return route.continue();
       external.push(request.url()); return route.abort();
     });
-    await context.routeWebSocket('**/*', socket => { external.push(socket.url()); socket.close(); });
+    await context.routeWebSocket('**/*', socket => {
+      const url = new URL(socket.url());
+      if (url.host !== new URL(origin).host || url.pathname !== '/fixture/browser/stream') {
+        external.push(socket.url()); socket.close(); return;
+      }
+      const ticket = url.searchParams.get('ticket') ?? '';
+      const sessionId = ticket.slice(0, ticket.lastIndexOf(':'));
+      const header = Buffer.from(JSON.stringify({ frameId: ticket, sessionId, tabId: 'workspace-tab', document: 1, viewport: 0, width: 960, height: 600 }));
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(header.length);
+      socket.send(Buffer.concat([length, header, jpeg]));
+    });
     if (options.virtualTime) await page.clock.install();
     await context.addInitScript(installWorkspaceTransport, workspaceFixture(options));
     await page.goto(origin);
@@ -102,7 +113,7 @@ async function scenario(name, options, run) {
   } finally {
     try {
       result.screenshots.push(await screenshot(page, name));
-      result.ipc = await page.evaluate(() => ({ unexpected: window.__workspacePanelTest.unexpected, downloads: window.__workspacePanelTest.downloads, queries: window.__workspacePanelTest.calls.filter(call => call.command === 'environment_query'), mutations: window.__workspacePanelTest.calls.filter(call => /send_command|retry_command|browser_request|open_url|terminal|artifact\.(begin|chunk|complete)/.test(call.command)) }));
+      result.ipc = await page.evaluate(() => ({ unexpected: window.__workspacePanelTest.unexpected, downloads: window.__workspacePanelTest.downloads, queries: window.__workspacePanelTest.calls.filter(call => call.command === 'environment_query'), mutations: window.__workspacePanelTest.calls.filter(call => /send_command|retry_command|browser_request|open_url|terminal|artifact\.(begin|chunk|complete)/.test(call.command) && call.args.payload?.type !== 'stream_ticket') }));
       equal(errors, [], `${name}: no browser runtime errors`);
       equal(external, [], `${name}: no external HTTP or WebSocket traffic`);
       equal(dialogs, [], `${name}: no unexpected dialogs`);
@@ -123,7 +134,7 @@ async function geometry(page) {
       return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth };
     };
     const toolbar = document.querySelector('.reply-composer .composer-toolbar');
-    return { icon: rect('.task-workspace-toggle'), grid: rect('.task-columns'), chat: rect('.conversation-column'), workspace: rect('#task-resources'), composer: rect('.reply-composer'), toolbar: rect('.reply-composer .composer-toolbar'), controls: [...toolbar.children].filter(node => node.getBoundingClientRect().width > 0).map(node => { const r = node.getBoundingClientRect(); return { name: node.getAttribute('aria-label') || node.className, x: r.x, right: r.right, center: r.y + r.height / 2, top: r.top, bottom: r.bottom }; }), single: document.querySelector('.task-columns').dataset.workspaceSingle, viewport: innerWidth, documentWidth: document.documentElement.scrollWidth };
+    return { icon: rect('.task-workspace-toggle[data-workspace-stage]'), grid: rect('.task-columns'), chat: rect('.conversation-column'), workspace: rect('#task-resources'), composer: rect('.reply-composer'), toolbar: rect('.reply-composer .composer-toolbar'), controls: [...toolbar.children].filter(node => node.getBoundingClientRect().width > 0).map(node => { const r = node.getBoundingClientRect(); return { name: node.getAttribute('aria-label') || node.className, x: r.x, right: r.right, center: r.y + r.height / 2, top: r.top, bottom: r.bottom }; }), single: document.querySelector('.task-columns').dataset.workspaceSingle, viewport: innerWidth, documentWidth: document.documentElement.scrollWidth };
   });
 }
 function composerRow(g) {
@@ -144,12 +155,16 @@ async function run() {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   origin = `http://127.0.0.1:${server.address().port}`;
   browser = await engine.launch({ headless: true, timeout: 15000 });
+  const browserFixture = await browser.newPage({ viewport: { width: 960, height: 600 } });
+  await browserFixture.setContent('<main style="padding:40px"><h1>Workspace synthetic live browser</h1></main>');
+  jpeg = await browserFixture.screenshot({ type: 'jpeg' });
+  await browserFixture.close();
 
   await scenario('document-content-and-evidence', {}, async (page, result) => {
-    equal(await countFrames(page), 0, 'Closed workspace does not poll browser');
+    equal(await countTickets(page), 0, 'Closed workspace does not attach to a browser');
     const review = page.locator('.conversation-file-review').filter({ hasText: 'README.md' });
     await review.click(); await panel(page).waitFor();
-    equal(await page.locator('.task-workspace-toggle').getAttribute('aria-expanded'), 'true', 'Evidence card opens the real workspace');
+    equal(await page.locator('.task-workspace-toggle[data-workspace-stage]').getAttribute('aria-expanded'), 'true', 'Evidence card opens the real workspace');
     await textVisible(page, 'Actual workspace bytes — café.');
     const rendered = body(page).locator('.workspace-document-markdown');
     equal(await rendered.getByRole('heading', { level: 1 }).textContent(), 'Workspace Alpha / Shared workspace task', 'Markdown renders actual returned file text');
@@ -179,7 +194,7 @@ async function run() {
     await file(page, 'notes.txt').click(); await textVisible(page, 'A previous version was not recorded.');
     await mode(page, 'Preview').click(); await textVisible(page, 'Unrecorded actual text: Workspace Alpha');
     await file(page, 'empty.txt').click(); await textVisible(page, 'This file is empty.');
-    equal(await countFrames(page), 0, 'Document selection never starts browser polling');
+    equal(await countTickets(page), 0, 'Document selection never starts a browser stream');
   });
 
   await scenario('listing-filter-and-attachments', { truncated: true }, async page => {
@@ -209,7 +224,7 @@ async function run() {
   });
 
   await scenario('resize-minimum-fixed-icon-and-composer', {}, async (page, result) => {
-    const closed = await page.locator('.task-workspace-toggle').boundingBox();
+    const closed = await page.locator('.task-workspace-toggle[data-workspace-stage]').boundingBox();
     await open(page); await textVisible(page, 'Actual workspace bytes');
     const initial = await geometry(page); result.measurements.push(initial);
     near(initial.chat.width, 600, 'Default chat width is 600'); composerRow(initial);
@@ -228,9 +243,9 @@ async function run() {
     await separator.press('ArrowRight'); await settle(page); near((await geometry(page)).chat.width, 616, 'Arrow increments width');
     await separator.dblclick(); await settle(page); near((await geometry(page)).chat.width, 600, 'Double click restores default');
     result.screenshots.push(await screenshot(page, 'chat-minimum-600'));
-    await page.locator('.task-workspace-toggle').click(); await settle(page);
+    await page.locator('.task-workspace-toggle[data-workspace-stage]').click(); await settle(page);
     check(!await panel(page).isVisible(), 'Header toggle closes workspace');
-    const after = await page.locator('.task-workspace-toggle').boundingBox();
+    const after = await page.locator('.task-workspace-toggle[data-workspace-stage]').boundingBox();
     near(after.x, closed.x, 'Closing keeps icon x'); near(after.y, closed.y, 'Closing keeps icon y');
   });
 
@@ -266,11 +281,11 @@ async function run() {
     near(g.workspace.width, g.grid.width, 'Single pane uses full available width');
     check(g.documentWidth <= g.viewport, 'No page horizontal overflow');
     result.screenshots.push(await screenshot(page, 'single-pane'));
-    const before = await page.locator('.task-workspace-toggle').boundingBox();
+    const before = await page.locator('.task-workspace-toggle[data-workspace-stage]').boundingBox();
     await panel(page).getByRole('button', { name: 'Toggle file list' }).focus(); await page.keyboard.press('Escape'); await settle(page);
     check(await page.locator('.conversation-column').isVisible(), 'Escape returns to chat in single pane');
-    check(await page.locator('.task-workspace-toggle').evaluate(node => node === document.activeElement), 'Escape restores focus to fixed header toggle');
-    const after = await page.locator('.task-workspace-toggle').boundingBox(); near(after.x, before.x, 'Single-pane close keeps icon x'); near(after.y, before.y, 'Single-pane close keeps icon y');
+    check(await page.locator('.task-workspace-toggle[data-workspace-stage]').evaluate(node => node === document.activeElement), 'Escape restores focus to fixed header toggle');
+    const after = await page.locator('.task-workspace-toggle[data-workspace-stage]').boundingBox(); near(after.x, before.x, 'Single-pane close keeps icon x'); near(after.y, before.y, 'Single-pane close keeps icon y');
   });
 
   await scenario('stale-read-task-switch', {}, async page => {
@@ -317,26 +332,29 @@ async function run() {
     await download(page).click(); await panel(page).getByRole('status').filter({ hasText: 'notes.txt' }).waitFor();
   });
 
-  await scenario('live-browser-polling-lifecycle', {}, async (page, result) => {
+  await scenario('live-browser-stream-lifecycle', {}, async (page, result) => {
     await open(page); await textVisible(page, 'Actual workspace bytes');
-    await page.waitForTimeout(1150); equal(await countFrames(page), 0, 'Open Document tab does not poll Browser');
+    equal(await countTickets(page), 0, 'Open Document tab does not attach to a browser');
     await panel(page).getByRole('tab', { name: 'Browser', exact: true }).click();
-    const image = panel(page).getByRole('img', { name: 'Current screen of remote Google Chrome' });
+    const image = panel(page).getByRole('img', { name: 'Webpage preview: Workspace research' });
     await image.waitFor();
-    check(await image.evaluate(node => node.complete && node.naturalWidth === 960 && node.naturalHeight === 600 && node.src.startsWith('data:image/jpeg;base64,')), 'Actual embedded BrowserViewer decodes synthetic JPEG');
-    await page.waitForFunction(() => window.__workspacePanelTest.calls.filter(call => call.args.kind === 'browser.frame').length >= 2);
+    await image.evaluate(node => node.decode());
+    check(await image.evaluate(node => node.naturalWidth === 960 && node.naturalHeight === 600 && node.src.startsWith('blob:')), 'Actual embedded BrowserViewer decodes the streamed JPEG');
     result.screenshots.push(await screenshot(page, 'live-browser'));
-    await panel(page).locator('#workspace-document-button').click(); await settle(page);
-    const unselected = await countFrames(page); await page.waitForTimeout(1250); equal(await countFrames(page), unselected, 'Unselected Browser stops polling beyond a full interval');
+    await panel(page).getByLabel('More browser actions').click();
+    await panel(page).getByRole('button', { name: 'Switch to files' }).click(); await settle(page);
+    const unselected = await countTickets(page); await page.waitForTimeout(450); equal(await countTickets(page), unselected, 'Unselected Browser does not reconnect');
     await panel(page).getByRole('tab', { name: 'Browser', exact: true }).click(); await image.waitFor();
-    await page.locator('.task-workspace-toggle').click(); await settle(page);
+    const attached = await countTickets(page);
+    await page.locator('.task-workspace-toggle[data-workspace-stage]').click(); await settle(page);
     equal(await panel(page).getAttribute('data-full-window'), 'true', 'Second header toggle press expands browser to full window');
-    await page.locator('.task-workspace-toggle').click(); await settle(page);
-    const closed = await countFrames(page); await page.waitForTimeout(1250); equal(await countFrames(page), closed, 'Third header toggle press closes workspace and stops polling');
+    equal(await countTickets(page), attached, 'Expanding keeps the browser stream attached');
+    await page.locator('.task-workspace-toggle[data-workspace-stage]').click(); await settle(page);
+    const closed = await countTickets(page); await page.waitForTimeout(450); equal(await countTickets(page), closed, 'Closing the workspace stops stream reconnects');
     await open(page); await image.waitFor();
-    check(await countFrames(page) > closed, 'Reopening selected Browser resumes polling');
-    const requests = await page.evaluate(() => window.__workspacePanelTest.calls.filter(call => call.args.kind === 'browser.frame'));
-    check(requests.every(call => call.args.environmentId === A && call.args.payload.taskId === taskId), 'Every live frame is scoped to active owner and task');
+    check(await countTickets(page) > closed, 'Reopening selected Browser obtains a new ticket');
+    const requests = await page.evaluate(() => window.__workspacePanelTest.calls.filter(call => call.args.payload?.type === 'stream_ticket'));
+    check(requests.every(call => call.args.environmentId === A && call.args.payload.taskId === taskId), 'Every stream ticket is scoped to the active owner and task');
   });
 
   await scenario('read-error-retry-and-offline', {}, async page => {
@@ -380,7 +398,8 @@ async function run() {
     equal(await link.getAttribute('href'), `#settings/servers/${B}/runtime`, 'Identical task IDs still navigate to the owning server');
     await link.click();
     await page.getByRole('heading', { name: 'Workspace Beta', exact: true }).waitFor();
-    equal(await page.getByRole('link', { name: 'Server updates', exact: true }).getAttribute('aria-current'), 'page', 'File review opens the real Server updates settings');
+    const runtime = page.getByRole('navigation', { name: 'Server settings' }).locator('[href$="/runtime"]');
+    equal(await runtime.getAttribute('aria-current'), 'page', 'File review opens the real Server updates settings');
     equal(await page.evaluate(() => window.__workspacePanelTest.calls.filter(call => /server_update_(apply|rollback)/.test(call.command)).length), 0, 'Following the link never launches an update');
   });
 
