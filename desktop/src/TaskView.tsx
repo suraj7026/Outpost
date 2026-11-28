@@ -48,7 +48,8 @@ export default function TaskView({
   onBrowserFullWindowChange?: (full: boolean) => void;
 }) {
   const [reply, setReply] = useState('');
-  const [contextCopy, setContextCopy] = useState('');
+  const [contextCopy, setContextCopy] = useState<'idle' | 'basic' | 'detailed' | 'error'>('idle');
+  const copyResetTimer = useRef<number | null>(null);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
   const [resourcesOpen, setResourcesOpen] = useState(false);
@@ -344,12 +345,51 @@ export default function TaskView({
   const sendRestarts = canSteerNow && (resumable || (willQueue && modelSwitched));
   const sendLabel = primaryStops ? 'Stop task' : editingQueueItem ? 'Save queued message'
     : sendRestarts ? (resumable ? 'Send & continue' : 'Send & restart') : willQueue ? 'Queue message' : 'Send message';
+  useEffect(() => {
+    setContextCopy('idle');
+    if (copyResetTimer.current !== null) {
+      window.clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = null;
+    }
+    return () => {
+      if (copyResetTimer.current !== null) {
+        window.clearTimeout(copyResetTimer.current);
+        copyResetTimer.current = null;
+      }
+    };
+  }, [task.id]);
+
+  const contextCopyMessage = contextCopy === 'basic'
+    ? 'Task context copied. Press again to include tool calls and args.'
+    : contextCopy === 'detailed'
+      ? 'Task context copied with tool calls and args.'
+      : contextCopy === 'error'
+        ? 'Could not copy task context.'
+        : '';
+
+  const contextCopyHint = contextCopy === 'basic'
+    ? 'Copied · press again for tool calls'
+    : contextCopy === 'detailed'
+      ? 'Copied with tool calls'
+      : contextCopy === 'error'
+        ? 'Copy failed'
+        : '';
+
   const copyTaskContext = async () => {
+    const includeToolCalls = contextCopy === 'basic';
+    if (copyResetTimer.current !== null) {
+      window.clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = null;
+    }
     try {
-      await navigator.clipboard.writeText(taskHandoff(task, related));
-      setContextCopy('Task context copied. Paste it into another chat.');
+      await navigator.clipboard.writeText(taskHandoff(task, related, { includeToolCalls }));
+      setContextCopy(includeToolCalls ? 'detailed' : 'basic');
+      copyResetTimer.current = window.setTimeout(() => {
+        setContextCopy('idle');
+        copyResetTimer.current = null;
+      }, includeToolCalls ? 2500 : 3500);
     } catch {
-      setContextCopy('Could not copy task context.');
+      setContextCopy('error');
     }
   };
   const restartWithModel = async () => {
@@ -541,10 +581,11 @@ export default function TaskView({
               retryLabel={retryLabel}
               onOpenBrowser={hasBrowser ? () => openBrowser(false) : undefined}
               footer={<footer className="conversation-footer">
-                <button type="button" className="task-context-copy" aria-label="Copy task context" title={contextCopy || 'Copy task context'} onClick={() => void copyTaskContext()}>
-                  {contextCopy.startsWith('Task context copied') ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+                <button type="button" className="task-context-copy" aria-label="Copy task context" title={contextCopyMessage || 'Copy task context (press twice for tool calls and args)'} onClick={() => void copyTaskContext()}>
+                  {contextCopy === 'basic' || contextCopy === 'detailed' ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
                 </button>
-                <span className="sr-only" role="status">{contextCopy}</span>
+                {contextCopyHint && <span className="task-context-copy-hint" aria-hidden="true">{contextCopyHint}</span>}
+                <span className="sr-only" role="status">{contextCopyMessage}</span>
               </footer>}
             />
             {blockerNotice && (

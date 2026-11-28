@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { BrowserDriver, BrowserLaunchOptions, BrowserObservationPayload, BrowserPageFrame, BrowserTab } from './engine.js';
+import type { BrowserDriver, BrowserLaunchOptions, BrowserObservationPayload, BrowserPageFrame, BrowserPointer, BrowserTab } from './engine.js';
 
 export const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==',
@@ -29,6 +29,8 @@ export class MockBrowserDriver implements BrowserDriver {
   alive = true;
   crashed = false;
   private listeners: (() => void)[] = [];
+  private pointerSeq = 0;
+  private ownerControl = false;
   actions: Record<string, unknown>[] = [];
 
   constructor(public options: BrowserLaunchOptions) {
@@ -86,14 +88,44 @@ export class MockBrowserDriver implements BrowserDriver {
     return this.snapshot(options?.includeImage ?? true);
   }
 
+  private setPointer(x: number, y: number, action: BrowserPointer['action']) {
+    if (this.ownerControl) return;
+    const pointer: BrowserPointer = {
+      x: Math.max(0, Math.min(1000, Math.round(x))),
+      y: Math.max(0, Math.min(1000, Math.round(y))),
+      action,
+      seq: ++this.pointerSeq,
+      at: Date.now(),
+    };
+    this.tabs = this.tabs.map(t => (t.active ? { ...t, pointer } : t));
+  }
+
   async act(params: Record<string, unknown>): Promise<BrowserObservationPayload> {
     this.actions.push(params);
+    const refPoint = params.ref === '1' ? { x: 200, y: 200 } : params.ref === '2' ? { x: 400, y: 200 } : undefined;
+    const explicit = typeof params.x === 'number' && typeof params.y === 'number' && params.x >= 0 && params.x <= 1000 && params.y >= 0 && params.y <= 1000
+      ? { x: params.x, y: params.y } : undefined;
+    const coords = refPoint ?? explicit;
     switch (params.action) {
       case 'click':
+        if (coords) this.setPointer(coords.x, coords.y, 'click');
         this.text = 'Clicked';
+        break;
+      case 'hover':
+      case 'move':
+        if (coords) this.setPointer(coords.x, coords.y, params.action);
+        break;
+      case 'scroll': {
+        const prev = this.tabs.find(t => t.active)?.pointer;
+        this.setPointer(coords?.x ?? prev?.x ?? 500, coords?.y ?? prev?.y ?? 500, 'scroll');
+        break;
+      }
+      case 'drag':
+        this.setPointer(Number(params.toX) || 0, Number(params.toY) || 0, 'drag');
         break;
       case 'type':
       case 'fill':
+        if (coords) this.setPointer(coords.x, coords.y, 'type');
         this.typed = params.clear ? String(params.text ?? '') : this.typed + String(params.text ?? '');
         break;
       case 'navigate':
@@ -103,6 +135,7 @@ export class MockBrowserDriver implements BrowserDriver {
         this.tabs = this.tabs.map(t => t.active
           ? { ...t, url: this.url, title: this.title, canGoBack: true, document: t.document + 1 }
           : t);
+        if (!this.tabs.find(t => t.active)?.pointer) this.setPointer(520, 340, 'hover');
         break;
       case 'back':
         if (this.history.length > 1) {
@@ -142,7 +175,7 @@ export class MockBrowserDriver implements BrowserDriver {
     return this.snapshot(Boolean(params.includeImage ?? true));
   }
 
-  async setOwnerControl(_enabled: boolean): Promise<void> {}
+  async setOwnerControl(enabled: boolean): Promise<void> { this.ownerControl = enabled; }
 
   async interact(params: Record<string, unknown>): Promise<void> {
     await this.act({ ...params, includeImage: false });

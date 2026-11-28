@@ -1,3 +1,11 @@
+export interface BrowserPointer {
+  x: number;
+  y: number;
+  action: 'click' | 'hover' | 'move' | 'type' | 'scroll' | 'drag';
+  seq: number;
+  at: number;
+}
+
 export interface BrowserTabState {
   tabId: string;
   title: string;
@@ -10,6 +18,7 @@ export interface BrowserTabState {
   document: number;
   viewport: number;
   dialog?: { id: string; kind: string; message: string };
+  pointer?: BrowserPointer;
 }
 
 export interface BrowserLease {

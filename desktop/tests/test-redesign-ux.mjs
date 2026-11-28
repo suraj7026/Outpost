@@ -175,8 +175,11 @@ try {
   check(await page.locator('.task-workspace-heading').getByRole('button', { name: 'Copy task context' }).count() === 0, 'The workspace header has no copy button');
   await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.__copiedTaskContext = value; } } }));
   await copy.click();
-  await page.waitForFunction(() => window.__copiedTaskContext?.startsWith('# Prior Outpost task\n') && window.__copiedTaskContext.includes('## Goal\nshow me the best way'));
-  check((await copy.getAttribute('title'))?.startsWith('Task context copied'), 'Copy still writes the full task handoff and confirms success');
+  await page.waitForFunction(() => window.__copiedTaskContext?.startsWith('# Prior Outpost task\n') && window.__copiedTaskContext.includes('## Goal\nshow me the best way') && !window.__copiedTaskContext.includes('## Tool calls'));
+  check((await copy.getAttribute('title'))?.startsWith('Task context copied'), 'Single click writes the standard task handoff without tool calls');
+  await copy.click();
+  await page.waitForFunction(() => window.__copiedTaskContext?.includes('## Tool calls\n') && window.__copiedTaskContext.includes('`'));
+  check((await copy.getAttribute('title')) === 'Task context copied with tool calls and args.', 'Second click copies task handoff including tool calls and args');
 
   const cardBorder = await page.locator('.task-status-card').first().evaluate(node => {
     const s = getComputedStyle(node);

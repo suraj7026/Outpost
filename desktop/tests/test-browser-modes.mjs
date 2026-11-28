@@ -54,8 +54,8 @@ try {
         row('browser', 'browser-task', { taskId: 'browser-task', state: 'idle', mode: 'direct', engine: 'chromium-headless' }),
       ];
       const tabs = [
-        { tabId: 'alpha', url: 'https://example.com/', title: 'Example Domain', active: true },
-        { tabId: 'beta', url: 'https://example.org/', title: 'Second tab', active: false },
+        { tabId: 'alpha', url: 'https://example.com/', title: 'Example Domain', active: true, pointer: { x: 540, y: 420, action: 'click', seq: 1, at: Date.now() } },
+        { tabId: 'beta', url: 'https://example.org/', title: 'Second tab', active: false, pointer: { x: 300, y: 260, action: 'hover', seq: 2, at: Date.now() } },
       ].map(tab => ({ ...tab, canGoBack: false, canGoForward: false, crashed: false, loading: false, document: 1, viewport: 0 }));
       let control = null;
       window.__browserRequests = [];
@@ -109,11 +109,16 @@ try {
     assert.equal(await viewer.locator(':scope > :first-child').getAttribute('class'), 'browser-tab-strip');
     const stage = viewer.locator('.browser-page-stage');
     assert.ok((await stage.boundingBox()).height > 500);
+    const agentCursor = stage.locator('.browser-agent-cursor');
+    await agentCursor.waitFor({ state: 'visible' });
+    const cursorTransform = await agentCursor.evaluate(el => getComputedStyle(el).transform);
+    assert.ok(cursorTransform && cursorTransform !== 'none', 'Agent cursor is positioned with a compositor transform');
 
     await viewer.getByRole('tab', { name: 'Second tab' }).click();
     await viewer.getByRole('img', { name: 'Webpage preview: Second tab' }).waitFor();
     await viewer.getByRole('button', { name: 'Take control', exact: true }).click();
     await viewer.getByRole('button', { name: 'Return to agent', exact: true }).waitFor();
+    assert.equal(await agentCursor.count(), 0, 'Agent cursor hides while human owns browser control');
     await stage.locator('textarea').waitFor();
     const bounds = await stage.boundingBox();
     assert.ok(bounds);

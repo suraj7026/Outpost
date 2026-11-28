@@ -1,4 +1,4 @@
-import { text, type ServerRecord } from './types';
+import { object, text, type ServerRecord } from './types';
 import { writtenWorkspacePath } from './workspace/workspace-files';
 
 function excerpt(value: string, limit: number) {
@@ -6,7 +6,19 @@ function excerpt(value: string, limit: number) {
   return trimmed.length > limit ? `${trimmed.slice(0, limit - 1)}…` : trimmed;
 }
 
-export function taskHandoff(task: ServerRecord, records: ServerRecord[]) {
+function formatToolCall(record: ServerRecord) {
+  const name = excerpt(text(record, 'tool') || text(record, 'name') || 'tool', 100);
+  const state = (record.data.interrupted ? 'interrupted' : text(record, 'state') || 'unknown').replaceAll('_', ' ');
+  const args = object(record.data.arguments);
+  const serialized = Object.keys(args).length ? excerpt(JSON.stringify(args), 800) : '';
+  return serialized ? `- \`${name}\` (${state}): \`${serialized}\`` : `- \`${name}\` (${state})`;
+}
+
+export function taskHandoff(
+  task: ServerRecord,
+  records: ServerRecord[],
+  options: { includeToolCalls?: boolean } = {},
+) {
   const goal = text(task, 'goal');
   const scoped = records.filter(record => !record.deleted && text(record, 'taskId') === task.id);
   const messages = scoped
@@ -27,6 +39,12 @@ export function taskHandoff(task: ServerRecord, records: ServerRecord[]) {
     .slice(-12).map(tool => excerpt(tool, 100));
   const files = [...new Set(scoped.map(writtenWorkspacePath).filter(path => path !== undefined))]
     .slice(-8).map(path => excerpt(path, 180));
+  const toolCalls = options.includeToolCalls
+    ? [...actions]
+      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+      .slice(-40)
+      .map(formatToolCall)
+    : [];
 
   return [
     '# Prior Outpost task',
@@ -34,6 +52,7 @@ export function taskHandoff(task: ServerRecord, records: ServerRecord[]) {
     `## Goal\n${excerpt(goal, 2400)}`,
     `## Last recorded state\n${text(task, 'state').replaceAll('_', ' ')}`,
     completed.length ? `## Tools recorded as successful\n${completed.join(', ')}` : '',
+    toolCalls.length ? `## Tool calls\n${toolCalls.join('\n')}` : '',
     files.length ? `## Files written in the previous workspace\n${files.join('\n')}` : '',
     outstanding.length ? `${outstanding.length} action(s) had a pending or uncertain outcome.` : '',
     messages.length ? `## Recent conversation\n\n${messages.join('\n\n')}` : '',

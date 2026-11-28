@@ -153,6 +153,21 @@ test('supervised Chromium streams the same tab across viewer detach and changes 
     assert.notEqual(second.tabId, first.tabId);
     await driver.interact({ action: 'close_tab', tabId: first.tabId });
     assert.equal((await driver.status()).tabs[0]?.tabId, second.tabId);
+    await driver.interact({ action: 'click', x: 640, y: 420 });
+    const afterClick = (await driver.status()).tabs[0]?.pointer;
+    assert.equal(afterClick?.x, 640);
+    assert.equal(afterClick?.y, 420);
+    assert.equal(afterClick?.action, 'click');
+    await driver.interact({ action: 'scroll', direction: 'down', amount: 2 });
+    const afterScroll = (await driver.status()).tabs[0]?.pointer;
+    assert.equal(afterScroll?.x, 640);
+    assert.equal(afterScroll?.y, 420);
+    assert.equal(afterScroll?.action, 'scroll');
+    assert.ok((afterScroll?.seq ?? 0) > (afterClick?.seq ?? 0));
+    await driver.setOwnerControl(true);
+    await driver.interact({ action: 'click', x: 100, y: 100 });
+    const afterHumanClick = (await driver.status()).tabs[0]?.pointer;
+    assert.equal(afterHumanClick?.seq, afterScroll?.seq);
     await driver.close();
   } finally {
     await worker.close();

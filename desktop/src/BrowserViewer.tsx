@@ -4,6 +4,7 @@ import {
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import type { EnvironmentApi } from './api';
 import { browserAddress, decodeBrowserFrame, type BrowserLease, type BrowserViewFrame, type BrowserViewState } from './browser-stream';
+import BrowserAgentCursor from './BrowserAgentCursor';
 import type { ServerRecord } from './types';
 import './browser-viewer.css';
 
@@ -51,6 +52,7 @@ export default function BrowserViewer({
   const [pending, setPending] = useState<string>();
   const [visible, setVisible] = useState(() => !document.hidden);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const address = useRef<HTMLInputElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const dialogInput = useRef<HTMLInputElement>(null);
@@ -217,6 +219,22 @@ export default function BrowserViewer({
     }, 45_000);
     return () => clearInterval(keepAlive);
   }, [connected, active, mine, lease?.state, lease?.leaseId, epoch, controlRequest, refresh]);
+
+  useEffect(() => {
+    const element = stage.current;
+    if (!element) return;
+    const sync = (width: number, height: number) => {
+      setStageSize(prev => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+    const initial = element.getBoundingClientRect();
+    if (initial.width && initial.height) sync(initial.width, initial.height);
+    const observer = new ResizeObserver(entries => {
+      const rect = entries[0]?.contentRect;
+      if (rect && rect.width && rect.height) sync(rect.width, rect.height);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const element = stage.current;
@@ -435,6 +453,14 @@ export default function BrowserViewer({
       }}
       onContextMenu={event => { if (interactive) event.preventDefault(); }}>
       {shownFrame && !blocked && <img src={shownFrame.url} alt={tab?.title ? 'Webpage preview: ' + tab.title : 'Webpage preview'} draggable={false} />}
+      <BrowserAgentCursor
+        pointer={tab?.pointer}
+        frameWidth={shownFrame?.width ?? 0}
+        frameHeight={shownFrame?.height ?? 0}
+        stageWidth={stageSize.width}
+        stageHeight={stageSize.height}
+        visible={Boolean(shownFrame && !blocked && !owns && !tab?.crashed && active && visible)}
+      />
       {interactive && <textarea ref={pageInput} className="browser-page-input" aria-label="Remote webpage keyboard" autoComplete="off" spellCheck={false}
         onKeyDown={pageKey} onCompositionStart={() => { isComposing.current = true; }}
         onCompositionEnd={event => {

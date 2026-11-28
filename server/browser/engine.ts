@@ -28,6 +28,14 @@ export interface BrowserDialog {
   message: string;
 }
 
+export interface BrowserPointer {
+  x: number;
+  y: number;
+  action: 'click' | 'hover' | 'move' | 'type' | 'scroll' | 'drag';
+  seq: number;
+  at: number;
+}
+
 export interface BrowserTab {
   tab: number;
   tabId: string;
@@ -42,6 +50,7 @@ export interface BrowserTab {
   viewport: number;
   pageGeneration?: number;
   dialog?: BrowserDialog;
+  pointer?: BrowserPointer;
 }
 
 export interface BrowserStatusPayload {
@@ -258,6 +267,7 @@ type PageState = {
   title: string;
   titleRequest?: Promise<void>;
   dialog?: BrowserDialog & { handle: Dialog };
+  pointer?: BrowserPointer;
 };
 
 type Cast = {
@@ -334,12 +344,13 @@ function formatTree(tree: unknown, values: string[], width: number, height: numb
 export class PlaywrightBrowserDriver implements BrowserDriver {
   private readonly pages = new Map<Page, PageState>();
   private readonly casts = new Map<Page, Cast>();
-  private refs = new Set<string>();
+  private refs = new Map<string, { x: number; y: number }>();
   private observedPage: Page | undefined;
   private observedDocument = -1;
   private activePage: Page;
   private alive = true;
   private ownerControl = false;
+  private pointerSeq = 0;
   private closePromise: Promise<void> | undefined;
   private closeListeners: (() => void)[] = [];
 
@@ -485,6 +496,7 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
         ...(state.crashed || pending ? { canGoBack: false, canGoForward: false } : await this.history(page)),
         document: state.document, viewport: state.viewport, pageGeneration: state.pageGeneration,
         ...(pending ? { dialog: { id: pending.id, kind: pending.kind, message: pending.message } } : {}),
+        ...(state.pointer ? { pointer: state.pointer } : {}),
       };
     }));
   }
@@ -544,7 +556,7 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     if (state.document !== doc || page !== this.activePage) {
       throw new Fault('stale_observation', 'The page changed while it was being inspected. Observe again.');
     }
-    this.refs = new Set(snapshot.elements.map(el => el.ref));
+    this.refs = new Map(snapshot.elements.map(el => [el.ref, { x: el.xNorm, y: el.yNorm }]));
     return {
       ...observation, ...snapshot,
       title: removeValues(observation.title, values),
@@ -576,6 +588,39 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     }));
   }
 
+  private recordPointer(page: Page, x: number, y: number, action: BrowserPointer['action']): void {
+    if (this.ownerControl) return;
+    const state = this.pages.get(page);
+    if (!state) return;
+    const clamp = (value: number) => Math.max(0, Math.min(1000, Math.round(value)));
+    state.pointer = { x: clamp(x), y: clamp(y), action, seq: ++this.pointerSeq, at: Date.now() };
+  }
+
+  private async resolvePointer(
+    params: Record<string, unknown>,
+    page: Page,
+    ref: Locator | undefined,
+    width: number,
+    height: number,
+  ): Promise<{ x: number; y: number } | undefined> {
+    if (ref && typeof params.ref === 'string') {
+      const box = await ref.boundingBox({ timeout: 500 }).catch(() => null);
+      if (box && width > 0 && height > 0) {
+        return {
+          x: Math.max(0, Math.min(1000, Math.round((box.x + box.width / 2) / width * 1000))),
+          y: Math.max(0, Math.min(1000, Math.round((box.y + box.height / 2) / height * 1000))),
+        };
+      }
+      return this.refs.get(params.ref);
+    }
+    if (typeof params.x === 'number' && typeof params.y === 'number' &&
+        Number.isFinite(params.x) && Number.isFinite(params.y) &&
+        params.x >= 0 && params.x <= 1000 && params.y >= 0 && params.y <= 1000) {
+      return { x: Math.round(params.x), y: Math.round(params.y) };
+    }
+    return undefined;
+  }
+
   async interact(params: Record<string, unknown>): Promise<void> {
     const page = await this.pageById(params.action === 'switch_tab' ? undefined : params.tabId);
     const ref = this.target(params, page);
@@ -600,6 +645,8 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
       if (params.accept) await dialog.handle.accept(typeof params.text === 'string' ? params.text : undefined);
       else await dialog.handle.dismiss();
     } else if (action === 'click') {
+      const coords = await this.resolvePointer(params, page, ref, width, height);
+      if (coords) this.recordPointer(page, coords.x, coords.y, 'click');
       const options = { button, clickCount: params.double ? 2 : 1, timeout: 2_500 } as const;
       if (ref) await ref.click(options);
       else {
@@ -611,9 +658,15 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
         } else await page.mouse.click(x, y, options);
       }
     } else if (action === 'hover' || action === 'move') {
+      const coords = await this.resolvePointer(params, page, ref, width, height);
+      if (coords) this.recordPointer(page, coords.x, coords.y, action);
       if (ref) await ref.hover({ timeout: 2_500 });
       else { const { x, y } = point(params.x, params.y); await page.mouse.move(x, y); }
     } else if (action === 'type' || action === 'fill') {
+      const coords = await this.resolvePointer(params, page, ref, width, height);
+      const existing = this.pages.get(page)?.pointer;
+      if (coords) this.recordPointer(page, coords.x, coords.y, 'type');
+      else if (existing) this.recordPointer(page, existing.x, existing.y, 'type');
       const text = String(params.text ?? '');
       if (ref && (action === 'fill' || params.clear)) {
         await ref.fill(text, { timeout: 2_500 });
@@ -630,6 +683,9 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     } else if (action === 'press') {
       await page.keyboard.press(mapPlaywrightKey(String(params.key ?? '')));
     } else if (action === 'scroll') {
+      const coords = await this.resolvePointer(params, page, ref, width, height);
+      const existing = this.pages.get(page)?.pointer;
+      this.recordPointer(page, coords?.x ?? existing?.x ?? 500, coords?.y ?? existing?.y ?? 500, 'scroll');
       if (ref) await ref.hover({ timeout: 2_500 });
       else if (typeof params.x === 'number' && typeof params.y === 'number') {
         const at = point(params.x, params.y);
@@ -643,10 +699,13 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
       );
     } else if (action === 'drag') {
       const start = point(params.fromX, params.fromY), end = point(params.toX, params.toY);
+      this.recordPointer(page, Number(params.fromX) || 0, Number(params.fromY) || 0, 'drag');
       await page.mouse.move(start.x, start.y);
       await page.mouse.down();
-      try { await page.mouse.move(end.x, end.y, { steps: 6 }); }
-      finally { await page.mouse.up(); }
+      try {
+        await page.mouse.move(end.x, end.y, { steps: 6 });
+        this.recordPointer(page, Number(params.toX) || 0, Number(params.toY) || 0, 'drag');
+      } finally { await page.mouse.up(); }
     } else if (action === 'wait') {
       await delay(Math.max(0.5, Math.min(10, Number(params.seconds) || 2)) * 1000);
     } else if (action === 'navigate' || action === 'new_tab') {
@@ -654,6 +713,7 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
       const target = action === 'new_tab' ? await this.newPage() : page;
       if (action === 'new_tab') this.activePage = target;
       if (url) await this.navigate(target, () => target.goto(url, { waitUntil: 'domcontentloaded', timeout: 15_000 }));
+      if (!this.pages.get(target)?.pointer) this.recordPointer(target, 520, 340, 'hover');
     } else if (action === 'switch_tab') {
       const next = typeof params.tabId === 'string'
         ? await this.pageById(params.tabId)

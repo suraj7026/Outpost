@@ -261,3 +261,161 @@
 .browser-page-dialog p { margin: 0 0 12px; overflow-wrap: anywhere; }
 .browser-page-dialog input { width: 100%; margin-block-end: 10px; }
 .browser-page-dialog div { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* Animated agent cursor overlay */
+.browser-agent-cursor {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+  will-change: transform;
+  --cursor-spring: linear(
+    0, 0.012 1%, 0.047 2.2%, 0.194 4.8%, 0.728 11.4%, 0.961 15.8%,
+    1.031 19.6%, 1.041 22.8%, 1.015 31.2%, 0.996 42.5%, 1.001 58%, 1
+  );
+  opacity: 1;
+  transition: opacity 220ms ease-out;
+}
+
+@starting-style {
+  .browser-agent-cursor {
+    opacity: 0;
+  }
+}
+
+.browser-agent-cursor-glyph {
+  position: relative;
+  /* Align SVG pointer tip (4.5, 3.2) directly over the (0, 0) coordinate hotspot */
+  margin-inline-start: -4.5px;
+  margin-block-start: -3.2px;
+  transform-origin: 4.5px 3.2px;
+  will-change: transform;
+}
+
+.browser-agent-cursor-svg {
+  display: block;
+  filter:
+    drop-shadow(0 3px 7px rgba(0, 0, 0, 0.34))
+    drop-shadow(0 1px 2px rgba(0, 0, 0, 0.24));
+  transform-origin: 4.5px 3.2px;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-timing-function: var(--cursor-spring);
+}
+
+.browser-agent-cursor[data-pulse="click"] .browser-agent-cursor-svg,
+.browser-agent-cursor[data-pulse="drag"] .browser-agent-cursor-svg {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: browser-cursor-press 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+.browser-agent-cursor-ripple,
+.browser-agent-cursor-scroll-ring {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: 999px;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(0.25);
+  opacity: 0;
+}
+
+.browser-agent-cursor-ripple {
+  border: 2px solid rgba(56, 189, 248, 0.9);
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.28) 0%, rgba(56, 189, 248, 0) 70%);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+  @media (prefers-reduced-motion: no-preference) {
+    animation: browser-cursor-ripple 480ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+}
+
+.browser-agent-cursor-scroll-ring {
+  inline-size: 20px;
+  block-size: 20px;
+  border: 1.5px solid rgba(167, 139, 250, 0.85);
+  background: rgba(167, 139, 250, 0.16);
+  @media (prefers-reduced-motion: no-preference) {
+    animation: browser-cursor-scroll-pulse 420ms ease-out forwards;
+  }
+}
+
+.browser-agent-cursor-badge {
+  position: absolute;
+  inset-block-start: 17px;
+  inset-inline-start: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(18, 21, 28, 0.84);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #f3f5f9;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  opacity: 0.78;
+  transition: opacity 220ms ease-out, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.browser-agent-cursor[data-active="true"] .browser-agent-cursor-badge {
+  opacity: 0.96;
+  @media (prefers-reduced-motion: no-preference) {
+    transform: scale(1.03);
+  }
+}
+
+.browser-agent-cursor[data-edge-x="end"] .browser-agent-cursor-badge {
+  inset-inline-start: auto;
+  inset-inline-end: 10px;
+}
+
+.browser-agent-cursor[data-edge-y="end"] .browser-agent-cursor-badge {
+  inset-block-start: auto;
+  inset-block-end: 10px;
+}
+
+.browser-agent-cursor-dot {
+  inline-size: 5px;
+  block-size: 5px;
+  border-radius: 999px;
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.8);
+}
+
+@keyframes browser-cursor-press {
+  0% { transform: scale(1); }
+  30% { transform: scale(0.84); }
+  100% { transform: scale(1); }
+}
+
+@keyframes browser-cursor-ripple {
+  0% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) scale(0.22);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.65);
+  }
+}
+
+@keyframes browser-cursor-scroll-pulse {
+  0% {
+    opacity: 0.85;
+    transform: translate(-50%, -50%) scale(0.5);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.4);
+  }
+}
