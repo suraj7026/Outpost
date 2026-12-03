@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { TaskInstruction } from '../tasks/tasks.js';
 
 /**
  * Strict allowlist of safe navigation/editing keys permitted for browser actions and human input.
@@ -54,18 +55,19 @@ export const HumanInput = z.discriminatedUnion('action', [
 
 const base = { requestId: z.uuid(), epoch: z.uuid(), taskId: z.uuid() };
 const serverBase = { requestId: z.uuid(), epoch: z.uuid() };
-const ViewportWidth = z.number().int().min(480).max(1920);
-const ViewportHeight = z.number().int().min(400).max(1200);
+const ViewportWidth = z.number().int().min(480).max(2560);
+const ViewportHeight = z.number().int().min(400).max(1600);
+const ViewportLayout = z.enum(['vertical', 'fullscreen']);
 
 export const BrowserControlRequest = z.discriminatedUnion('type', [
-  z.strictObject({ ...base, type: z.literal('open'), url: z.url().max(4096).optional(), width: ViewportWidth.optional(), height: ViewportHeight.optional() }),
+  z.strictObject({ ...base, type: z.literal('open'), url: z.url().max(4096).optional(), width: ViewportWidth.optional(), height: ViewportHeight.optional(), layout: ViewportLayout.optional() }),
   z.strictObject({ ...base, type: z.literal('close') }),
   z.strictObject({ ...base, type: z.literal('close_others') }),
   z.strictObject({ ...serverBase, type: z.literal('close_all') }),
   z.strictObject({ ...base, type: z.literal('take'), tabId: z.uuid().optional() }),
   z.strictObject({ ...base, type: z.literal('renew'), leaseId: z.uuid() }),
-  z.strictObject({ ...base, type: z.literal('release'), leaseId: z.uuid(), resume: z.boolean().optional(), note: z.string().trim().max(2000).optional() }),
-  z.strictObject({ ...base, type: z.literal('resize'), sessionId: z.uuid(), leaseId: z.uuid(), width: ViewportWidth, height: ViewportHeight }),
+  z.strictObject({ ...base, type: z.literal('release'), leaseId: z.uuid(), resume: z.boolean().optional(), note: z.string().trim().max(2000).optional(), instruction: TaskInstruction.optional() }),
+  z.strictObject({ ...base, type: z.literal('resize'), sessionId: z.uuid(), leaseId: z.uuid().optional(), width: ViewportWidth, height: ViewportHeight, layout: ViewportLayout.optional() }),
   z.strictObject({ ...base, type: z.literal('reload'), resume: z.boolean().optional() }),
   z.strictObject({ ...base, type: z.literal('stream_ticket'), sessionId: z.uuid(), tabId: z.uuid().optional() }),
   z.strictObject({ ...base, type: z.literal('input'), leaseId: z.uuid(), sessionId: z.uuid(), tabId: z.uuid(), frameId: z.uuid().optional(), input: HumanInput }),

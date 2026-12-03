@@ -114,6 +114,56 @@ test('owner can open remote Chrome on demand, obtain a single-use browser stream
     await until(() => control.status(task.id)?.state === 'released');
     assert.equal(control.canInput(task.id, devices[0]!.deviceId), false);
 
+    // Viewing device can still resize the browser to span its visible pane without holding takeover control
+    const watchResize = await request({ type: 'resize', sessionId, layout: 'vertical', width: 940, height: 914 });
+    assert.equal(watchResize.status, 200);
+    const watchResized = await watchResize.json() as { width: number; height: number };
+    assert.equal(watchResized.width, 940);
+    assert.equal(watchResized.height, 914);
+
+    // Subsequent Pi browser.open with show:true reuses the remembered client viewport instead of a fixed aspect ratio
+    await sessions.stop(task.id);
+    const reopened = await sessions.open(task.id, 'https://example.com/remembered', signal(), { show: true });
+    assert.equal(reopened.width, 940);
+    assert.equal(reopened.height, 914);
+    const reopenedSessionId = sessions.sessionId(task.id)!;
+
+    // Stream a frame while watching Pi, then click Take control and act immediately on that visible frame
+    const watchTicketRes = await request({ type: 'stream_ticket', sessionId: reopenedSessionId });
+    assert.equal(watchTicketRes.status, 200);
+    const { ticket: watchTicket } = await watchTicketRes.json() as { ticket: string };
+    const watchWs = new WebSocket(`ws://127.0.0.1:${address.port}/v2/browser/stream?ticket=${watchTicket}`);
+    try {
+      const watchedFrame = await new Promise<{ frameId: string; tabId: string; sessionId: string }>((resolve, reject) => {
+        watchWs.once('error', reject);
+        watchWs.on('message', (message, binary) => {
+          if (!binary || !Buffer.isBuffer(message)) return;
+          const headerSize = message.readUInt32BE(0);
+          resolve(JSON.parse(message.subarray(4, 4 + headerSize).toString('utf8')));
+        });
+      });
+      // Take control while watching; existing visible frame must remain valid for immediate mouse move / click
+      const retaken = await request({ type: 'take' });
+      assert.equal(retaken.status, 200);
+      const retakenLease = await retaken.json() as { leaseId: string };
+      const immediateClick = await request({
+        type: 'input',
+        leaseId: retakenLease.leaseId,
+        sessionId: reopenedSessionId,
+        tabId: watchedFrame.tabId,
+        frameId: watchedFrame.frameId,
+        input: { action: 'click', x: 500, y: 500 },
+      });
+      assert.equal(immediateClick.status, 200);
+
+      // While device 0 holds control, device 1 cannot resize it
+      assert.notEqual((await request({ type: 'resize', sessionId: reopenedSessionId, width: 900, height: 900 }, 1)).status, 200);
+      assert.equal((await request({ type: 'release', leaseId: retakenLease.leaseId })).status, 200);
+      await until(() => control.status(task.id)?.state === 'released');
+    } finally {
+      watchWs.terminate();
+    }
+
     // Owner can also close the browser directly
     assert.equal((await request({ type: 'close' })).status, 200);
     assert.equal(sessions.isOpen(task.id), false);
@@ -212,7 +262,33 @@ test('hand back & continue atomically resumes paused task with handoff prompt, r
     assert.ok(statusFrame.serverNow > 0);
     assert.equal(statusFrame.frame, undefined);
 
-    // Hand back & continue atomically releases lease and wakes Pi with a browser handoff prompt (NOT original goal!)
+    const ownerRequest = (payload: Record<string, unknown>) => control.request(deviceId, {
+      taskId: task.id, requestId: id(), epoch: control.epoch, leaseId: opened.leaseId, ...payload,
+    });
+    const tabId = (await coordinator.browsers!.viewStatus(task.id)).tabs.find(tab => tab.active)!.tabId;
+    const navigate = (url: string) => ownerRequest({
+      type: 'input', sessionId: opened.sessionId, tabId, input: { action: 'navigate', url },
+    });
+    await navigate('https://www.google.com/sorry/index?continue=https%3A%2F%2Fwww.google.com%2Fsearch');
+    const instruction = { text: 'Continue using the open Maps tab', modelRef: { providerId: 'outpost-ollama', modelId: 'fixture' } };
+    for (const resume of [true, false]) {
+      const blocked = await ownerRequest({ type: 'release', resume });
+      assert.ok('blocked' in blocked && 'resumed' in blocked);
+      assert.match(String(blocked.blocked), /still asking for human verification/);
+      assert.equal(blocked.resumed, false);
+    }
+    assert.equal(control.canInput(task.id, deviceId), true);
+    const blockedSend = await ownerRequest({ type: 'release', resume: true, instruction });
+    assert.ok('blocked' in blockedSend);
+    assert.equal(db.need('task', task.id).data.state, 'paused');
+    assert.equal(startedPrompts.length, 0);
+    assert.equal(db.list('message').filter(row => row.data.author === 'owner').length, 1);
+    await navigate('https://www.google.com/maps');
+    const cleared = await coordinator.browsers!.viewStatus(task.id);
+    assert.equal(cleared.sessionId, opened.sessionId);
+    assert.equal(cleared.tabs.find(tab => tab.active)?.tabId, tabId);
+
+    // Sending an instruction hands back the tab and schedules one new run in the same browser.
     const released = await control.request(deviceId, {
       type: 'release',
       taskId: task.id,
@@ -220,14 +296,20 @@ test('hand back & continue atomically resumes paused task with handoff prompt, r
       epoch: control.epoch,
       leaseId: opened.leaseId,
       resume: true,
+      instruction,
     });
     assert.ok('state' in released && 'resumed' in released);
     assert.equal(released.state, 'released');
     assert.equal(released.resumed, true);
     await until(() => startedPrompts.length >= 1);
-    assert.match(startedPrompts[0]!, /returned browser control/i);
+    assert.match(startedPrompts[0]!, /Continue using the open Maps tab/);
     assert.match(startedPrompts[0]!, /browser\.observe/i);
     assert.notEqual(startedPrompts[0], 'Find route on Google Maps');
+    assert.equal(coordinator.browsers!.sessionId(task.id), opened.sessionId);
+    assert.equal(db.list('message').filter(row => row.data.author === 'owner' && row.data.text === instruction.text).length, 1);
+    assert.equal(db.list('queue_item').length, 0);
+    assert.equal(db.db.prepare("SELECT count(*) AS n FROM outbox WHERE topic IN ('task.steer', 'queue.steer')").get()?.n, 0);
+    await assert.rejects(ownerRequest({ type: 'release', resume: true, instruction }), /invalid_browser_lease/);
 
     // Wait for the fake worker run to finish cleanly, then pause task -> browser stays open!
     await until(() => db.need('task', task.id).data.state === 'verifying');

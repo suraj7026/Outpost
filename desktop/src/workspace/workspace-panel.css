@@ -48,7 +48,7 @@
   display: none;
 }
 .task-unified.workspace-enabled .workspace-panel.workspace-panel-full .workspace-files {
-  top: calc(48px + var(--shell-inset, 12px));
+  top: calc(48px + max(6px, var(--shell-inset, 0px)));
 }
 .workspace-files-count {
   padding: 1px 6px;

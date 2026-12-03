@@ -266,15 +266,62 @@ fn legacy_endpoint(directory: &std::path::Path) -> Result<String, String> {
     }
 }
 
+fn loopback_no_proxy() -> Option<reqwest::NoProxy> {
+    let existing = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    let combined = if existing.trim().is_empty() {
+        "localhost,127.0.0.1,::1,[::1]".to_string()
+    } else {
+        format!("localhost,127.0.0.1,::1,[::1],{existing}")
+    };
+    reqwest::NoProxy::from_string(&combined)
+}
+
+pub(crate) fn build_http_client(
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    let bypass = loopback_no_proxy();
+    for (env_keys, is_https) in [
+        (&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"][..], true),
+        (&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"][..], false),
+    ] {
+        if let Some(proxy_url) = env_keys
+            .iter()
+            .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
+        {
+            let proxy = if is_https {
+                reqwest::Proxy::https(&proxy_url)
+            } else {
+                reqwest::Proxy::http(&proxy_url)
+            };
+            if let Ok(proxy) = proxy {
+                builder = builder.proxy(proxy.no_proxy(bypass.clone()));
+            }
+        }
+    }
+    if let Some(d) = timeout {
+        builder = builder.timeout(d);
+    }
+    if let Some(d) = connect_timeout {
+        builder = builder.connect_timeout(d);
+    }
+    if let Some(d) = read_timeout {
+        builder = builder.read_timeout(d);
+    }
+    builder.build()
+}
+
 fn build_stream_http(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    build_http_client(None, Some(connect_timeout), Some(read_timeout))
 }
 
 impl State {
@@ -289,10 +336,7 @@ impl State {
                 identity: None,
                 pending: None,
             }),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            http: build_http_client(Some(Duration::from_secs(20)), None, None)?,
             stream_http: build_stream_http(Duration::from_secs(15), Duration::from_secs(90))?,
             directory,
             environment_id: None,
@@ -2268,6 +2312,41 @@ mod tests {
 
             server.join().unwrap();
             fs::remove_dir_all(&state.directory).unwrap();
+        });
+    }
+
+    #[test]
+    fn loopback_http_client_bypasses_ambient_http_proxy() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        tauri::async_runtime::block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .unwrap();
+            });
+            // Even when HTTP_PROXY points to a dead port, loopback SSH tunnels must bypass it.
+            let prev = std::env::var_os("HTTP_PROXY");
+            std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
+            let client = build_http_client(Some(Duration::from_secs(5)), None, None).unwrap();
+            match prev {
+                Some(v) => std::env::set_var("HTTP_PROXY", v),
+                None => std::env::remove_var("HTTP_PROXY"),
+            }
+            let response = client
+                .get(format!("http://127.0.0.1:{port}/v2/environment"))
+                .send()
+                .await
+                .expect("loopback request must bypass HTTP_PROXY");
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.text().await.unwrap(), "ok");
+            server.join().unwrap();
         });
     }
 }

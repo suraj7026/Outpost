@@ -2,7 +2,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -635,6 +635,123 @@ test('WorkerRuns.abort force-detaches a frozen LLM session with no native subage
     releaseFrozen();
     await runs.close();
     await close(upstream);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Coordinator queue.steer succeeds promptly in full_control even when an unrelated task left an orphaned journal receipt', { timeout: 20000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-worker-orphan-steer-'));
+  const db = new Ledger(join(root, 'ledger.sqlite'));
+  const profile = new PiProfile(join(root, 'agent'));
+  writeFileSync(join(profile.directory, 'auth.json'), JSON.stringify({ alpha: { type: 'api_key', key: 'orphan-steer-key' } }), { mode: 0o600 });
+
+  let reqCount = 0;
+  let firstStarted!: () => void;
+  const firstStream = new Promise<void>(resolve => { firstStarted = resolve; });
+  let secondPrompt = '';
+  const upstream = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    reqCount++;
+    if (reqCount === 1) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(`data: ${JSON.stringify({ id: 's1', object: 'chat.completion.chunk', created: 1, model: 'model-a', choices: [{ index: 0, delta: { role: 'assistant', content: 'Checking erail...' }, finish_reason: null }] })}\n\n`);
+      firstStarted();
+      const iv = setInterval(() => {
+        if (response.writableEnded || response.destroyed) { clearInterval(iv); return; }
+        response.write(`data: ${JSON.stringify({ id: 's1', object: 'chat.completion.chunk', created: 1, model: 'model-a', choices: [{ index: 0, delta: { content: '.' }, finish_reason: null }] })}\n\n`);
+      }, 150);
+      response.on('close', () => clearInterval(iv));
+      return;
+    }
+    secondPrompt = bodyText;
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write(`data: ${JSON.stringify({ id: 's2', object: 'chat.completion.chunk', created: 1, model: 'model-a', choices: [{ index: 0, delta: { role: 'assistant', content: 'Switched to rail yatri.' }, finish_reason: null }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ id: 's2', object: 'chat.completion.chunk', created: 1, model: 'model-a', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
+    response.end('data: [DONE]\n\n');
+  });
+
+  const upstreamUrl = await listen(upstream);
+  const sessionsRoot = join(root, 'sessions');
+  mkdirSync(sessionsRoot, { recursive: true, mode: 0o700 });
+  const realSessionsRoot = realpathSync(sessionsRoot);
+  // Simulate a prior server restart that left an orphaned native-work receipt for an unrelated task.
+  const orphanTaskId = randomUUID();
+  const orphanJournal = new SessionWorkJournal(realSessionsRoot);
+  orphanJournal.own({ sessionId: randomUUID(), sessionFile: join(realSessionsRoot, orphanTaskId, 'sessions', 'orphan.jsonl') });
+
+  const runs = new WorkerRuns(profile, join(root, 'workspaces'), sessionsRoot);
+  const management = new ProviderManagement(profile);
+  const token = 'worker-orphan-steer-token-with-sufficient-length';
+  const server = workerServer(management, runs, token);
+  const endpoint = await listen(server);
+  const worker = new WorkerClient(endpoint, token);
+  const coordinator = new Coordinator(db, root, { worker });
+  const deviceId = randomUUID();
+  const cmd = (type: string, aggregateId: string, expectedRevision: number, payload: Record<string, unknown> = {}) => coordinator.command({
+    protocolVersion: 1, commandId: randomUUID(), idempotencyKey: randomUUID(), deviceId, issuedAt: Date.now(),
+    type, aggregateId, expectedRevision, payload,
+  });
+
+  try {
+    assert.equal(runs.needsAttention, true, 'Global needsAttention must reflect the orphaned task receipt');
+    assert.equal(runs.status(orphanTaskId).needsAttention, true, 'Orphaned task itself must still report needsAttention');
+
+    await profile.configure({
+      providerId: 'alpha',
+      baseUrl: `${upstreamUrl}/v1`,
+      api: 'openai-completions',
+      allowInsecureHttp: true,
+      models: [{ id: 'model-a', name: 'Model A', contextWindow: 16384, maxTokens: 1024 }],
+    }, profile.generation());
+
+    const taskId = randomUUID();
+    assert.equal(runs.status(taskId).needsAttention, false, 'Unrelated new task must not inherit orphan needsAttention');
+
+    cmd('task.create', taskId, 0, {
+      goal: 'Check train availability',
+      profile: 'browser',
+      mode: 'full_control',
+      modelRef: { providerId: 'alpha', modelId: 'model-a' },
+    });
+    await coordinator.drain();
+    await firstStream;
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    const queued = cmd('task.queue.enqueue', taskId, 0, {
+      text: 'use rail yatri instead',
+      modelRef: { providerId: 'alpha', modelId: 'model-a' },
+    }) as { id: string; revision: number };
+    cmd('task.queue.steer', queued.id, queued.revision, {});
+
+    const steerStart = Date.now();
+    await coordinator.drain();
+    const steerElapsed = Date.now() - steerStart;
+    assert.ok(steerElapsed < 1000, `Steer abort should not stall on 1000ms RPC timeout (took ${steerElapsed}ms)`);
+    assert.equal(db.get('queue_item', queued.id), undefined, 'Steered queue item must dispatch instead of reverting');
+    assert.equal(db.need('task', taskId).data.state, 'running');
+
+    for (let i = 0; i < 120; i++) {
+      await coordinator.drain();
+      if (reqCount >= 2 && db.need('task', taskId).data.state === 'verifying') break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(reqCount, 2);
+    assert.match(secondPrompt, /use rail yatri instead/);
+    assert.equal(db.need('task', taskId).data.state, 'verifying');
+    // Global guard remains intact for auto mode.
+    assert.equal(runs.needsAttention, true);
+    assert.throws(
+      () => runs.start({ type: 'run.start', runId: randomUUID(), taskId: randomUUID(), mode: 'auto', model: { providerId: 'alpha', modelId: 'model-a' }, prompt: 'Auto blocked', systemPrompt: 'Fixture.' }),
+      /worker_native_work_needs_attention/,
+    );
+  } finally {
+    await coordinator.close();
+    management.close();
+    await close(server);
+    await close(upstream);
+    db.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

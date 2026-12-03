@@ -6,6 +6,8 @@ import { ModelRef } from '../pi-management/contracts.js';
 import { retireLegacyApprovals } from '../policy/migration.js';
 
 export const NewTask = z.strictObject({ goal: z.string().trim().min(1).max(20000), profile: z.enum(['code','browser','operations','research','cowork','chat']), mode: Mode.default('auto'), model: z.string().trim().min(1).max(200).optional(), modelRef: ModelRef.optional() }).refine(value => !(value.model && value.modelRef), 'Choose either a legacy model or a provider-qualified model');
+export const TaskInstruction = z.strictObject({ text: z.string().trim().min(1).max(20000), modelRef: ModelRef.optional() });
+export type TaskInstruction = z.infer<typeof TaskInstruction>;
 export interface Task { goal: string; profile: string; model?: string; provider?: string; state: z.infer<typeof RunState>; runId: string; instructionSequence: number; plan: { title: string; state: string }[]; evidence: string[]; blocker: string | null }
 const terminal = new Set(['cancelled','completed']);
 export class Tasks {
@@ -30,7 +32,7 @@ export class Tasks {
     this.db.put('message',id(),0,{ taskId,author: 'owner',text,sequence, ...(modelRef ? { modelRef } : {}) },'instruction.accepted');
     this.db.enqueue('task.steer',{ taskId,sequence,text, ...(modelRef ? { modelRef } : {}) }); return updated;
   }
-  control(taskId: string, expected: number, intent: 'pause' | 'cancel' | 'resume', selection?: ModelRef, options?: { force?: boolean }) {
+  control(taskId: string, expected: number, intent: 'pause' | 'cancel' | 'resume', selection?: ModelRef, options?: { force?: boolean; instruction?: string; resumePrompt?: string }) {
     return this.db.transaction(() => {
       const task = this.db.need<Task>('task',taskId);
       requireThat(!terminal.has(task.data.state),'terminal_task');
@@ -44,13 +46,19 @@ export class Tasks {
         ? (selection ? ModelRef.parse(selection) : task.data.provider && task.data.model ? { providerId: task.data.provider, modelId: task.data.model } : undefined)
         : undefined;
       const state = intent === 'pause' ? 'paused' : intent === 'cancel' ? 'cancelled' : 'queued';
+      const instruction = intent === 'resume' ? options?.instruction : undefined;
+      const instructionSequence = task.data.instructionSequence + (instruction === undefined ? 0 : 1);
       const updated = this.db.put('task',taskId,expected,{
         ...task.data,
         state,
+        instructionSequence,
         runId: intent === 'resume' ? id() : task.data.runId,
         blocker: null,
         ...(modelRef ? { provider: modelRef.providerId, model: modelRef.modelId } : {}),
       },`task.${intent}`);
+      if (instruction !== undefined) {
+        this.db.put('message',id(),0,{ taskId,author: 'owner',text: instruction,sequence: instructionSequence, ...(modelRef ? { modelRef } : {}) },'instruction.accepted');
+      }
       if (intent === 'cancel') {
         for (const item of this.db.list('queue_item')) {
           if (item.data.taskId === taskId) this.db.delete('queue_item', item.id, item.revision, 'queue_item.cancelled');
@@ -62,6 +70,8 @@ export class Tasks {
         runId: updated.data.runId,
         ...(modelRef ? { modelRef } : {}),
         ...(intent === 'resume' && options?.force ? { force: true } : {}),
+        ...(intent === 'resume' && options?.resumePrompt ? { resumePrompt: options.resumePrompt } : {}),
+        ...(instruction !== undefined ? { resumeInstruction: instruction } : {}),
       });
       return updated;
     });

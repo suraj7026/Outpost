@@ -13,8 +13,8 @@ type PreviewStyle = CSSProperties & {
   "--appearance-preview-filter": string;
 };
 
-const revealDuration = 520;
-const hideDuration = 240;
+const revealDuration = 360;
+const hideDuration = 220;
 
 export default function AppearancePreview({ frosted, opacity, collapsed, reducedTransparency }: AppearancePreviewProps) {
   const root = useRef<HTMLDivElement>(null);
@@ -44,9 +44,9 @@ export default function AppearancePreview({ frosted, opacity, collapsed, reduced
       animations.current = [];
     };
     const settle = () => {
-      panel.style.transform = collapsed ? "translateX(-100%)" : "translateX(0)";
-      panel.style.opacity = collapsed ? "0" : "1";
-      content.style.left = collapsed ? "8px" : "104px";
+      panel.style.width = collapsed ? "26px" : "96px";
+      panel.style.opacity = "1";
+      content.style.left = collapsed ? "26px" : "96px";
       cancel();
       preview.dataset.motion = "idle";
     };
@@ -60,33 +60,31 @@ export default function AppearancePreview({ frosted, opacity, collapsed, reduced
     if (!changed || reduced.matches || typeof panel.animate !== "function") {
       settle();
     } else {
-      const presentation = getComputedStyle(panel);
       const start = {
-        transform: presentation.transform === "none" ? "translateX(0)" : presentation.transform,
-        opacity: presentation.opacity,
+        width: getComputedStyle(panel).width,
         left: getComputedStyle(content).left,
       };
       const timing: KeyframeAnimationOptions = {
         duration: collapsed ? hideDuration : revealDuration,
-        easing: collapsed ? "cubic-bezier(.4,0,.8,.25)" : "linear",
+        easing: collapsed ? "cubic-bezier(.32, .72, 0, 1)" : "linear",
         fill: "both",
       };
       const motion = panel.animate(collapsed ? [
-        { transform: start.transform, opacity: start.opacity },
-        { transform: "translateX(-100%)", opacity: 0 },
+        { width: start.width },
+        { width: "26px" },
       ] : [
-        { transform: start.transform, opacity: start.opacity, offset: 0, easing: "cubic-bezier(.18,.8,.25,1)" },
-        { transform: "translateX(7px)", opacity: 1, offset: .67, easing: "ease-in-out" },
-        { transform: "translateX(-2px)", opacity: 1, offset: .86, easing: "ease-out" },
-        { transform: "translateX(0)", opacity: 1, offset: 1 },
+        { width: start.width, offset: 0, easing: "cubic-bezier(.18,.8,.25,1)" },
+        { width: "100px", offset: .72, easing: "ease-in-out" },
+        { width: "95px", offset: .88, easing: "ease-out" },
+        { width: "96px", offset: 1 },
       ], timing);
       const layout = content.animate(collapsed ? [
-        { left: start.left }, { left: "8px" },
+        { left: start.left }, { left: "26px" },
       ] : [
         { left: start.left, offset: 0, easing: "cubic-bezier(.18,.8,.25,1)" },
-        { left: "111px", offset: .67, easing: "ease-in-out" },
-        { left: "102px", offset: .86, easing: "ease-out" },
-        { left: "104px", offset: 1 },
+        { left: "100px", offset: .72, easing: "ease-in-out" },
+        { left: "95px", offset: .88, easing: "ease-out" },
+        { left: "96px", offset: 1 },
       ], timing);
       animations.current = [motion, layout];
       preview.dataset.motion = collapsed ? "collapsing" : "expanding";
@@ -99,13 +97,8 @@ export default function AppearancePreview({ frosted, opacity, collapsed, reduced
       current = false;
       reduced.removeEventListener("change", updateReducedMotion);
       if (animations.current.length) {
-        // Freeze presentation before canceling: the next effect starts here, not at the old target.
-        const presentation = getComputedStyle(panel);
-        const transform = presentation.transform, opacity = presentation.opacity;
-        const left = getComputedStyle(content).left;
-        panel.style.transform = transform;
-        panel.style.opacity = opacity;
-        content.style.left = left;
+        panel.style.width = getComputedStyle(panel).width;
+        content.style.left = getComputedStyle(content).left;
         cancel();
       }
     };

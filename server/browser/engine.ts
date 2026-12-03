@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type BrowserContext, type Cookie, type Dialog, type Locator, type Page } from 'playwright-core';
 import { Fault } from '../core/contracts.js';
 import { assertSafeBrowserUrl } from './ssrf-proxy.js';
+import { isGoogleSearchChallenge } from './challenge.js';
 
 export type BrowserEngine = 'chromium-headless';
 
@@ -81,6 +82,13 @@ export interface BrowserStartInfo {
   height: number;
 }
 
+export type BrowserViewportPreset = 'vertical' | 'fullscreen';
+
+export const BROWSER_VIEWPORT_PRESETS: Record<BrowserViewportPreset, BrowserStartInfo> = {
+  vertical: { width: 768, height: 1024 },
+  fullscreen: { width: 1280, height: 720 },
+};
+
 export interface BrowserLaunchOptions {
   profileDir: string;
   width?: number;
@@ -118,7 +126,10 @@ export interface BrowserDriver {
 }
 
 export function clampBrowserViewport(width: number, height: number): BrowserStartInfo {
-  return { width: Math.max(480, Math.min(1920, Math.round(width))), height: Math.max(400, Math.min(1200, Math.round(height))) };
+  return {
+    width: Math.max(480, Math.min(2560, Math.floor(Math.round(width) / 2) * 2)),
+    height: Math.max(400, Math.min(1600, Math.floor(Math.round(height) / 2) * 2)),
+  };
 }
 
 export function publicBrowserAddress(address: string): string {
@@ -397,8 +408,9 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     const state: PageState = { id, pageGeneration: 0, document: 0, viewport: 0, loading: false, crashed: false, lastUrl: page.url(), title: '' };
     this.pages.set(page, state);
     page.on('framenavigated', frame => {
+      if (frame !== page.mainFrame()) return;
       state.document++;
-      if (frame === page.mainFrame()) state.lastUrl = frame.url();
+      state.lastUrl = frame.url();
     });
     page.on('request', request => {
       if (!request.isNavigationRequest()) return;
@@ -547,6 +559,7 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     this.refs.clear();
     this.observedPage = page;
     this.observedDocument = doc;
+    if (isGoogleSearchChallenge(status.url)) return { ...observation, elements: [], text: '' };
     if (status.crashed) return { ...observation, elements: [], text: 'The active tab crashed. Reload it to continue.' };
     const values = await editableValues(page).catch(() => null);
     if (!values) throw new Fault('browser_observation_unavailable', 'Could not safely inspect this page. Try observing again.');
@@ -578,9 +591,27 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     }
   }
 
+  private pushFrame(page: Page): void {
+    const state = this.pages.get(page);
+    const cast = this.casts.get(page);
+    if (!state || !cast || cast.listeners.size === 0 || page.isClosed() || state.crashed) return;
+    const viewport = page.viewportSize() ?? this.info;
+    const revision = state.viewport, document = state.document, tabId = state.id;
+    void page.screenshot({ type: 'jpeg', quality: 68, timeout: 3_000 }).then(data => {
+      const actual = page.viewportSize();
+      if (page.isClosed() || state.crashed || state.viewport !== revision || state.document !== document ||
+          !actual || actual.width !== viewport.width || actual.height !== viewport.height) return;
+      const frame = { data, width: viewport.width, height: viewport.height, tabId, document, viewport: revision };
+      for (const receive of cast.listeners) receive(frame);
+    }).catch(() => {});
+  }
+
   async setOwnerControl(enabled: boolean): Promise<void> {
     this.ownerControl = enabled;
-    if (enabled) return;
+    if (enabled) {
+      if (!this.activePage.isClosed()) this.pushFrame(this.activePage);
+      return;
+    }
     await Promise.all([...this.pages.values()].map(async state => {
       const dialog = state.dialog;
       delete state.dialog;
@@ -740,6 +771,8 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
   }
 
   async act(params: Record<string, unknown>): Promise<BrowserObservationPayload> {
+    const page = await this.ensurePage();
+    if (isGoogleSearchChallenge(page.url())) throw new Fault('browser_captcha_required', 'Ask the owner to take control of the current tab.');
     await this.interact(params);
     return this.observe({ includeImage: params.includeImage !== false });
   }
@@ -747,6 +780,7 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
   async screenshot(options?: { format?: 'jpeg' | 'png'; quality?: number }): Promise<BrowserScreenshotPayload> {
     if (this.ownerControl) throw new Fault('browser_control_held', 'The owner has control of the browser.');
     const page = await this.ensurePage();
+    if (isGoogleSearchChallenge(page.url())) throw new Fault('browser_captcha_required', 'Ask the owner to take control of the current tab.');
     const format = options?.format ?? 'jpeg';
     const image = await this.maskedScreenshot(page, format, options?.quality);
     const { alive: _alive, ...status } = await this.status();
@@ -767,7 +801,7 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
       };
       const ready = page.screencast.start({
         quality: 68,
-        size: { width: 1920, height: 1200 },
+        size: { width: 2560, height: 1600 },
         onFrame: frame => emit(frame.data, frame.viewportWidth, frame.viewportHeight),
       });
       cast = { listeners, ready };
@@ -805,6 +839,7 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
       if (page.isClosed() || state.crashed) return;
       state.viewport++;
       await page.setViewportSize(dims);
+      this.pushFrame(page);
     }));
     Object.assign(this.info, dims);
     return dims;

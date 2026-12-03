@@ -71,12 +71,21 @@ export class WorkerRuns {
   }
   get needsAttention() { return this.journal.needsAttention || [...this.runs.values()].some(run => run.background?.needsAttention); }
   get active() { return this.needsAttention || [...this.runs.values()].some(run => !run.settled); }
+  private taskNeedsAttention(taskId: string, run?: Run): boolean {
+    if (run?.background?.needsAttention) return true;
+    if ([...this.runs.values()].some(candidate => candidate.input.taskId === taskId && candidate.background?.needsAttention)) return true;
+    return this.journal.needsAttentionForTask(join(this.sessionRoot, taskId));
+  }
   status(taskId?: string) {
     if (this.journal.needsAttention) this.journal.reconcile();
     const taskActive = taskId
       ? [...this.runs.values()].some(run => run.input.taskId === taskId && !run.settled)
       : false;
-    return { active: this.active, needsAttention: this.needsAttention, taskActive };
+    return {
+      active: this.active,
+      needsAttention: taskId ? this.taskNeedsAttention(taskId) : this.needsAttention,
+      taskActive,
+    };
   }
   start(input: unknown) {
     if (this.closed) throw managementError('worker_closed');
@@ -112,8 +121,8 @@ export class WorkerRuns {
     if (lstatSync(sessions).isSymbolicLink()) throw managementError('worker_path_denied');
     const modelRuntime = await this.profile.runtime();
     if (cancelled(run)) return;
-    if (selection.providerId === 'openai') await refreshSubscriptionModels(modelRuntime);
-    if (selection.providerId === 'ollama-cloud') await refreshOllamaModels(modelRuntime);
+    if (selection.providerId === 'openai') await refreshSubscriptionModels(modelRuntime, run.abortController.signal);
+    if (selection.providerId === 'ollama-cloud') await refreshOllamaModels(modelRuntime, run.abortController.signal);
     if (cancelled(run)) return;
     const model = (await modelRuntime.getAvailable(selection.providerId, { signal: AbortSignal.any([AbortSignal.timeout(10000), run.abortController.signal]) }))
       .find(candidate => candidate.id === selection.modelId);
@@ -249,7 +258,8 @@ export class WorkerRuns {
     }
     const hasMore = projections.length < all.length;
     const session = run.sessionInfo && existsSync(join(this.sessionRoot, run.input.taskId, 'sessions', run.sessionInfo.file)) ? run.sessionInfo : null;
-    return { runId: id, taskId: run.input.taskId, state: run.state, settled: run.settled, needsAttention: this.needsAttention, session, model: run.input.model,
+    const needsAttention = run.input.mode === 'auto' ? this.needsAttention : this.taskNeedsAttention(run.input.taskId, run);
+    return { runId: id, taskId: run.input.taskId, state: run.state, settled: run.settled, needsAttention, session, model: run.input.model,
       cursor: hasMore ? projections.at(-1)!.sequence : run.sequence, hasMore, projections,
       actions: [...run.actions.values()].slice(0, 8).map(value => value.input), error: run.error };
   }

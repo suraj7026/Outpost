@@ -28,10 +28,21 @@ export interface BrowserLease {
   expiresAt: number;
 }
 
+export type BrowserViewportPreset = 'vertical' | 'fullscreen';
+
+export function clampBrowserViewport(width: number, height: number): { width: number; height: number } {
+  return {
+    width: Math.max(480, Math.min(2560, Math.floor(Math.round(width) / 2) * 2)),
+    height: Math.max(400, Math.min(1600, Math.floor(Math.round(height) / 2) * 2)),
+  };
+}
+
 export interface BrowserViewState {
-  session: { state?: string; action?: string } | null;
+  session: { state?: string; action?: string; width?: number; height?: number; layout?: BrowserViewportPreset | null } | null;
   sessionId: string | null;
   tabs: BrowserTabState[];
+  width?: number;
+  height?: number;
   displayedTabId?: string | null;
   control?: BrowserLease | null;
   controlEpoch?: string;
@@ -59,7 +70,7 @@ export function decodeBrowserFrame(data: ArrayBuffer): BrowserViewFrame | null {
       typeof header.tabId !== 'string' || !Number.isInteger(header.document) ||
       !Number.isInteger(header.viewport) || !Number.isInteger(header.width) ||
       !Number.isInteger(header.height) || header.width < 1 || header.height < 1 ||
-      header.width > 1920 || header.height > 1200) return null;
+      header.width > 2560 || header.height > 1600) return null;
     const bytes = data.slice(4 + headerSize);
     return { ...header, url: URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' })) } as BrowserViewFrame;
   } catch {

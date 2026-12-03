@@ -217,3 +217,47 @@ test('RemotePiRuntime waits for failed worker teardown without firing a racing r
     assert.equal(f.runtime.state(f.task.id), 'idle');
   } finally { f.close(); }
 });
+
+test('RemotePiRuntime.abort cancels a run that is still starting while awaiting probe()', async () => {
+  const f = createFixture();
+  let phase: 'fail' | 'probe_hold' = 'fail';
+  let probeEntered!: () => void;
+  const enteredProbe = new Promise<void>(resolve => { probeEntered = resolve; });
+  let releaseProbe!: () => void;
+  const probeGate = new Promise<void>(resolve => { releaseProbe = resolve; });
+
+  f.setHandler(async request => {
+    if (request.type === 'run.start') return { runId: request.runId };
+    if (request.type === 'run.abort') return { state: 'cancelled' };
+    if (request.type === 'run.poll') {
+      if (phase === 'fail') {
+        if (f.requests.some(r => r.type === 'run.abort')) {
+          return f.pollReply(request.runId, { state: 'cancelled', settled: false, needsAttention: true });
+        }
+        throw new Error('initial failure');
+      }
+      probeEntered();
+      await probeGate;
+      return f.pollReply(request.runId, { state: 'cancelled', settled: true, needsAttention: false });
+    }
+    return {};
+  });
+
+  try {
+    await assert.rejects(f.runtime.run(f.task.id, 'First', f.model), /initial failure/);
+    assert.equal(f.runtime.state(f.task.id), 'needs_attention');
+
+    phase = 'probe_hold';
+    const startsBefore = f.requests.filter(r => r.type === 'run.start').length;
+    const secondRun = f.runtime.run(f.task.id, 'Should be aborted before start', f.model);
+    await enteredProbe;
+    assert.equal(f.runtime.state(f.task.id), 'settling');
+
+    const aborting = f.runtime.abort(f.task.id);
+    releaseProbe();
+    await aborting;
+    await assert.rejects(secondRun, /interrupted/);
+    assert.equal(f.requests.filter(r => r.type === 'run.start').length, startsBefore, 'Aborted starting run must not send run.start');
+    assert.equal(f.runtime.state(f.task.id), 'idle');
+  } finally { f.close(); }
+});

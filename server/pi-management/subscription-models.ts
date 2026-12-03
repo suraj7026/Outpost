@@ -121,11 +121,19 @@ export async function registerSubscriptionPolicy(runtime: ModelRuntime) {
   await Promise.all(pending);
 }
 
-export async function refreshSubscriptionModels(runtime: ModelRuntime) {
+export async function refreshSubscriptionModels(runtime: ModelRuntime, signal?: AbortSignal) {
   try {
-    const result = await runtime.refresh({ providers: ['openai'], allowNetwork: true, signal: AbortSignal.timeout(9000) });
+    const timeout = AbortSignal.timeout(9000);
+    const result = await runtime.refresh({
+      providers: ['openai'],
+      allowNetwork: true,
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+    });
     const failed = result.aborted || result.errors.has('openai');
-    if (failed) runtimeInvalidators.get(runtime)?.();
+    if (failed && !signal?.aborted) runtimeInvalidators.get(runtime)?.();
     return failed;
-  } catch { runtimeInvalidators.get(runtime)?.(); return true; }
+  } catch {
+    if (!signal?.aborted) runtimeInvalidators.get(runtime)?.();
+    return true;
+  }
 }

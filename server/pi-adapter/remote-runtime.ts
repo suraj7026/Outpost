@@ -26,6 +26,7 @@ export type RemoteRuntimeState = 'idle' | 'running' | 'settling' | 'needs_attent
 export class RemotePiRuntime {
   private current: { taskId: string; runId: string; model: ModelRef; cancelled: boolean; abortController: AbortController } | undefined;
   private starting = false;
+  private startAbortRequested = false;
   private needsAttention = false;
   private attentionRunId: string | undefined;
   private abortInFlight: { runId: string; promise: Promise<void> } | undefined;
@@ -136,10 +137,15 @@ export class RemotePiRuntime {
   }
   async run(taskId: string, prompt: string, selection: ModelRef) {
     requireThat(!this.current && !this.starting, 'pi_already_running');
+    this.startAbortRequested = false;
     if (this.needsAttention) {
       this.starting = true;
       try { await this.probe(taskId); }
       finally { this.starting = false; }
+      if (this.startAbortRequested) {
+        this.startAbortRequested = false;
+        throw new Error('Pi worker run interrupted.');
+      }
     }
     requireThat(!this.current && !this.needsAttention, 'pi_already_running', 'pi_already_running: previous run is still settling or needs attention');
     const model = ModelRef.parse(selection), runAbort = new AbortController(), run = { taskId, runId: randomUUID(), model, cancelled: false, abortController: runAbort };
@@ -304,6 +310,7 @@ export class RemotePiRuntime {
   }
   async abort(taskId: string) {
     this.gate.stop(taskId);
+    if (this.starting) this.startAbortRequested = true;
     if (this.current?.taskId === taskId) {
       this.current.cancelled = true;
       this.current.abortController.abort();

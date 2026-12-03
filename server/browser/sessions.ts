@@ -4,7 +4,9 @@ import { basename, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  BROWSER_VIEWPORT_PRESETS,
   browserProfileRootFromEnvironment,
+  clampBrowserViewport,
   type BrowserDriver,
   type BrowserElement,
   type BrowserEngine,
@@ -13,14 +15,18 @@ import {
   type BrowserPageFrame,
   type BrowserStatusPayload,
   type BrowserTab,
+  type BrowserViewportPreset,
 } from './engine.js';
 import { BrowserWorker } from './worker.js';
 import { HumanInput, SAFE_BROWSER_KEYS } from './control-contracts.js';
 import { assertSafeBrowserUrl, BrowserEgressProxy } from './ssrf-proxy.js';
+import { isGoogleSearchChallenge } from './challenge.js';
 import { Ledger } from '../core/ledger.js';
 import { Fault, requireThat } from '../core/contracts.js';
 
 const NormalizedCoord = z.number().min(0).max(1000);
+
+export const BrowserSizePreset = z.enum(['vertical', 'fullscreen']);
 
 export const BrowserAction = z.discriminatedUnion('action', [
   z.strictObject({
@@ -75,6 +81,7 @@ export const BrowserAction = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('close_tab'), tabId: z.uuid().optional() }),
   z.strictObject({ action: z.literal('back') }),
   z.strictObject({ action: z.literal('forward') }),
+  z.strictObject({ action: z.literal('resize'), size: BrowserSizePreset }),
 ]);
 
 export type BrowserActionInput = z.infer<typeof BrowserAction>;
@@ -100,6 +107,7 @@ export interface BrowserObservationResult {
   crashed?: boolean;
   scroll?: { x: number; y: number; maxX: number; maxY: number };
   hasScreenshot: boolean;
+  humanAction?: 'captcha';
 }
 
 export interface BrowserViewStatus {
@@ -134,6 +142,8 @@ interface Session {
   url: string;
   width: number;
   height: number;
+  layout?: BrowserViewportPreset | undefined;
+  pendingLayoutBump?: boolean | undefined;
   crashed: boolean;
   pendingResize?: { width: number; height: number } | undefined;
   tabs: BrowserTab[];
@@ -179,6 +189,7 @@ export class BrowserSessions {
   private settling = new Set<Promise<void>>();
   private workByTask = new Map<string, Promise<void>>();
   private held = new Set<string>();
+  private clientViewports: Partial<Record<BrowserViewportPreset, { width: number; height: number }>> = {};
   private egressProxy: BrowserEgressProxy | null = null;
   private egressProxyPromise: Promise<BrowserEgressProxy> | null = null;
   private timer: ReturnType<typeof setInterval>;
@@ -281,10 +292,22 @@ export class BrowserSessions {
     return process.env.OUTPOST_BROWSER_VISION !== 'false';
   }
 
-  private publish(taskId: string, state: string, mode: Mode, action: string, show = false) {
+  private publish(
+    taskId: string,
+    state: string,
+    mode: Mode,
+    action: string,
+    show = false,
+    layoutUpdate?: { layout?: BrowserViewportPreset; bumpLayout?: boolean },
+  ) {
     const previous = this.db.get('browser', taskId), session = this.sessions.get(taskId);
     const previousNonce = previous?.data.showNonce;
     const showNonce = typeof previousNonce === 'number' ? previousNonce : 0;
+    const previousLayoutNonce = previous?.data.layoutNonce;
+    const layoutNonce = typeof previousLayoutNonce === 'number' ? previousLayoutNonce : 0;
+    const layout = layoutUpdate?.layout ?? session?.layout ?? (previous?.data.layout === 'vertical' || previous?.data.layout === 'fullscreen' ? previous.data.layout : null);
+    const bumpLayout = Boolean(layoutUpdate?.bumpLayout || session?.pendingLayoutBump);
+    if (session?.pendingLayoutBump) session.pendingLayoutBump = false;
     this.db.put('browser', taskId, previous?.revision ?? 0, {
       taskId,
       state,
@@ -292,6 +315,8 @@ export class BrowserSessions {
       action,
       visible: ['starting', 'running', 'idle'].includes(state) && (show || previous?.data.visible === true),
       showNonce: show ? showNonce + 1 : showNonce,
+      layout,
+      layoutNonce: bumpLayout ? layoutNonce + 1 : layoutNonce,
       url: session?.url ?? previous?.data.url ?? '',
       identity: session?.profileOwner === 'primary' ? 'owner-profile' : 'task-profile',
       engine: this.engine,
@@ -301,15 +326,16 @@ export class BrowserSessions {
     });
   }
 
-  private invalidate(session: Session) {
+  private invalidate(session: Session, clearFrames = true) {
     session.observation = ++this.observationSequence;
     session.observed = false;
     session.refs.clear();
-    session.frames.clear();
+    if (clearFrames) session.frames.clear();
     session.vision = undefined;
   }
 
   private formatObservation(session: Session, payload: BrowserObservationPayload): BrowserObservationResult {
+    const challenge = isGoogleSearchChallenge(payload.url);
     const observation = ++this.observationSequence;
     session.observation = observation;
     session.observed = true;
@@ -318,10 +344,10 @@ export class BrowserSessions {
     session.height = payload.height || session.height;
     session.crashed = Boolean(payload.crashed);
     session.tabs = payload.tabs ?? [];
-    session.refs = new Set(payload.elements.map(el => el.ref));
+    session.refs = new Set(challenge ? [] : payload.elements.map(el => el.ref));
     session.frames.clear();
 
-    if (payload.imageBase64 && this.visionEnabled) {
+    if (!challenge && payload.imageBase64 && this.visionEnabled) {
       session.vision = {
         observation,
         data: payload.imageBase64,
@@ -335,13 +361,14 @@ export class BrowserSessions {
       observation,
       title: payload.title,
       url: payload.url,
-      text: payload.text,
-      elements: payload.elements.map(({ screenBox: _box, ...rest }) => rest),
+      text: challenge ? 'Google Search requires human verification in the current tab.' : payload.text,
+      elements: challenge ? [] : payload.elements.map(({ screenBox: _box, ...rest }) => rest),
       tabs: session.tabs,
       width: session.width,
       height: session.height,
       ...(session.crashed ? { crashed: true } : {}),
       ...(payload.scroll ? { scroll: payload.scroll } : {}),
+      ...(challenge ? { humanAction: 'captcha' as const } : {}),
       hasScreenshot: !!session.vision,
     };
   }
@@ -511,13 +538,21 @@ export class BrowserSessions {
     }
   }
 
+  rememberViewport(layout: BrowserViewportPreset, width: number, height: number) {
+    this.clientViewports[layout] = clampBrowserViewport(width, height);
+  }
+
+  private presetDimensions(preset: BrowserViewportPreset) {
+    return this.clientViewports[preset] ?? BROWSER_VIEWPORT_PRESETS[preset];
+  }
+
   async execute<T>(
     taskId: string,
     mode: Mode,
     action: string,
     signal: AbortSignal,
     work: (session: Session, signal: AbortSignal) => Promise<T>,
-    launchOptions?: { useOwnerProfile?: boolean; show?: boolean; requireOpen?: boolean; silent?: boolean },
+    launchOptions?: { useOwnerProfile?: boolean; show?: boolean; requireOpen?: boolean; silent?: boolean; size?: BrowserViewportPreset },
   ): Promise<T> {
     requireThat(!this.closed && !signal.aborted, 'cancelled');
     requireThat(mode === 'human' ? this.held.has(taskId) : !this.held.has(taskId), 'browser_control_held');
@@ -537,14 +572,32 @@ export class BrowserSessions {
     const abort = () => { controller.abort(); void this.stop(taskId, 'Browser work interrupted'); };
     this.busy.set(taskId, controller);
     signal.addEventListener('abort', abort, { once: true });
-    if (!launchOptions?.silent) this.publish(taskId, 'starting', mode, action, launchOptions?.show === true);
+    const requestedSize = launchOptions?.size;
+    const launchDimensions = requestedSize
+      ? this.presetDimensions(requestedSize)
+      : launchOptions?.show
+        ? this.presetDimensions('vertical')
+        : undefined;
+    if (!launchOptions?.silent) {
+      this.publish(
+        taskId,
+        'starting',
+        mode,
+        action,
+        launchOptions?.show === true,
+        requestedSize ? { layout: requestedSize, bumpLayout: true } : undefined,
+      );
+    }
     try {
       return await this.withSessionLock(taskId, async () => {
         requireThat(mode === 'human' ? this.held.has(taskId) : !this.held.has(taskId), 'browser_control_held');
         controller.signal.throwIfAborted();
-        const session = existing ?? await this.get(taskId, controller.signal, undefined, launchOptions);
+        const session = existing ?? await this.get(taskId, controller.signal, launchDimensions, launchOptions);
         controller.signal.throwIfAborted();
         requireThat(session.driver.isAlive(), 'browser_not_open');
+        if (requestedSize) {
+          await this.applyPresetUnlocked(session, requestedSize);
+        }
         if (!launchOptions?.silent) this.publish(taskId, 'running', mode, action);
         const result = await work(session, controller.signal);
         controller.signal.throwIfAborted();
@@ -585,11 +638,28 @@ export class BrowserSessions {
     return this.formatObservation(session, payload);
   }
 
+  private async applyPresetUnlocked(session: Session, preset: BrowserViewportPreset): Promise<void> {
+    const dims = this.presetDimensions(preset);
+    session.layout = preset;
+    if (session.pendingResize) return;
+    if (session.width !== dims.width || session.height !== dims.height) {
+      if (session.driver.resize) {
+        const result = await session.driver.resize(dims.width, dims.height);
+        session.width = result.width || dims.width;
+        session.height = result.height || dims.height;
+      } else {
+        session.width = dims.width;
+        session.height = dims.height;
+      }
+      this.invalidate(session);
+    }
+  }
+
   async open(
     taskId: string,
     url: string,
     signal: AbortSignal,
-    options?: { useOwnerProfile?: boolean; show?: boolean },
+    options?: { useOwnerProfile?: boolean; show?: boolean; size?: BrowserViewportPreset },
   ): Promise<BrowserObservationResult> {
     this.webUrl(url);
     return this.execute(taskId, 'direct', 'Open page', signal, async session => {
@@ -605,9 +675,13 @@ export class BrowserSessions {
     session: Session,
     width: number,
     height: number,
+    layout?: BrowserViewportPreset,
   ): Promise<{ width: number; height: number; queued: boolean }> {
-    const clampedW = Math.max(480, Math.min(1920, Math.floor(width / 2) * 2));
-    const clampedH = Math.max(400, Math.min(1200, Math.floor(height / 2) * 2));
+    const { width: clampedW, height: clampedH } = clampBrowserViewport(width, height);
+    if (layout) {
+      this.rememberViewport(layout, clampedW, clampedH);
+      session.layout = layout;
+    }
     session.pendingResize = undefined;
     if (session.width === clampedW && session.height === clampedH) {
       return { width: session.width, height: session.height, queued: false };
@@ -643,11 +717,11 @@ export class BrowserSessions {
   }
 
   /** Dynamically resize the browser viewport to match the client Split / Full-window pane. */
-  async resize(taskId: string, width: number, height: number): Promise<{ width: number; height: number; queued: boolean }> {
+  async resize(taskId: string, width: number, height: number, layout?: BrowserViewportPreset): Promise<{ width: number; height: number; queued: boolean }> {
     const initial = this.sessions.get(taskId);
     requireThat(initial && initial.driver.isAlive(), 'browser_not_open');
-    const clampedW = Math.max(480, Math.min(1920, Math.floor(width / 2) * 2));
-    const clampedH = Math.max(400, Math.min(1200, Math.floor(height / 2) * 2));
+    const { width: clampedW, height: clampedH } = clampBrowserViewport(width, height);
+    if (layout) this.rememberViewport(layout, clampedW, clampedH);
     if (this.busy.has(taskId)) {
       initial.pendingResize = { width: clampedW, height: clampedH };
       return { width: initial.width, height: initial.height, queued: true };
@@ -659,7 +733,7 @@ export class BrowserSessions {
         session.pendingResize = { width: clampedW, height: clampedH };
         return { width: session.width, height: session.height, queued: true };
       }
-      return this.resizeUnlocked(taskId, session, clampedW, clampedH);
+      return this.resizeUnlocked(taskId, session, clampedW, clampedH, layout);
     });
   }
 
@@ -714,6 +788,12 @@ export class BrowserSessions {
     if (input.action === 'navigate' || input.action === 'new_tab') {
       this.webUrl(input.url);
     }
+    if (input.action === 'resize') {
+      this.invalidate(session);
+      await this.applyPresetUnlocked(session, input.size);
+      session.pendingLayoutBump = true;
+      return this.observe(session);
+    }
     // Immediately invalidate so any parallel call in the same LLM turn fails closed.
     const tabId = input.action === 'switch_tab' && input.tab !== undefined
       ? session.tabs.find(tab => tab.tab === input.tab)?.tabId
@@ -750,7 +830,28 @@ export class BrowserSessions {
 
   awaitHuman(taskId: string) {
     const session = this.sessions.get(taskId);
-    if (session) session.humanWaitUntil = Date.now() + 30 * 60_000;
+    if (!session || (session.humanWaitUntil ?? 0) > Date.now()) return false;
+    session.humanWaitUntil = Date.now() + 30 * 60_000;
+    return true;
+  }
+
+  async hasSearchChallenge(taskId: string): Promise<boolean> {
+    return this.withSessionLock(taskId, async () => {
+      const session = this.sessions.get(taskId);
+      if (!session?.driver.isAlive()) return false;
+      await this.refreshStatus(session);
+      return isGoogleSearchChallenge(session.url);
+    });
+  }
+
+  isAwaitingSearchVerification(taskId: string): boolean {
+    const session = this.sessions.get(taskId);
+    return Boolean(session?.driver.isAlive() && isGoogleSearchChallenge(session.url));
+  }
+
+  clearHumanWait(taskId: string) {
+    const session = this.sessions.get(taskId);
+    if (session) delete session.humanWaitUntil;
   }
 
   private async refreshStatus(session: Session) {
@@ -896,7 +997,7 @@ export class BrowserSessions {
   settled(taskId: string) { return this.workByTask.get(taskId) ?? Promise.resolve(); }
   refreshObservation(taskId: string) {
     const session = this.sessions.get(taskId);
-    if (session) { this.invalidate(session); session.lastUsed = Date.now(); }
+    if (session) { this.invalidate(session, false); session.lastUsed = Date.now(); }
   }
   release(taskId: string) {
     this.held.delete(taskId);

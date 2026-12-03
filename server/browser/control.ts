@@ -3,6 +3,14 @@ import { Ledger } from '../core/ledger.js';
 import { Fault, requireThat, id } from '../core/contracts.js';
 import { BrowserSessions } from './sessions.js';
 import { BrowserControlRequest } from './control-contracts.js';
+import { googleSearchChallengeMessage, isGoogleSearchChallenge } from './challenge.js';
+import type { TaskInstruction } from '../tasks/tasks.js';
+
+interface ReleaseOptions {
+  resume?: boolean;
+  note?: string;
+  instruction?: TaskInstruction;
+}
 
 interface Lease {
   taskId: string;
@@ -37,7 +45,7 @@ export class BrowserControl {
     private pause: (taskId: string) => void,
     private stopPi: (taskId: string) => Promise<void>,
     private leaseMs = 180_000,
-    private resumeTask?: (taskId: string, prompt?: string) => void,
+    private resumeTask?: (taskId: string, prompt: string, instruction?: TaskInstruction) => boolean,
     private onReleased?: (taskId: string) => void,
   ) {
     for (const row of db.list('browser_control')) {
@@ -91,7 +99,7 @@ export class BrowserControl {
     }
   }
 
-  private async finishEnd(lease: Lease, state: 'released' | 'expired', options?: { resume?: boolean; note?: string }) {
+  private async finishEnd(lease: Lease, state: 'released' | 'expired', options?: ReleaseOptions): Promise<boolean> {
     let stopSucceeded = false;
     try {
       await this.sessions.setOwnerControl(lease.taskId, false);
@@ -113,11 +121,12 @@ export class BrowserControl {
     }
 
     if (stopSucceeded && state === 'released') {
+      this.sessions.clearHumanWait(lease.taskId);
       try {
         if (options?.resume) {
           const noteSuffix = options.note ? ` Owner note: ${options.note}` : '';
           const prompt = `The owner has returned browser control.${noteSuffix} Call browser.observe first to inspect the current screen, active tab, and URL, then continue the task from where it left off without repeating completed side effects.`;
-          this.resumeTask?.(lease.taskId, prompt);
+          return this.resumeTask?.(lease.taskId, prompt, options.instruction) ?? false;
         } else {
           this.onReleased?.(lease.taskId);
         }
@@ -125,13 +134,14 @@ export class BrowserControl {
         // Post-release notification errors must not revert lease state back to 'releasing'
       }
     }
+    return false;
   }
 
-  private end(lease: Lease, state: 'released' | 'expired', options?: { resume?: boolean; note?: string }) {
+  private end(lease: Lease, state: 'released' | 'expired', options?: ReleaseOptions) {
     if (!['pending', 'human'].includes(lease.state)) return;
     lease.state = 'releasing';
     this.publish(lease);
-    this.background(this.finishEnd(lease, state, options));
+    this.background(this.finishEnd(lease, state, options).then(() => {}));
   }
 
   status(taskId: string) {
@@ -232,6 +242,9 @@ export class BrowserControl {
         requireThat(!previous || previous.state !== 'releasing', 'browser_control_held');
         const existing = this.sessions.sessionId(request.taskId);
         if (existing) return { opened: true, sessionId: existing, serverNow: Date.now() };
+        if (request.layout && request.width && request.height) {
+          this.sessions.rememberViewport(request.layout, request.width, request.height);
+        }
         const session = await this.sessions.openForHuman(request.taskId, undefined, {
           ...(request.width ? { width: request.width } : {}),
           ...(request.height ? { height: request.height } : {}),
@@ -298,11 +311,12 @@ export class BrowserControl {
         const held = this.sessions.isHeld(request.taskId);
         requireThat(!held || (lease?.holder === deviceId && lease.state === 'human'), 'browser_control_held');
         const result = await this.sessions.reload(request.taskId);
-        const resumed = Boolean(request.resume && !held && !result.crashed);
+        const blocked = isGoogleSearchChallenge(result.url) ? googleSearchChallengeMessage : undefined;
+        const resumed = Boolean(request.resume && !held && !result.crashed && !blocked);
         if (resumed) {
           this.resumeTask?.(request.taskId, 'The browser tab was reloaded cleanly. Call browser.observe first, then continue the task.');
         }
-        return { ...result, resumed, serverNow: Date.now() };
+        return { ...result, resumed, ...(blocked ? { blocked } : {}), serverNow: Date.now() };
       });
     }
 
@@ -373,6 +387,24 @@ export class BrowserControl {
       });
     }
 
+    if (request.type === 'resize') {
+      const activeLease = this.leases.get(request.taskId);
+      if (activeLease) this.expire(activeLease);
+      const held = activeLease && ['pending', 'human', 'releasing'].includes(activeLease.state);
+      if (held) {
+        requireThat(activeLease.holder === deviceId, 'browser_control_held');
+        if (request.leaseId !== undefined) {
+          requireThat(activeLease.leaseId === request.leaseId, 'invalid_browser_lease');
+        }
+      }
+      if (request.layout) {
+        this.sessions.rememberViewport(request.layout, request.width, request.height);
+      }
+      requireThat(this.sessions.sessionId(request.taskId) === request.sessionId, 'browser_not_open');
+      const result = await this.sessions.resize(request.taskId, request.width, request.height, request.layout);
+      return { ...result, serverNow: Date.now() };
+    }
+
     const lease = this.leases.get(request.taskId);
     if (lease) this.expire(lease);
     requireThat(
@@ -380,6 +412,7 @@ export class BrowserControl {
       'invalid_browser_lease',
     );
     if (request.type === 'release') {
+      requireThat(!request.instruction || request.resume === true, 'browser_instruction_requires_resume');
       return this.withTaskLock(request.taskId, async () => {
         const current = this.leases.get(request.taskId);
         if (current) this.expire(current);
@@ -387,18 +420,26 @@ export class BrowserControl {
           current && current.holder === deviceId && current.leaseId === request.leaseId && ['pending', 'human'].includes(current.state),
           'invalid_browser_lease',
         );
-        const releaseOpts = {
+        const blocked = (request.resume || current.state === 'human') && await this.sessions.hasSearchChallenge(request.taskId);
+        this.expire(current);
+        requireThat(['pending', 'human'].includes(current.state), 'invalid_browser_lease');
+        if (blocked) {
+          return { ...current, resumed: false, blocked: googleSearchChallengeMessage, serverNow: Date.now() };
+        }
+        const releaseOpts: ReleaseOptions = {
           ...(request.resume !== undefined ? { resume: request.resume } : {}),
           ...(request.note !== undefined ? { note: request.note } : {}),
+          ...(request.instruction ? { instruction: request.instruction } : {}),
         };
-        if (this.sessions.isBusy(request.taskId)) {
+        let resumed = false;
+        if (!request.instruction && this.sessions.isBusy(request.taskId)) {
           this.end(current, 'released', releaseOpts);
         } else {
           current.state = 'releasing';
           this.publish(current);
-          await this.finishEnd(current, 'released', releaseOpts);
+          resumed = await this.finishEnd(current, 'released', releaseOpts);
         }
-        return { ...current, resumed: Boolean(request.resume && current.state === 'released'), serverNow: Date.now() };
+        return { ...current, resumed, serverNow: Date.now() };
       });
     }
     if (request.type === 'renew') {
@@ -407,11 +448,6 @@ export class BrowserControl {
       return { ...lease, serverNow: Date.now() };
     }
     requireThat(lease.state === 'human', 'browser_handoff_pending');
-    if (request.type === 'resize') {
-      requireThat(this.sessions.sessionId(request.taskId) === request.sessionId, 'browser_not_open');
-      const result = await this.sessions.resize(request.taskId, request.width, request.height);
-      return { ...result, serverNow: Date.now() };
-    }
     if (request.type === 'cookies_export') {
       return { cookies: await this.sessions.exportCookies(request.taskId) };
     }

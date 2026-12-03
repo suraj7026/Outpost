@@ -111,6 +111,10 @@ try {
         if (command === 'stream_events') return new Promise(() => {});
         if (command === 'browser_request') {
           window.__browserRequests.push(args.payload);
+          if (args.payload.type === 'release' && args.payload.instruction && window.__blockPromptRelease) {
+            return { state: 'human', resumed: false, blocked: 'Google Search is still asking for human verification.' };
+          }
+          if (args.payload.type === 'release' && args.payload.instruction) return { state: 'released', resumed: true };
           return { leaseId: 'lease-1', holder: 'mac-1', state: 'released', expiresAt: 0 };
         }
         if (command === 'send_command') {
@@ -142,22 +146,19 @@ try {
   await openInitialTestChat(page);
   await page.getByRole('textbox', { name: 'Message Outpost' }).waitFor();
 
-  // 1. Verify original 2-stage sidebar (Open 222px <-> Collapsed, no compact icon-rail stage)
+  // 1. Verify 2-stage sidebar (Open 222px <-> Compact 52px icon rail)
   const openBox = await page.locator('#app-sidebar').boundingBox();
   check(openBox && Math.abs(openBox.width - 222) <= 2, `Open sidebar width is ~222px (got ${openBox?.width})`);
-  check(await page.getByRole('button', { name: 'Compact sidebar' }).count() === 0, 'No compact sidebar button exists');
 
   await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
-  await page.locator('#app-sidebar').waitFor({ state: 'hidden' });
-  check(await page.locator('.sidebar-small-server').count() === 0, 'No compact sidebar rail is rendered');
+  await page.locator('#app-sidebar[data-compact="true"][data-motion="open"]').waitFor();
+  const compactBox = await page.locator('#app-sidebar').boundingBox();
+  check(compactBox && Math.abs(compactBox.width - 52) <= 2, `Compact sidebar rail width is ~52px (got ${compactBox?.width})`);
 
-  await page.evaluate(() => { window.__sidebarPointerInside = true; });
   await page.keyboard.press('Control+b');
-  await page.locator('#app-sidebar').waitFor({ state: 'visible' });
-  await page.getByRole('button', { name: 'Pin sidebar', exact: true }).click();
-  await page.evaluate(() => { window.__sidebarPointerInside = false; });
-  const pinnedBox = await page.locator('#app-sidebar').boundingBox();
-  check(pinnedBox && Math.abs(pinnedBox.width - 222) <= 2, `Re-pinned sidebar restores 222px width (got ${pinnedBox?.width})`);
+  await page.locator('#app-sidebar:not([data-compact])[data-motion="open"]').waitFor();
+  const expandedBox = await page.locator('#app-sidebar').boundingBox();
+  check(expandedBox && Math.abs(expandedBox.width - 222) <= 2, `Re-expanded sidebar restores 222px width (got ${expandedBox?.width})`);
 
   // 2. Verify layman-friendly chat & minimal monochrome cards (no colored left stripe!)
   const conversationText = await page.locator('.conversation').innerText();
@@ -237,6 +238,22 @@ try {
   await page.keyboard.press('Escape');
   check(await page.locator('.workspace-panel[data-full-window="true"]').count() === 0, 'Escape exits full-window browser back to split');
   check(await page.locator('#task-resources').isVisible(), 'Escape from full-window returns to split workspace');
+
+  const composer = page.getByRole('textbox', { name: 'Message Outpost' });
+  await composer.fill('Continue with this route');
+  await page.evaluate(() => { window.__blockPromptRelease = true; });
+  await page.getByRole('button', { name: 'Send & continue', exact: true }).click();
+  await page.getByText('Google Search is still asking for human verification.').waitFor();
+  check(await composer.inputValue() === 'Continue with this route', 'Blocked handoff preserves the prompt draft');
+  await page.evaluate(() => { window.__blockPromptRelease = false; });
+  await composer.press('Control+Enter');
+  await page.waitForFunction(() => document.querySelector('.reply-composer textarea')?.value === '');
+  const handoff = await page.evaluate(() => ({
+    request: window.__browserRequests.filter(request => request.type === 'release').at(-1),
+    commands: window.__sentCommands,
+  }));
+  check(handoff.request.resume && handoff.request.instruction.text === 'Continue with this route' && handoff.commands.length === 0,
+    'Sending hands back the current browser with the prompt in one request');
 
   // Clicking Hand back & continue releases lease AND resumes task in one step
   await page.locator('.task-status-card').getByRole('button', { name: 'Hand back & continue', exact: true }).click();

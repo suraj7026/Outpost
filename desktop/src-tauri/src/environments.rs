@@ -679,10 +679,7 @@ pub(crate) fn validate_descriptor(value: &Value, expected: Option<&str>) -> Resu
 }
 async fn discover(endpoint: &str) -> Result<Value, String> {
     let endpoint = validate_endpoint(endpoint)?;
-    let response = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
+    let response = super::build_http_client(Some(Duration::from_secs(20)), None, None)
         .map_err(|e| e.to_string())?
         .get(format!("{endpoint}/v2/environment"))
         .send()

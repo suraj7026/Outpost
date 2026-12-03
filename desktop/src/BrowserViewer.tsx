@@ -1,9 +1,17 @@
 import {
-  ArrowLeft, ArrowRight, Ellipsis, Globe, Maximize, Minimize, MousePointer2, Plus, RotateCw, Square, X,
+  ArrowLeft, ArrowRight, Check, Ellipsis, Globe, Maximize, Minimize, MousePointer2, Plus,
+  RectangleHorizontal, RectangleVertical, RotateCw, Square, X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import type { EnvironmentApi } from './api';
-import { browserAddress, decodeBrowserFrame, type BrowserLease, type BrowserViewFrame, type BrowserViewState } from './browser-stream';
+import {
+  browserAddress,
+  clampBrowserViewport,
+  decodeBrowserFrame,
+  type BrowserLease,
+  type BrowserViewFrame,
+  type BrowserViewState,
+} from './browser-stream';
 import BrowserAgentCursor from './BrowserAgentCursor';
 import type { ServerRecord } from './types';
 import './browser-viewer.css';
@@ -52,12 +60,17 @@ export default function BrowserViewer({
   const [pending, setPending] = useState<string>();
   const [visible, setVisible] = useState(() => !document.hidden);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [sizeMenuOpen, setSizeMenuOpen] = useState(false);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const [resizeTick, setResizeTick] = useState(0);
   const address = useRef<HTMLInputElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const dialogInput = useRef<HTMLInputElement>(null);
   const pageInput = useRef<HTMLTextAreaElement>(null);
   const menu = useRef<HTMLDetailsElement>(null);
+  const sizeMenu = useRef<HTMLDetailsElement>(null);
+  const resizeInFlight = useRef(false);
+  const resizeCooldown = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const image = useRef<BrowserViewFrame | null>(null);
   const currentSocket = useRef<WebSocket | null>(null);
   const current = useRef({ sessionId: '', leaseId: '', tabId: '' });
@@ -192,7 +205,7 @@ export default function BrowserViewer({
   const controlRequest = useCallback(async (type: string, args: Record<string, unknown> = {}) => {
     const controlEpoch = epoch ?? (await refresh()).controlEpoch;
     if (!controlEpoch) throw new Error('The browser connection is unavailable.');
-    return api.browserRequest<BrowserLease & { resumed?: boolean; opened?: boolean }>({ type, taskId, epoch: controlEpoch, ...args });
+    return api.browserRequest<BrowserLease & { resumed?: boolean; opened?: boolean; blocked?: string }>({ type, taskId, epoch: controlEpoch, ...args });
   }, [api, epoch, refresh, taskId]);
 
   const runControl = async (type: string, args: Record<string, unknown> = {}) => {
@@ -201,6 +214,10 @@ export default function BrowserViewer({
     setPending(type);
     try {
       const result = await controlRequest(type, args);
+      if (result.blocked) {
+        setError(result.blocked);
+        return;
+      }
       if (type === 'release' && args.resume === true && result.state === 'released' && !result.resumed) await onResumeTask?.();
     } catch (fault) {
       setError(String(fault instanceof Error ? fault.message : fault));
@@ -226,37 +243,115 @@ export default function BrowserViewer({
     const sync = (width: number, height: number) => {
       setStageSize(prev => (prev.width === width && prev.height === height ? prev : { width, height }));
     };
-    const initial = element.getBoundingClientRect();
-    if (initial.width && initial.height) sync(initial.width, initial.height);
+    const measure = () => {
+      const rect = element.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) sync(rect.width, rect.height);
+    };
+    measure();
+    const raf = requestAnimationFrame(measure);
     const observer = new ResizeObserver(entries => {
       const rect = entries[0]?.contentRect;
-      if (rect && rect.width && rect.height) sync(rect.width, rect.height);
+      if (rect && rect.width > 0 && rect.height > 0) sync(rect.width, rect.height);
     });
     observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
+    return () => {
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [active, fullWindow]);
+
+  const stageViewport = useCallback(() => {
+    const rect = stage.current?.getBoundingClientRect();
+    const width = rect && rect.width > 0 ? rect.width : stageSize.width;
+    const height = rect && rect.height > 0 ? rect.height : stageSize.height;
+    if (width < 1 || height < 1) return null;
+    return clampBrowserViewport(width, height);
+  }, [stageSize.width, stageSize.height]);
+
+  function openBrowserSession(url?: string) {
+    const dims = stageViewport();
+    void runControl('open', {
+      ...(url ? { url } : {}),
+      ...(dims ? { ...dims, layout: fullWindow ? 'fullscreen' : 'vertical' } : {}),
+    });
+  }
+
+  const selectLayout = useCallback((nextFullWindow: boolean) => {
+    if (sizeMenu.current) sizeMenu.current.open = false;
+    setSizeMenuOpen(false);
+    onFullWindowChange?.(nextFullWindow);
+  }, [onFullWindowChange]);
 
   useEffect(() => {
-    const element = stage.current;
-    if (!element || !active || !owns || !lease?.leaseId || !viewSessionId || !connected) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let previous = '';
-    const observer = new ResizeObserver(entries => {
-      const rect = entries[0]?.contentRect;
-      if (!rect || !rect.width || !rect.height) return;
-      const width = Math.max(480, Math.min(1920, Math.round(rect.width)));
-      const height = Math.max(400, Math.min(1200, Math.round(rect.height)));
-      const key = width + ':' + height;
+    if (!sizeMenuOpen) return;
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      if (sizeMenu.current && event.target instanceof Node && !sizeMenu.current.contains(event.target)) {
+        sizeMenu.current.open = false;
+        setSizeMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [sizeMenuOpen]);
+
+  const targetDims = stageSize.width > 0 && stageSize.height > 0
+    ? clampBrowserViewport(stageSize.width, stageSize.height)
+    : null;
+  const targetWidth = targetDims?.width ?? 0;
+  const targetHeight = targetDims?.height ?? 0;
+
+  useEffect(() => {
+    if (!active || !viewSessionId || !connected || blocked || !targetWidth || !targetHeight) return;
+    const currentWidth = shownFrame?.width ?? view?.width ?? (typeof session?.data.width === 'number' ? session.data.width : 0);
+    const currentHeight = shownFrame?.height ?? view?.height ?? (typeof session?.data.height === 'number' ? session.data.height : 0);
+    if (currentWidth === targetWidth && currentHeight === targetHeight) return;
+
+    const layout = fullWindow ? 'fullscreen' : 'vertical';
+    const key = `${viewSessionId}:${layout}:${targetWidth}x${targetHeight}`;
+    const sinceSame = resizeCooldown.current.key === key ? Date.now() - resizeCooldown.current.at : Infinity;
+    const delayMs = resizeInFlight.current
+      ? 220
+      : sinceSame < 750
+        ? Math.max(200, 750 - sinceSame)
+        : 120;
+
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      if (resizeInFlight.current) {
+        setResizeTick(value => value + 1);
+        return;
+      }
+      resizeInFlight.current = true;
+      resizeCooldown.current = { key, at: Date.now() };
+      void controlRequest('resize', {
+        sessionId: viewSessionId,
+        ...(owns && lease?.leaseId ? { leaseId: lease.leaseId } : {}),
+        layout,
+        width: targetWidth,
+        height: targetHeight,
+      }).then(result => {
+        const queued = Boolean((result as { queued?: boolean } | null)?.queued);
+        if (!cancelled && queued) {
+          setTimeout(() => { if (!cancelled) setResizeTick(value => value + 1); }, 650);
+        }
+      }).catch(() => {
+        if (resizeCooldown.current.key === key) resizeCooldown.current = { key: '', at: 0 };
+      }).finally(() => {
+        resizeInFlight.current = false;
+      });
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (previous === key) return;
-        previous = key;
-        void controlRequest('resize', { leaseId: lease.leaseId, sessionId: viewSessionId, width, height }).catch(() => {});
-      }, 180);
-    });
-    observer.observe(element);
-    return () => { clearTimeout(timer); observer.disconnect(); };
-  }, [active, owns, lease?.leaseId, viewSessionId, connected, controlRequest]);
+    };
+  }, [
+    active, blocked, connected, controlRequest, fullWindow, lease?.leaseId, owns,
+    resizeTick, session?.data.height, session?.data.state, session?.data.width,
+    shownFrame?.height, shownFrame?.width, targetHeight, targetWidth,
+    view?.height, view?.width, viewSessionId,
+  ]);
 
   function sendInput(input: Input, targetTab = tabId, frameId?: string) {
     if (!owns || !lease?.leaseId || !viewSessionId || !targetTab || queued.current >= 48) return;
@@ -269,6 +364,7 @@ export default function BrowserViewer({
       try {
         await controlRequest('input', claims);
       } catch (fault) {
+        if (input.action === 'move') return;
         lostInput.current++;
         setError(String(fault instanceof Error ? fault.message : fault));
         void refresh().then(setView).catch(() => {});
@@ -295,7 +391,7 @@ export default function BrowserViewer({
       setError('');
       address.current?.blur();
       if (viewSessionId) sendInput({ action: 'navigate', url });
-      else void runControl('open', { url });
+      else openBrowserSession(url);
     } catch (fault) {
       setError(String(fault instanceof Error ? fault.message : fault));
     }
@@ -400,8 +496,32 @@ export default function BrowserViewer({
         </div>)}
       </div>
       <button type="button" className="browser-icon" aria-label="New tab" title="New tab" disabled={!canNavigate}
-        onClick={() => empty ? void runControl('open') : sendInput({ action: 'new_tab' })}><Plus size={17} /></button>
+        onClick={() => empty ? openBrowserSession() : sendInput({ action: 'new_tab' })}><Plus size={17} /></button>
       <div className="browser-tab-actions">
+        {onFullWindowChange && <details ref={sizeMenu} className="browser-menu browser-size-menu" onToggle={event => setSizeMenuOpen(event.currentTarget.open)}>
+          <summary className="browser-size-trigger" aria-label="Browser size" title="Browser size">
+            {fullWindow ? <RectangleHorizontal size={14} aria-hidden="true" /> : <RectangleVertical size={14} aria-hidden="true" />}
+            <span>{fullWindow ? 'Full screen' : 'Split'}</span>
+          </summary>
+          {sizeMenuOpen && <div className="browser-menu-items browser-size-items" role="menu" aria-label="Browser size options">
+            <button type="button" role="menuitemradio" aria-checked={!fullWindow} onClick={() => selectLayout(false)}>
+              <RectangleVertical size={14} aria-hidden="true" />
+              <span className="browser-size-option-copy">
+                <strong>Split view</strong>
+                <small>{!fullWindow && targetDims ? `Fits pane · ${targetDims.width}×${targetDims.height}` : 'Matches split pane viewport'}</small>
+              </span>
+              {!fullWindow && <Check size={14} className="browser-size-check" aria-hidden="true" />}
+            </button>
+            <button type="button" role="menuitemradio" aria-checked={fullWindow} onClick={() => selectLayout(true)}>
+              <RectangleHorizontal size={14} aria-hidden="true" />
+              <span className="browser-size-option-copy">
+                <strong>Full screen</strong>
+                <small>{fullWindow && targetDims ? `Fits window · ${targetDims.width}×${targetDims.height}` : 'Matches full window viewport'}</small>
+              </span>
+              {fullWindow && <Check size={14} className="browser-size-check" aria-hidden="true" />}
+            </button>
+          </div>}
+        </details>}
         {onFullWindowChange && <button type="button" className="browser-icon" aria-label={fullWindow ? 'Restore split view' : 'Expand browser'}
           title={fullWindow ? 'Restore split view' : 'Expand browser'} onClick={() => onFullWindowChange(!fullWindow)}>
           {fullWindow ? <Minimize size={17} /> : <Maximize size={17} />}
@@ -495,7 +615,7 @@ export default function BrowserViewer({
       {(message || error) && <div className="browser-page-message" role={error ? 'alert' : 'status'}>
         <span>{error || message}</span>
         {error && <button type="button" onClick={() => setError('')}>Dismiss</button>}
-        {empty && supported && connected && !pending && <button type="button" onClick={() => void runControl('open')}>Open browser</button>}
+        {empty && supported && connected && !pending && <button type="button" onClick={() => openBrowserSession()}>Open browser</button>}
         {tab?.crashed && owns && <button type="button" onClick={() => sendInput({ action: 'reload' })}>Reload tab</button>}
       </div>}
     </div>

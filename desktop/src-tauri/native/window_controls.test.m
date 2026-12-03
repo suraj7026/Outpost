@@ -1,7 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #include <assert.h>
 
-extern void outpost_set_window_controls(void *, bool, double, double);
+extern void outpost_set_window_controls(void *, bool, double, double, bool);
 extern bool outpost_sidebar_pointer_inside(void *, double);
 extern bool outpost_set_window_blur(void *, unsigned int);
 
@@ -16,7 +16,7 @@ extern bool outpost_set_window_blur(void *, unsigned int);
 
 static CGFloat buttonSpacing;
 
-static void assertPosition(NSWindow *window, bool visible, CGFloat x, CGFloat centerY) {
+static void assertPosition(NSWindow *window, bool visible, CGFloat x, CGFloat centerY, bool vertical) {
     NSUInteger index = 0;
     for (NSNumber *kind in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)]) {
         NSButton *button = [window standardWindowButton:kind.unsignedIntegerValue];
@@ -24,9 +24,17 @@ static void assertPosition(NSWindow *window, bool visible, CGFloat x, CGFloat ce
         if (visible) {
             NSRect rect = [button.superview convertRect:button.frame toView:window.contentView];
             CGFloat y = window.contentView.flipped ? NSMidY(rect) : NSHeight(window.contentView.bounds) - NSMidY(rect);
-            assert(fabs(NSMinX(rect) - (x + index * buttonSpacing)) < .1);
-            assert(fabs(y - centerY) < .1);
-            assert(NSWidth(button.superview.superview.frame) < 130);
+            if (vertical) {
+                assert(fabs(NSMidX(rect) - x) < .1);
+                assert(fabs(y - (centerY + index * buttonSpacing)) < .1);
+                assert(NSWidth(button.superview.superview.frame) < 56);
+                assert(NSHeight(button.superview.superview.frame) >= centerY + 2 * buttonSpacing + NSHeight(rect) / 2);
+                assert(NSContainsRect(button.superview.bounds, button.frame));
+            } else {
+                assert(fabs(NSMinX(rect) - (x + index * buttonSpacing)) < .1);
+                assert(fabs(y - centerY) < .1);
+                assert(NSWidth(button.superview.superview.frame) < 130);
+            }
         }
         index++;
     }
@@ -48,7 +56,7 @@ int main(void) {
         buttonSpacing = MAX(20, [window standardWindowButton:NSWindowMiniaturizeButton].frame.origin.x - [window standardWindowButton:NSWindowCloseButton].frame.origin.x);
         void *pointer = (__bridge void *)window;
         for (NSNumber *visible in @[@NO, @YES, @NO]) {
-            outpost_set_window_controls(pointer, visible.boolValue, 29, 35);
+            outpost_set_window_controls(pointer, visible.boolValue, 29, 35, false);
             for (NSNumber *kind in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)]) {
                 NSButton *button = [window standardWindowButton:kind.unsignedIntegerValue];
                 assert(button != nil);
@@ -65,34 +73,56 @@ int main(void) {
         // No frontend calls inside these resize/layout cycles: AppKit must keep
         // the last requested anchor synchronously, including titlebar relayout.
         for (NSNumber *visible in @[@YES, @NO, @YES]) {
-            outpost_set_window_controls(pointer, visible.boolValue, 29, 35);
+            outpost_set_window_controls(pointer, visible.boolValue, 29, 35, false);
             for (NSNumber *width in @[@1320, @1151, @1150, @901, @900, @901, @1151, @1600, @1320]) {
                 [window setContentSize:NSMakeSize(width.doubleValue, width.doubleValue / 2 + 150)];
-                assertPosition(window, visible.boolValue, 29, 35);
+                assertPosition(window, visible.boolValue, 29, 35, false);
                 [window.contentView.superview layoutSubtreeIfNeeded];
-                assertPosition(window, visible.boolValue, 29, 35);
+                assertPosition(window, visible.boolValue, 29, 35, false);
                 [window update];
-                assertPosition(window, visible.boolValue, 29, 35);
+                assertPosition(window, visible.boolValue, 29, 35, false);
             }
         }
         // AppKit can restore button frames independently of a resize event.
         NSButton *close = [window standardWindowButton:NSWindowCloseButton];
         [close setFrameOrigin:NSMakePoint(7, 4)];
-        assertPosition(window, true, 29, 35);
+        assertPosition(window, true, 29, 35, false);
         // Simulate AppKit restoring only the zoom widget after a focus callback.
         NSButton *zoom = [window standardWindowButton:NSWindowZoomButton];
         zoom.postsFrameChangedNotifications = NO;
         zoom.frame = defaultZoomFrame;
         assert(NSEqualRects(zoom.frame, defaultZoomFrame));
         [[NSNotificationCenter defaultCenter] postNotificationName:NSWindowDidResignKeyNotification object:window];
-        assertPosition(window, true, 29, 35);
+        assertPosition(window, true, 29, 35, false);
         zoom.frame = defaultZoomFrame;
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
-        assertPosition(window, true, 29, 35);
+        assertPosition(window, true, 29, 35, false);
         zoom.postsFrameChangedNotifications = YES;
-        outpost_set_window_controls(pointer, false, 29, 35);
+        // Vertical compact-rail mode: centered horizontally, stacked vertically, survives resize and AppKit relayout.
+        outpost_set_window_controls(pointer, true, 26, 22, true);
+        assertPosition(window, true, 26, 22, true);
+        for (NSNumber *width in @[@1320, @900, @1600, @1320]) {
+            [window setContentSize:NSMakeSize(width.doubleValue, width.doubleValue / 2 + 150)];
+            assertPosition(window, true, 26, 22, true);
+            [window.contentView.superview layoutSubtreeIfNeeded];
+            assertPosition(window, true, 26, 22, true);
+            [window update];
+            assertPosition(window, true, 26, 22, true);
+        }
+        // Verify hit-testing reaches every vertically stacked button inside the titlebar container.
+        for (NSNumber *kind in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)]) {
+            NSButton *button = [window standardWindowButton:kind.unsignedIntegerValue];
+            NSView *root = window.contentView.superview;
+            NSRect rect = [button.superview convertRect:button.frame toView:root];
+            NSView *hit = [root hitTest:NSMakePoint(NSMidX(rect), NSMidY(rect))];
+            assert(hit == button);
+        }
+        // Switching back from vertical to horizontal restores horizontal alignment and compact container height.
+        outpost_set_window_controls(pointer, true, 29, 35, false);
+        assertPosition(window, true, 29, 35, false);
+        outpost_set_window_controls(pointer, false, 29, 35, false);
         [window setContentSize:NSMakeSize(900, 600)];
-        assertPosition(window, false, 29, 35);
+        assertPosition(window, false, 29, 35, false);
         CGFloat height = NSHeight(window.contentView.bounds);
         window.testPointer = NSMakePoint(26, height - 26);
         assert(outpost_sidebar_pointer_inside(pointer, 250));

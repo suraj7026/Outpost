@@ -8,7 +8,7 @@ import type { Json } from '../core/contracts.js';
 import { Devices, Gate } from '../policy/trust.js';
 import type { Action } from '../policy/trust.js';
 import { expireDueApprovals } from '../policy/migration.js';
-import { Tasks } from '../tasks/tasks.js';
+import { TaskInstruction, Tasks } from '../tasks/tasks.js';
 import type { Task } from '../tasks/tasks.js';
 import { TaskQueue, QueueEnqueueInput, QueueMoveInput, QueueUpdateInput } from '../tasks/queue.js';
 import type { QueueItem } from '../tasks/queue.js';
@@ -34,6 +34,7 @@ import { LiveFeed } from './live.js';
 import { interruptedSubagent } from '../pi-adapter/subagent-contract.js';
 import { BrowserSessions } from '../browser/sessions.js';
 import { BrowserControl } from '../browser/control.js';
+import { googleSearchChallengeMessage } from '../browser/challenge.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserSessionOptions } from '../browser/sessions.js';
 import { registerDirectBrowser } from '../browser/direct.js';
@@ -107,14 +108,16 @@ export class Coordinator {
         requireThat(!this.runtimes.get(taskId)?.isActive(taskId), 'browser_runtime_not_settled');
       },
       undefined,
-      (taskId, prompt) => {
+      (taskId, prompt, instruction) => {
         const task = db.get<Task>('task', taskId);
-        if (!task || task.data.state !== 'paused') return;
-        const runId = id();
-        db.put('task', taskId, task.revision, { ...task.data, state: 'queued', runId, blocker: null }, 'task.resume');
-        this.resolveBrowserNotices(taskId, 'owner_returned_control');
-        db.enqueue('task.resume', { taskId, runId, ...(prompt ? { resumePrompt: prompt } : {}) });
+        if (!task || task.data.state !== 'paused') return false;
+        db.transaction(() => {
+          this.tasks.control(taskId, task.revision, 'resume', instruction?.modelRef,
+            instruction ? { instruction: instruction.text } : { resumePrompt: prompt });
+          this.resolveBrowserNotices(taskId, 'owner_returned_control');
+        });
         void this.drain();
+        return true;
       },
       taskId => {
         const task = db.get<Task>('task', taskId);
@@ -129,6 +132,7 @@ export class Coordinator {
     for (const action of db.list<Action>('action')) if (action.data.state === 'dispatching') db.put('action',action.id,action.revision,{ ...action.data,state: 'unknown',result: { error: 'Coordinator restarted; reconcile before retry' } });
   }
   private resolveBrowserNotices(taskId: string, resolution: string) {
+    this.browsers?.clearHumanWait(taskId);
     for (const notice of this.db.list('inbox')) {
       if (notice.data.taskId === taskId && notice.data.category === 'browser_human_needed' && notice.data.state === 'pending') {
         this.db.put('inbox', notice.id, notice.revision, { ...notice.data, state: 'resolved', resolution });
@@ -303,11 +307,15 @@ export class Coordinator {
           return wire(this.queue.markSteering(key, expected));
         }
         case 'task.resume': {
-          const resumeInput = z.strictObject({ modelRef: ModelRef.optional(), force: z.boolean().optional() }).parse(payload);
+          const resumeInput = TaskInstruction.partial().extend({ force: z.boolean().optional() }).parse(payload);
           requireThat(!resumeInput.modelRef || !!this.options.worker, 'pi_worker_required');
           requireThat(!this.isBrowserHeld(key), 'browser_control_held');
+          requireThat(!this.browsers?.isAwaitingSearchVerification(key), 'browser_captcha_required', googleSearchChallengeMessage);
           this.resolveBrowserNotices(key, 'resumed');
-          return wire(this.tasks.control(key, expected, 'resume', resumeInput.modelRef, { ...(resumeInput.force ? { force: true } : {}) }));
+          return wire(this.tasks.control(key, expected, 'resume', resumeInput.modelRef, {
+            ...(resumeInput.force ? { force: true } : {}),
+            ...(resumeInput.text !== undefined ? { instruction: resumeInput.text } : {}),
+          }));
         }
         case 'task.pause': {
           const task = this.tasks.control(key, expected, 'pause');
@@ -575,14 +583,17 @@ export class Coordinator {
       this.db.put('task', taskId, task.revision, { ...task.data, state: blocker ? 'interrupted' : 'paused', blocker });
     }
   }
-  private resumePrompt(taskId: string, task: Task, override: Json | undefined): string {
-    const latest = this.tasks.latestInstruction(taskId) ?? task.goal;
+  private resumePrompt(taskId: string, task: Task, override: Json | undefined, instruction?: Json): string {
     if (typeof override === 'string' && override.trim()) return override.trim();
-    if (!this.db.get('pi_session', taskId)) return latest;
-    const resume = this.browsers?.isOpen(taskId)
+    const hasNewInstruction = typeof instruction === 'string';
+    const latest = hasNewInstruction ? instruction : (this.tasks.latestInstruction(taskId) ?? task.goal);
+    const browserOpen = this.browsers?.isOpen(taskId);
+    const hasSession = !!this.db.get('pi_session', taskId);
+    if (!hasSession && !browserOpen) return latest;
+    const resume = browserOpen
       ? 'The owner resumed the task. Call browser.observe before acting, then continue without repeating completed side effects.'
       : 'The owner resumed the task. Review progress and continue without repeating completed side effects.';
-    if (latest === task.goal) return resume;
+    if (hasSession && !hasNewInstruction && task.instructionSequence <= 1) return resume;
     const withInstruction = `${resume}\n\nLatest owner instruction\n${latest}`;
     return withInstruction.length <= 20000 ? withInstruction : latest;
   }
@@ -818,13 +829,14 @@ export class Coordinator {
               continue;
             }
             const runtime = this.runtimes.get(taskId);
+            const gate = this.gates.get(taskId);
             if (task.data.state === 'waiting_for_approval') {
               this.queue.revertSteering(queueItemId, 'Review the pending approval before steering.');
               this.db.db.prepare("UPDATE outbox SET state='done' WHERE id=? AND state='pending'").run(key);
               this.unsettledRetries.delete(key);
               continue;
             }
-            if (runtime?.isActive(taskId)) {
+            if (runtime?.isActive(taskId) || gate?.isActive(taskId)) {
               const retry = this.unsettledRetries.get(key);
               if (retry && Date.now() < retry.nextAttemptAt) { blockedTasks.add(taskId); continue; }
             } else {
@@ -996,7 +1008,7 @@ export class Coordinator {
                       }
                     } else {
                       this.tasks.claim(taskId,'pi-server-worker');
-                      const prompt = forceRestart ? this.resumePrompt(taskId, current.data, data.resumePrompt) : current.data.goal;
+                      const prompt = forceRestart ? this.resumePrompt(taskId, current.data, data.resumePrompt, data.resumeInstruction) : current.data.goal;
                       blockedTasks.add(taskId);
                       this.runPi(taskId,prompt,resumeModelRef);
                     }

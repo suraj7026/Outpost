@@ -447,3 +447,43 @@ test('Section 9: within() does not emit an unhandledRejection when inner promise
     process.off('unhandledRejection', onUnhandled);
   }
 });
+
+test('SessionBackground.cancel exits immediately when released mid-RPC and deduplicates concurrent cancels', async () => {
+  const sessionId = `session-release-${Math.random()}`, sessionFile = join(root, `${sessionId}.jsonl`);
+  const events = createEventBus();
+  let statusRequests = 0;
+  events.on('subagents:rpc:v1:request', () => {
+    statusRequests++;
+    // Intentionally never reply to simulate events.clear() / session_shutdown tearing down the RPC listener.
+  });
+  const background = new SessionBackground(events, true, () => ({ activeIds: [], terminalIds: [], unknown: false, nested: false }));
+  const session = { sessionId, sessionFile, get isIdle() { return false; }, abort: async () => {} };
+  background.attach(session);
+
+  const startedAt = Date.now();
+  const c1 = background.cancel(5000);
+  const c2 = background.cancel(5000);
+  assert.equal(c1, c2, 'Concurrent cancel() calls must deduplicate into one in-flight promise');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(statusRequests, 1);
+
+  background.release();
+  events.clear();
+  assert.equal(await c1, true);
+  assert.ok(Date.now() - startedAt < 500, 'release() must unblock pending cancel RPC immediately instead of waiting 1000ms');
+  assert.equal(background.needsAttention, false);
+});
+
+test('SessionWorkJournal.needsAttentionForTask isolates unrelated tasks while keeping global needsAttention true', () => {
+  const sessions = mkdtempSync(join(root, 'scoped-journal-'));
+  const taskA = randomUUID(), taskB = randomUUID();
+  const sessionA = { sessionId: randomUUID(), sessionFile: join(sessions, taskA, 'sessions', 'a.jsonl') };
+  const owner = new SessionWorkJournal(sessions);
+  owner.own(sessionA);
+  owner.releaseOwnership(sessionA);
+
+  const restarted = new SessionWorkJournal(sessions);
+  assert.equal(restarted.needsAttention, true, 'Global needsAttention must remain true for maintenance and auto mode');
+  assert.equal(restarted.needsAttentionForTask(join(sessions, taskA)), true, 'Owning task still fails closed');
+  assert.equal(restarted.needsAttentionForTask(join(sessions, taskB)), false, 'Unrelated task must not be poisoned by task A receipt');
+});

@@ -76,11 +76,19 @@ test('direct tools, model-agnostic coordinates/refs, ephemeral vision, and signe
     await dispatch('browser.observe');
     assert.equal(db.need('browser', task.id).data.showNonce, 1);
 
-    // browser.request_human pauses the task and writes an inbox notice
-    const humanReq = await dispatch('browser.request_human', { reason: 'Complete Google 2FA sign-in' });
-    assert.equal(humanReq.pausedForHuman, true);
+    // The challenge only exposes a handoff indicator to the agent.
+    const challenge = await dispatch('browser.open', { url: 'https://www.google.com/sorry/index' });
+    assert.equal(challenge.humanAction, 'captcha');
+    assert.equal(challenge.hasScreenshot, false);
+    assert.deepEqual(challenge.elements, []);
+    assert.equal(coordinator.browsers!.consumeVision(task.id, Number(challenge.observation)), null);
     assert.equal(db.need('task', task.id).data.state, 'paused');
-    assert.ok(db.list('inbox').some(item => item.data.category === 'browser_human_needed'));
+    assert.equal(db.list('inbox').filter(item => item.data.category === 'browser_human_needed').length, 1);
+
+    // Pausing prevents further agent actions, and another request does not extend the wait.
+    await assert.rejects(gate.propose(task.id, 'browser.request_human', { reason: 'Google Search still needs verification' }), /task_not_dispatchable/);
+    assert.equal(coordinator.browsers!.awaitHuman(task.id), false);
+    assert.equal(db.list('inbox').filter(item => item.data.category === 'browser_human_needed').length, 1);
 
     // Signed frame endpoint still works while paused and never writes frames to ledger
     const keys = generateKeyPairSync('ed25519'), deviceId = id();
@@ -114,10 +122,26 @@ test('direct tools, model-agnostic coordinates/refs, ephemeral vision, and signe
 
     const blank = await dispatch('browser.observe', { show: true });
     assert.equal(blank.url, 'about:blank');
+    assert.equal(blank.width, 768);
+    assert.equal(blank.height, 1024);
     assert.equal(db.need('browser', task.id).data.showNonce, 2);
-    const visiblePage = await dispatch('browser.open', { url: 'https://example.org/', show: true });
+    const visiblePage = await dispatch('browser.open', { url: 'https://example.org/', show: true, size: 'fullscreen' });
     assert.equal(visiblePage.url, 'https://example.org/');
+    assert.equal(visiblePage.width, 1280);
+    assert.equal(visiblePage.height, 720);
     assert.equal(db.need('browser', task.id).data.showNonce, 3);
+    assert.equal(db.need('browser', task.id).data.layout, 'fullscreen');
+    assert.equal(db.need('browser', task.id).data.layoutNonce, 1);
+    const verticalAct = await dispatch('browser.act', { observation: visiblePage.observation!, input: { action: 'resize', size: 'vertical' } });
+    assert.equal(verticalAct.width, 768);
+    assert.equal(verticalAct.height, 1024);
+    assert.equal(db.need('browser', task.id).data.layout, 'vertical');
+    assert.equal(db.need('browser', task.id).data.layoutNonce, 2);
+    const fullObserve = await dispatch('browser.observe', { size: 'fullscreen' });
+    assert.equal(fullObserve.width, 1280);
+    assert.equal(fullObserve.height, 720);
+    assert.equal(db.need('browser', task.id).data.layout, 'fullscreen');
+    assert.equal(db.need('browser', task.id).data.layoutNonce, 3);
   } finally {
     await coordinator.closeBrowsers();
     coordinator.live.close();

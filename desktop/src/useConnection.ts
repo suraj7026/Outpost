@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { environmentApi, nativeApp, recordedPreview, type EnvironmentId } from "./api";
 import type { Catalogue } from "./agent/types";
 import { Channel } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { ollamaCloudModels } from "./models";
 import { controlCommandBlocker } from './control-mode';
 import { mergeRecords, overlayLive, type LiveFrame } from "./live";
@@ -54,6 +55,7 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
   const connectedRef = useRef(false);
   const reconnectAttempt = useRef(0);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingLifecycleWake = useRef(false);
   const connectRef = useRef<(resume?: boolean) => Promise<void>>(async () => {});
   const authority = useRef({ connected, retired, pending: !!info?.pending || !!info?.pendingError });
   authority.current = { connected, retired, pending: !!info?.pending || !!info?.pendingError };
@@ -65,19 +67,19 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
       reconnectTimer.current = null;
     }
   }, []);
-  const scheduleReconnect = useCallback(() => {
+  const scheduleReconnect = useCallback((fast = false) => {
     if (!alive.current || paused.current || syncing.current || streamActive.current || connectedRef.current) return;
     if (reconnectTimer.current !== null) return;
-    const delay = nextReconnectDelay(reconnectAttempt.current);
-    reconnectAttempt.current += 1;
+    const delay = fast ? 1000 : nextReconnectDelay(reconnectAttempt.current);
+    if (!fast) reconnectAttempt.current += 1;
     reconnectTimer.current = setTimeout(() => {
       reconnectTimer.current = null;
       if (!alive.current || paused.current || syncing.current || streamActive.current || connectedRef.current) return;
       if (executing.current) {
-        reconnectAttempt.current = Math.max(0, reconnectAttempt.current - 1);
+        if (!fast) reconnectAttempt.current = Math.max(0, reconnectAttempt.current - 1);
         reconnectTimer.current = setTimeout(() => {
           reconnectTimer.current = null;
-          scheduleReconnect();
+          scheduleReconnect(fast);
         }, 1000);
         return;
       }
@@ -149,6 +151,8 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
     clearReconnectTimer();
     if (resume) reconnectAttempt.current = 0;
     const ticket = ++generation.current;
+    let backendConnecting = false;
+    pendingLifecycleWake.current = false;
     // A restored installation may rewind its ledger. Keep stale records visible,
     // but establish this lifecycle's cursor from its first authoritative snapshot.
     cursor.current = 0;
@@ -172,6 +176,7 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
       }
       if (nextInfo.lifecycle && nextInfo.lifecycle.state !== "connected") {
         paused.current = nextInfo.lifecycle.state === "paused";
+        backendConnecting = nextInfo.lifecycle.state === "connecting";
         setError(
           nextInfo.lifecycle.state === "needs_attention"
             ? nextInfo.lifecycle.error || "Saved server access needs attention."
@@ -251,7 +256,13 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
     finally {
       if (current(ticket)) {
         syncing.current = false; setConnecting(false);
-        if (!connectedRef.current && !paused.current && !streamActive.current) scheduleReconnect();
+        if (pendingLifecycleWake.current && !connectedRef.current && !paused.current && !streamActive.current) {
+          pendingLifecycleWake.current = false;
+          reconnectAttempt.current = 0;
+          void connectRef.current(false);
+        } else if (!connectedRef.current && !paused.current && !streamActive.current) {
+          scheduleReconnect(backendConnecting);
+        }
       }
     }
   }, [api, current, refresh, refreshInfo, refreshAgent, environmentId, retired, clearReconnectTimer, scheduleReconnect]);
@@ -269,6 +280,29 @@ export function useConnection(environmentId: EnvironmentId = null, route = "", r
       void api.disconnect().catch(() => {});
     };
   }, [connect, api, route, clearReconnectTimer]);
+  useEffect(() => {
+    if (!nativeApp() || recordedPreview() || environmentId === null) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ environmentId?: string; state?: string }>("outpost://lifecycle", event => {
+      if (!active || event.payload?.environmentId !== environmentId) return;
+      reconnectAttempt.current = 0;
+      if (!alive.current || paused.current || executing.current || streamActive.current || connectedRef.current) return;
+      if (syncing.current) {
+        pendingLifecycleWake.current = true;
+        return;
+      }
+      clearReconnectTimer();
+      void connectRef.current(false);
+    }).then(stop => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [environmentId, clearReconnectTimer]);
   useEffect(() => {
     const wake = () => {
       reconnectAttempt.current = 0;

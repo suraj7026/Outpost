@@ -26,7 +26,7 @@ function fixture(options) {
   return {
     cursor: 1, pending: !!options.pending, pendingError: options.pendingError ?? null, managed: !!options.managed,
     records: [
-      row('task', taskId, { goal: 'Response controls fixture', profile: 'code', state: options.state ?? 'running', provider: 'fixture-provider', model: 'initial-model' }, revision),
+      row('task', taskId, { goal: 'Response controls fixture', profile: options.profile ?? 'code', state: options.state ?? 'running', provider: 'fixture-provider', model: 'initial-model' }, revision),
       row('policy', taskId, { mode: 'full_control' }),
       row('message', 'history', { taskId, author: 'assistant', streaming: true,
         text: Array.from({ length: 40 }, (_, i) => `Synthetic paragraph ${i + 1}. Previously observed output remains readable while the task is active.`).join('\n\n') }, 1, 1),
@@ -97,13 +97,15 @@ if (wireCommand === 'server_update_status' || wireCommand === 'server_update_che
       if (command === 'send_command') {
         control.commands.push({ command: wireCommand, args: structuredClone(args) });
         if (state.offline || state.pending || state.pendingError) return unexpected('Mutation escaped read-only guard');
-        if (!['task.cancel', 'task.steer'].includes(args.kind)) return unexpected(`Unexpected mutation: ${args.kind}`);
+        if (!['task.cancel', 'task.steer', 'task.pause', 'task.resume'].includes(args.kind)) return unexpected(`Unexpected mutation: ${args.kind}`);
         const previous = state.records.find(record => record.kind === 'task' && record.id === args.id);
         if (!previous || previous.revision !== args.revision) return unexpected('Wrong task or revision');
         if (control.hold) await new Promise(resolve => control.releases.push(resolve));
         const next = structuredClone(previous);
         next.revision++;
         if (args.kind === 'task.cancel') next.data.state = 'cancelled';
+        if (args.kind === 'task.pause') next.data.state = 'paused';
+        if (args.kind === 'task.resume') next.data.state = 'running';
         state.records = state.records.map(record => record === previous ? next : record);
         state.cursor++;
         return next;
@@ -311,6 +313,18 @@ try {
           equal(dialogs.length, 2, 'Closed controls do not ask for confirmation again');
         });
       }
+
+      await scenario(engine, 'browser-stop-and-continue', { profile: 'browser' }, async (page, dialogs) => {
+        await bottom(page).click();
+        await page.getByRole('button', { name: 'Send & continue', exact: true }).waitFor();
+        check(await input(page).isEnabled(), 'Stop leaves the browser task composer open');
+        await input(page).fill('Keep going in this browser');
+        await bottom(page).click();
+        await page.waitForFunction(() => document.querySelector('.reply-composer textarea')?.value === '');
+        equal(await commands(page), [expectedCommand('task.pause'), expectedCommand('task.resume', { text: 'Keep going in this browser' }, revision + 1)],
+          'Stop pauses browser work and Send resumes without steering');
+        equal(dialogs, [], 'Stopping a browser task is resumable');
+      });
 
       for (const managed of [false, true]) {
         await scenario(engine, `steer-${managed ? 'selected-model' : 'unmanaged'}`, { managed }, async (page, dialogs) => {

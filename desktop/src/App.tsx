@@ -21,6 +21,7 @@ import {
   Search,
   Pin,
   PanelLeftClose,
+  PanelLeftOpen,
   SquareTerminal,
 } from "lucide-react";
 import { nativeApp, recordedPreview } from "./api";
@@ -290,7 +291,7 @@ export default function App({ connection, initialTask, initialPage = "home", ini
           setBrowserFullWindow(false);
           return;
         }
-        sidebar.dismiss();
+        if (sidebar.peek) sidebar.dismiss();
       }
       if (!(event.metaKey || event.ctrlKey)) return;
       if (event.key.toLowerCase() === "n") {
@@ -315,7 +316,7 @@ export default function App({ connection, initialTask, initialPage = "home", ini
     };
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [sidebar.visible, sidebar.pinned, narrow, browserFullWindow]);
+  }, [sidebar.visible, sidebar.pinned, sidebar.peek, sidebar.expanded, narrow, browserFullWindow]);
   const select = (id: string, settingsPath?: string) => {
     if (!mounted.current) return;
     dismissHistory();
@@ -342,48 +343,130 @@ export default function App({ connection, initialTask, initialPage = "home", ini
     <div
       data-tauri-drag-region
       data-browser-full={browserFullWindow ? "true" : undefined}
-      className={`app-shell web-shell ${nativeApp() && navigator.userAgent.includes("Macintosh") ? "desktop-window" : ""} ${narrow ? "sidebar-overlay" : "sidebar-push"} ${sidebar.present ? "sidebar-present" : ""} ${sidebar.visible ? "sidebar-visible" : "sidebar-hidden"}`}
+      className={`app-shell web-shell ${nativeApp() && navigator.userAgent.includes("Macintosh") ? "desktop-window" : ""} ${narrow ? "sidebar-overlay" : "sidebar-push"} ${sidebar.present ? "sidebar-present" : ""} ${sidebar.compact ? "sidebar-compact" : ""} ${sidebar.visible ? "sidebar-visible" : "sidebar-hidden"}`}
     >
-        {!sidebar.docked && !browserFullWindow && <button className="sidebar-edge" aria-label="Show sidebar" aria-controls="app-sidebar" aria-expanded={sidebar.visible} onPointerEnter={() => { sidebar.enter(); sidebar.reveal(); }} onPointerLeave={sidebar.leave} onClick={() => sidebar.reveal(true)} onFocus={() => sidebar.reveal(true)} />}
-        <aside className="web-sidebar" id="app-sidebar" ref={sidebar.panel} inert={!sidebar.visible} aria-hidden={!sidebar.visible} data-motion={sidebar.settled && sidebar.visible ? "open" : sidebar.visible ? "opening" : sidebar.present ? "closing" : "closed"} onPointerEnter={sidebar.enter} onPointerLeave={sidebar.leave} onPointerDownCapture={sidebar.pointerInteraction} onFocusCapture={sidebar.focus} onBlurCapture={() => requestAnimationFrame(sidebar.blur)}>
-          <div className="sidebar-chrome" data-tauri-drag-region>
-            <button className="icon-button" aria-label={sidebar.pinned ? "Collapse sidebar" : "Pin sidebar"} aria-controls="app-sidebar" title={sidebar.pinned ? "Collapse sidebar (⌘B)" : "Pin sidebar · keep open"} onClick={sidebar.pinned ? sidebar.close : sidebar.pin}>{sidebar.pinned ? <PanelLeftClose size={16} /> : <Pin size={15} />}</button>
-          </div>
+        {narrow && !browserFullWindow && <button className="sidebar-edge" aria-label="Show sidebar" aria-controls="app-sidebar" aria-expanded={sidebar.visible} onClick={() => sidebar.reveal(true)} onFocus={() => sidebar.reveal(true)} />}
+        <aside className={`web-sidebar ${sidebar.compact ? "web-sidebar-compact" : ""}`} id="app-sidebar" ref={sidebar.panel} inert={!sidebar.visible} aria-hidden={!sidebar.visible} data-compact={sidebar.compact ? "true" : undefined} data-motion={sidebar.settled && sidebar.visible ? "open" : sidebar.visible ? "opening" : sidebar.present ? "closing" : "closed"} onPointerDownCapture={sidebar.pointerInteraction} onFocusCapture={sidebar.focus} onBlurCapture={() => requestAnimationFrame(sidebar.blur)}>
+          {sidebar.compact ? (
+            <div className="compact-sidebar-rail">
+              <div className="compact-traffic-lights" data-tauri-drag-region />
+              <div className="compact-rail-top">
+                <button
+                  className="compact-rail-button"
+                  aria-controls="app-sidebar"
+                  title="Expand sidebar (⌘B)"
+                  onClick={sidebar.expand}
+                >
+                  <PanelLeftOpen size={17} aria-hidden="true" />
+                  <span className="sr-only">Expand sidebar</span>
+                </button>
+                <button
+                  className="compact-rail-button"
+                  title="New task (⌘N)"
+                  onClick={() => select("home")}
+                >
+                  <Plus size={17} aria-hidden="true" />
+                  <span className="sr-only">New task</span>
+                </button>
+                <nav className="compact-rail-nav" aria-label="Main navigation">
+                  <button
+                    className="compact-rail-button"
+                    title="Tasks"
+                    aria-current={!history && (selection === "home" || !!selectedTask) ? "page" : undefined}
+                    onClick={() => select("home")}
+                  >
+                    <ClipboardList size={17} aria-hidden="true" />
+                    <span className="sr-only">Tasks</span>
+                  </button>
+                  <button
+                    className="compact-rail-button"
+                    title="Machines"
+                    aria-current={!history && selection === "machines" ? "page" : undefined}
+                    onClick={() => select("machines")}
+                  >
+                    <Server size={17} aria-hidden="true" />
+                    <span className="sr-only">Machines</span>
+                    <ServerUpdateIndicator navigation />
+                  </button>
+                  <button
+                    className="compact-rail-button"
+                    title="All chats"
+                    aria-current={history ? "page" : undefined}
+                    onClick={showHistory}
+                  >
+                    <MessageSquare size={17} aria-hidden="true" />
+                    <span className="sr-only">All chats</span>
+                  </button>
+                </nav>
+              </div>
+              <div className="compact-rail-spacer" data-tauri-drag-region />
+              <div className="compact-rail-bottom">
+                {sidebar.nativeError && <p className="sr-only" role="status">{sidebar.nativeError}</p>}
+                <button
+                  className="compact-rail-button"
+                  title="Find a task (⌘K)"
+                  onClick={() => {
+                    setSearchOpen(true);
+                    sidebar.reveal(true);
+                    requestAnimationFrame(() => document.getElementById("task-search")?.focus());
+                  }}
+                >
+                  <Search size={17} aria-hidden="true" />
+                  <span className="sr-only">Find a task</span>
+                </button>
+                <button
+                  className="compact-rail-button connection-nav"
+                  title="Settings"
+                  aria-current={!history && selection === "connection" ? "page" : undefined}
+                  onClick={() => select("connection")}
+                >
+                  <Settings size={17} aria-hidden="true" />
+                  <span className="sr-only">Settings</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="sidebar-chrome" data-tauri-drag-region>
+                <button className="icon-button" aria-label={sidebar.pinned ? "Collapse sidebar" : "Pin sidebar"} aria-controls="app-sidebar" title={sidebar.pinned ? "Collapse sidebar (⌘B)" : "Pin sidebar · keep open"} onClick={sidebar.pinned ? sidebar.close : sidebar.pin}>{sidebar.pinned ? <PanelLeftClose size={16} /> : <Pin size={15} />}</button>
+              </div>
 
-          <button className="new-task-button" onClick={() => select("home")}>
-            <Plus size={16} />
-            New task <span className="shortcut">⌘ N</span>
-          </button>
-          <div className="sidebar-content">
-          <nav aria-label="Main navigation">
-            {navigation.map((item) => (
-              <button
-                key={item.id}
-                aria-current={!history && (selection === item.id || (item.id === "home" && selectedTask)) ? "page" : undefined}
-                onClick={() => select(item.id)}
-              >
-                <item.glyph size={16} />
-                {item.title}{item.id === "machines" && <ServerUpdateIndicator navigation />}
-
+              <button className="new-task-button" onClick={() => select("home")}>
+                <Plus size={16} />
+                New task <span className="shortcut">⌘ N</span>
               </button>
-            ))}
-            <button aria-current={history ? "page" : undefined} onClick={showHistory}><MessageSquare size={16} />All chats</button>
-          </nav>
-          <div className="sidebar-section"><span>Chats by server</span><button className="icon-button" aria-label="Find a task" title="Find a task" onClick={() => setSearchOpen(!searchOpen)}><Search size={14} /></button></div>
-          {searchOpen && <input id="task-search" className="task-search" aria-label="Find a task" placeholder="Find a task…" value={taskSearch} onChange={(event) => setTaskSearch(event.target.value)} autoFocus />}
-          <SidebarHistory groups={groups} connections={connections} selectedServer={connection.environmentId} selectedTask={!history ? selectedTask?.id : undefined} search={taskSearch} open={openChat} />
-          </div>
-          <div className="sidebar-bottom">{sidebar.nativeError && <p role="status">{sidebar.nativeError}</p>}{recordedPreview() && <p>Recorded server preview</p>}
-          <button
-            className="connection-nav"
-            aria-label="Settings"
-            aria-current={!history && selection === "connection" ? "page" : undefined}
-            onClick={() => select("connection")}
-          >
-            <Settings size={16} aria-hidden="true" /><span>Settings</span><ChevronRight size={14} aria-hidden="true" />
-          </button></div>
+              <div className="sidebar-content">
+              <nav aria-label="Main navigation">
+                {navigation.map((item) => (
+                  <button
+                    key={item.id}
+                    aria-current={!history && (selection === item.id || (item.id === "home" && selectedTask)) ? "page" : undefined}
+                    onClick={() => select(item.id)}
+                  >
+                    <item.glyph size={16} />
+                    {item.title}{item.id === "machines" && <ServerUpdateIndicator navigation />}
+
+                  </button>
+                ))}
+                <button aria-current={history ? "page" : undefined} onClick={showHistory}><MessageSquare size={16} />All chats</button>
+              </nav>
+              <div className="sidebar-section"><span>Chats by server</span><button className="icon-button" aria-label="Find a task" title="Find a task" onClick={() => setSearchOpen(!searchOpen)}><Search size={14} /></button></div>
+              {searchOpen && <input id="task-search" className="task-search" aria-label="Find a task" placeholder="Find a task…" value={taskSearch} onChange={(event) => setTaskSearch(event.target.value)} autoFocus />}
+              <SidebarHistory groups={groups} connections={connections} selectedServer={connection.environmentId} selectedTask={!history ? selectedTask?.id : undefined} search={taskSearch} open={openChat} />
+              </div>
+              <div className="sidebar-bottom">{sidebar.nativeError && <p role="status">{sidebar.nativeError}</p>}{recordedPreview() && <p>Recorded server preview</p>}
+              <button
+                className="connection-nav"
+                aria-label="Settings"
+                aria-current={!history && selection === "connection" ? "page" : undefined}
+                onClick={() => select("connection")}
+              >
+                <Settings size={16} aria-hidden="true" /><span>Settings</span><ChevronRight size={14} aria-hidden="true" />
+              </button></div>
+            </>
+          )}
         </aside>
-      <div data-owner-id={connection.environmentId ?? "legacy"} className={`main-shell ${selectedTask && !history ? "task-active" : ""}`} tabIndex={-1} onPointerDown={() => { if (!sidebar.docked) sidebar.dismiss(); }}>
+      <div data-owner-id={connection.environmentId ?? "legacy"} className={`main-shell ${selectedTask && !history ? "task-active" : ""}`} tabIndex={-1} onPointerDown={() => { if (sidebar.peek) sidebar.dismiss(); }}>
 
         {status?.error && (
           <div className="connection-error" role="alert">

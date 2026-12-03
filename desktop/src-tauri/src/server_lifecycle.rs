@@ -1,7 +1,7 @@
 //! Restores saved SSH access only. Never installs, enrolls, dispatches or retries commands.
 
 use super::*;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 impl Setup {
     pub(crate) fn restore_bindings(&self, registry: &environments::Registry) -> Result<(), String> {
@@ -160,6 +160,7 @@ async fn supervise(app: tauri::AppHandle, environment: String, setup_id: String)
     let mut next = Instant::now();
     let mut attempts = 0;
     let mut blocked = false;
+    let mut last_state: Option<String> = None;
     let mut wake = setup.wake_generation.load(Ordering::SeqCst);
     while !setup.closed.load(Ordering::SeqCst) {
         let registry = app.state::<environments::Registry>();
@@ -178,6 +179,7 @@ async fn supervise(app: tauri::AppHandle, environment: String, setup_id: String)
             next = Instant::now();
             attempts = 0;
             blocked = false;
+            last_state = None;
         }
         let current_wake = setup.wake_generation.load(Ordering::SeqCst);
         if wake != current_wake {
@@ -189,18 +191,24 @@ async fn supervise(app: tauri::AppHandle, environment: String, setup_id: String)
         }
         if binding.paused {
             let _ = registry.set_lifecycle(&environment, "paused", None);
+            last_state = Some("paused".into());
         } else if !blocked && Instant::now() >= next {
             match setup.recover_saved(&registry, &environment, &binding).await {
-                Ok(_) => {
+                Ok(changed) => {
                     attempts = 0;
-                    let recheck_secs = if registry
+                    let state = registry
                         .lifecycle(&environment)
                         .ok()
                         .flatten()
-                        .and_then(|v| v["state"].as_str().map(str::to_owned))
-                        .as_deref()
-                        == Some("update_required")
-                    {
+                        .and_then(|v| v["state"].as_str().map(str::to_owned));
+                    if changed || state != last_state {
+                        last_state = state.clone();
+                        let _ = app.emit(
+                            "outpost://lifecycle",
+                            json!({ "environmentId": environment, "state": state }),
+                        );
+                    }
+                    let recheck_secs = if state.as_deref() == Some("update_required") {
                         3
                     } else {
                         10
@@ -210,15 +218,20 @@ async fn supervise(app: tauri::AppHandle, environment: String, setup_id: String)
                 Err(error) => {
                     attempts += 1;
                     blocked = !retryable(&error);
-                    let _ = registry.set_lifecycle(
-                        &environment,
-                        if blocked {
-                            "needs_attention"
-                        } else {
-                            "retrying"
-                        },
-                        Some(error),
-                    );
+                    let status = if blocked {
+                        "needs_attention"
+                    } else {
+                        "retrying"
+                    };
+                    let _ = registry.set_lifecycle(&environment, status, Some(error));
+                    let next_state = Some(status.to_owned());
+                    if blocked && next_state != last_state {
+                        last_state = next_state;
+                        let _ = app.emit(
+                            "outpost://lifecycle",
+                            json!({ "environmentId": environment, "state": status }),
+                        );
+                    }
                     next = Instant::now() + retry_delay(attempts, &environment);
                 }
             }

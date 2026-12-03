@@ -165,10 +165,15 @@ export function registerOllamaAccess(runtime: ModelRuntime, base: Provider, veri
   runtimes.set(runtime, verifier);
   runtime.registerNativeProvider(ollamaApiKeyProvider(base, verifier));
 }
-export async function refreshOllamaModels(runtime: ModelRuntime) {
+export async function refreshOllamaModels(runtime: ModelRuntime, signal?: AbortSignal) {
   if (!runtimes.has(runtime)) return false;
   try {
-    const result = await runtime.refresh({ providers: ['ollama-cloud'], allowNetwork: true, signal: AbortSignal.timeout(15000) });
+    const timeout = AbortSignal.timeout(15000);
+    const result = await runtime.refresh({
+      providers: ['ollama-cloud'],
+      allowNetwork: true,
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+    });
     return result.aborted || result.errors.has('ollama-cloud');
   } catch { return true; }
 }

@@ -59,6 +59,7 @@ export default function TaskView({
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [runExpanded, setRunExpanded] = useState(false);
   const [handingBack, setHandingBack] = useState(false);
+  const [browserResumeError, setBrowserResumeError] = useState('');
   const [reloadingTab, setReloadingTab] = useState(false);
   const [takingControl, setTakingControl] = useState(false);
   const runTrigger = useRef<HTMLButtonElement | null>(null);
@@ -136,9 +137,14 @@ export default function TaskView({
   const browserActive = ['starting', 'running', 'idle'].includes(browserState);
   const browserCrashed = browserActive && Boolean(browserSession?.data.crashed);
   const browserShowNonce = browserSession?.data.showNonce;
+  const browserLayout = browserSession ? text(browserSession, 'layout') : '';
+  const browserLayoutNonce = browserSession?.data.layoutNonce;
   const browserVisible = browserActive && browserSession?.data.visible === true;
   const browserLeaseState = browserControlRecord ? text(browserControlRecord, 'state') : '';
   const browserLeaseExpiresAt = typeof browserControlRecord?.data.expiresAt === 'number' ? browserControlRecord.data.expiresAt : 0;
+  useEffect(() => {
+    setBrowserResumeError('');
+  }, [browserLeaseState, browserSession?.data.url]);
   const [leaseNow, setLeaseNow] = useState(() => Date.now());
   useEffect(() => {
     setLeaseNow(Date.now());
@@ -161,18 +167,33 @@ export default function TaskView({
   );
   const hasBrowser = Boolean(connection.runtime?.browserDirect || browserSession);
   const seenBrowserShow = useRef(browserShowNonce);
+  const seenBrowserLayout = useRef(browserLayoutNonce);
   const seenBrowserHandoff = useRef<string | undefined>(undefined);
   const browserHandoffId = browserHumanNotice?.id;
   useEffect(() => {
     const show = browserVisible && typeof browserShowNonce === 'number' && browserShowNonce > 0 &&
       browserShowNonce !== seenBrowserShow.current;
+    const layoutChanged = browserActive && typeof browserLayoutNonce === 'number' && browserLayoutNonce > 0 &&
+      browserLayoutNonce !== seenBrowserLayout.current;
     const handoff = browserHandoffId && browserHandoffId !== seenBrowserHandoff.current;
     seenBrowserShow.current = browserShowNonce;
+    seenBrowserLayout.current = browserLayoutNonce;
     seenBrowserHandoff.current = browserHandoffId;
-    if ((show || handoff) && !browserFullWindow) {
+    if (show) {
+      const targetFull = browserLayout === 'fullscreen' ? true : browserLayout === 'vertical' ? false : browserFullWindow;
+      openBrowser(targetFull);
+    } else if (handoff && !browserFullWindow) {
       openBrowser();
+    } else if (
+      layoutChanged &&
+      resourcesOpen &&
+      resourcePane === 'files' &&
+      workspaceTab === 'browser' &&
+      (browserLayout === 'fullscreen' || browserLayout === 'vertical')
+    ) {
+      setFullWindow(browserLayout === 'fullscreen');
     }
-  }, [browserVisible, browserShowNonce, browserHandoffId, browserFullWindow, openBrowser]);
+  }, [browserActive, browserVisible, browserShowNonce, browserLayout, browserLayoutNonce, browserHandoffId, browserFullWindow, openBrowser, resourcesOpen, resourcePane, workspaceTab, setFullWindow]);
   const selectedRun = useMemo(() => {
     let selected: SubagentRun | null = null;
     for (const record of related) {
@@ -222,8 +243,9 @@ export default function TaskView({
     await connection.command('task.resume', task.id, task.revision, resumePayload);
   }, [connection, modeError, mutationBlocked, policyBlocker, resumable, resumePayload, task.id, task.revision]);
 
-  const handBackAndContinue = useCallback(async () => {
-    if (handingBack || mutationBlocked) return;
+  const handBackAndContinue = useCallback(async (instruction?: { text: string; modelRef?: ModelRef }) => {
+    if (handingBack || mutationBlocked) return false;
+    setBrowserResumeError('');
     setHandingBack(true);
     try {
       const latest = await connection.api.query<{
@@ -242,25 +264,38 @@ export default function TaskView({
         latest.control.holder === (connection.info?.deviceId ?? '') &&
         ['pending', 'human'].includes(latest.control.state)
       ) {
-        const res = await connection.api.browserRequest<{ resumed?: boolean }>({
+        const res = await connection.api.browserRequest<{ resumed?: boolean; blocked?: string }>({
           type: 'release',
           taskId: task.id,
           epoch: latest.controlEpoch,
           leaseId: latest.control.leaseId,
-          resume: !modelSwitched,
-        }).catch(() => null);
-        alreadyResumed = Boolean(res?.resumed);
+          resume: !!instruction || !modelSwitched,
+          ...(instruction ? { instruction } : {}),
+        });
+        if (res.blocked) {
+          setBrowserResumeError(res.blocked);
+          return false;
+        }
+        alreadyResumed = Boolean(res.resumed);
+      }
+      if (instruction) {
+        if (!alreadyResumed) setBrowserResumeError('Outpost could not accept the message and return browser control. Your draft is still here.');
+        return alreadyResumed;
       }
       if (!alreadyResumed && resumable && !policyBlocker && !modeError) {
         await connection.command('task.resume', task.id, task.revision, resumePayload);
       }
+    } catch (error) {
+      setBrowserResumeError(error instanceof Error ? error.message : 'Browser control could not be returned.');
     } finally {
       setHandingBack(false);
     }
+    return false;
   }, [connection, handingBack, modeError, modelSwitched, mutationBlocked, policyBlocker, resumable, resumePayload, task.id, task.revision]);
 
   const reloadBrowserAndContinue = useCallback(async () => {
     if (reloadingTab || mutationBlocked) return;
+    setBrowserResumeError('');
     setReloadingTab(true);
     try {
       const latest = await connection.api.query<{ controlEpoch?: string }>('browser.frame', { taskId: task.id, includeImage: false }).catch(() =>
@@ -268,17 +303,23 @@ export default function TaskView({
       );
       let alreadyResumed = false;
       if (latest?.controlEpoch) {
-        const res = await connection.api.browserRequest<{ resumed?: boolean }>({
+        const res = await connection.api.browserRequest<{ resumed?: boolean; blocked?: string }>({
           type: 'reload',
           taskId: task.id,
           epoch: latest.controlEpoch,
           resume: resumable && !modelSwitched,
-        }).catch(() => null);
-        alreadyResumed = Boolean(res?.resumed);
+        });
+        if (res.blocked) {
+          setBrowserResumeError(res.blocked);
+          return;
+        }
+        alreadyResumed = Boolean(res.resumed);
       }
       if (!alreadyResumed && resumable && !policyBlocker && !modeError) {
         await connection.command('task.resume', task.id, task.revision, resumePayload);
       }
+    } catch (error) {
+      setBrowserResumeError(error instanceof Error ? error.message : 'The browser tab could not be reloaded.');
     } finally {
       setReloadingTab(false);
     }
@@ -333,6 +374,7 @@ export default function TaskView({
     if (editingQueueId && !editingQueueItem) setEditingQueueId(null);
   }, [editingQueueId, editingQueueItem]);
 
+  const browserTask = browserActive || text(task, 'profile') === 'browser';
   const primaryStops = runStatus.active && !reply.trim() && !editingQueueItem && !stopped;
   const willQueue = messageQueueEnabled && (
     runStatus.active ||
@@ -341,10 +383,11 @@ export default function TaskView({
     queued.length > 0
   );
   const steerHeld = browserLeaseLive || browserLeaseState === 'releasing' || state === 'waiting_for_approval';
-  const canSteerNow = Boolean(connection.runtime?.steerAndRestart && messageQueueEnabled && !steerHeld);
-  const sendRestarts = canSteerNow && (resumable || (willQueue && modelSwitched));
+  const sendContinues = browserHeldByMe || (resumable && !steerHeld);
+  const canSteerNow = Boolean(connection.runtime?.steerAndRestart && messageQueueEnabled && !steerHeld && !sendContinues);
+  const sendRestarts = canSteerNow && willQueue && modelSwitched;
   const sendLabel = primaryStops ? 'Stop task' : editingQueueItem ? 'Save queued message'
-    : sendRestarts ? (resumable ? 'Send & continue' : 'Send & restart') : willQueue ? 'Queue message' : 'Send message';
+    : sendContinues ? 'Send & continue' : sendRestarts ? 'Send & restart' : willQueue ? 'Queue message' : 'Send message';
   useEffect(() => {
     setContextCopy('idle');
     if (copyResetTimer.current !== null) {
@@ -401,8 +444,12 @@ export default function TaskView({
     const result = await connection.command('task.resume', task.id, task.revision, payload);
     if (result) scroll.jumpToLatest();
   };
-  const cancel = () => {
+  const stop = () => {
     if (mutationBlocked || stopped) return;
+    if (browserTask) {
+      if (state !== 'paused') void connection.command('task.pause', task.id, task.revision);
+      return;
+    }
     if (confirm('Cancel this task? Completed changes will not be undone.')) {
       void connection.command('task.cancel', task.id, task.revision);
     }
@@ -419,7 +466,7 @@ export default function TaskView({
     } finally { modeWriting.current = false; setChangingMode(false); }
   };
   const submit = async (delivery = sendRestarts ? 'steer' : 'follow_up') => {
-    if (!reply.trim() || stopped || mutationBlocked || policyBlocker || modeError || (managed && !selectedRef)) return;
+    if (!reply.trim() || stopped || mutationBlocked || handingBack || policyBlocker || modeError || (managed && !selectedRef)) return;
     const payload = {
       text: reply.trim(),
       ...(managed && selectedRef ? { modelRef: { providerId: selectedRef.providerId, modelId: selectedRef.modelId } } : {}),
@@ -427,6 +474,16 @@ export default function TaskView({
     if (editingQueueItem) {
       const result = await connection.command('task.queue.update', editingQueueItem.id, editingQueueItem.revision, payload);
       if (result) { setReply(''); setEditingQueueId(null); }
+      return;
+    }
+    if (sendContinues) {
+      const sent = browserHeldByMe
+        ? await handBackAndContinue(payload)
+        : await connection.command('task.resume', task.id, task.revision, payload);
+      if (sent) {
+        setReply(current => current.trim() === payload.text ? '' : current);
+        scroll.jumpToLatest();
+      }
       return;
     }
     if (messageQueueEnabled) {
@@ -597,7 +654,7 @@ export default function TaskView({
                       {blockerNotice.badge}
                     </span>
                   </div>
-                  <p>{blockerNotice.body}</p>
+                  <p>{browserResumeError || blockerNotice.body}</p>
                   {'technical' in blockerNotice && blockerNotice.technical && (
                     <details className="task-status-technical">
                       <summary><ChevronRight size={12} className="disclosure" aria-hidden="true" />Technical details</summary>
@@ -665,7 +722,7 @@ export default function TaskView({
         </div>
         <div className="composer-stack reply-composer-stack">
           <ComposerRunContext.Provider value={{
-            controls: <TaskRunControls terminal={<button ref={terminalButton} type="button" className="composer-terminal" aria-label="Terminal" title="Terminal" aria-expanded={terminalOpen} aria-controls="chat-server-terminal" onClick={() => setTerminalOpen(open => !open)}><SquareTerminal size={18} aria-hidden="true" /></button>} status={runStatus} taskState={state} following={scroll.following} unseen={scroll.unseen} onJump={scroll.jumpToLatest} onStop={cancel} canStop={!stopped && !primaryStops} disabled={mutationBlocked}
+            controls: <TaskRunControls terminal={<button ref={terminalButton} type="button" className="composer-terminal" aria-label="Terminal" title="Terminal" aria-expanded={terminalOpen} aria-controls="chat-server-terminal" onClick={() => setTerminalOpen(open => !open)}><SquareTerminal size={18} aria-hidden="true" /></button>} status={runStatus} taskState={state} following={scroll.following} unseen={scroll.unseen} onJump={scroll.jumpToLatest} onStop={stop} canStop={!stopped && !primaryStops && !(browserTask && state === 'paused')} disabled={mutationBlocked}
               review={attention.first && <button type="button" className="review-shortcut" onClick={() => attention.first && reviewAction(attention.first)}>Review ({attention.total})</button>} />,
           }}>
             {contextBar}
@@ -698,7 +755,7 @@ export default function TaskView({
                 </button>
               </div>
             )}
-            <textarea ref={composerInput} aria-label="Message Outpost" placeholder={stopped ? 'This task is closed. Start a new task to continue.' : editingQueueItem ? 'Edit queued message…' : sendRestarts ? 'Give Outpost the next step…' : willQueue ? 'Queue a follow-up…' : 'Ask a follow-up, or give Outpost the next step…'} value={reply}
+            <textarea ref={composerInput} aria-label="Message Outpost" placeholder={stopped ? 'This task is closed. Start a new task to continue.' : editingQueueItem ? 'Edit queued message…' : sendContinues || sendRestarts ? 'Give Outpost the next step…' : willQueue ? 'Queue a follow-up…' : 'Ask a follow-up, or give Outpost the next step…'} value={reply}
               onChange={event => setReply(event.target.value)} onKeyDown={event => {
                 if (event.key === 'Escape' && editingQueueItem) { event.preventDefault(); setEditingQueueId(null); setReply(''); return; }
                 if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void submit(); }
@@ -721,8 +778,8 @@ export default function TaskView({
               <div className="composer-model-control">{managed ? <ModelPicker catalogue={connection.agentCatalogue} value={selectedRef} onChange={setModelRef} disabled={mutationBlocked || stopped} /> : <span className="composer-model" title={text(task, 'model') || connection.runtime?.model || 'Server default'}>{modelDisplayName(text(task, 'model') || connection.runtime?.model || 'Server default')}</span>}</div>
               <button type="button" className="send-button" data-action={primaryStops ? 'stop' : 'send'}
                 aria-label={sendLabel} title={sendLabel}
-                onClick={() => { if (primaryStops) cancel(); else void submit(); }}
-                disabled={mutationBlocked || stopped || (!primaryStops && (!reply.trim() || !!policyBlocker || !!modeError || (managed && !selectedRef)))}>
+                onClick={() => { if (primaryStops) stop(); else void submit(); }}
+                disabled={mutationBlocked || stopped || handingBack || (!primaryStops && (!reply.trim() || !!policyBlocker || !!modeError || (managed && !selectedRef)))}>
                 {primaryStops ? <Square size={14} aria-hidden="true" /> : editingQueueItem ? <Check size={16} aria-hidden="true" /> : <ArrowUp size={17} aria-hidden="true" />}
               </button>
             </div>

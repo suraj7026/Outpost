@@ -92,6 +92,8 @@ export class SessionBackground {
   private unsubscribe: () => void;
   private attention = false;
   private cancelling = false;
+  private cancelInFlight: Promise<boolean> | undefined;
+  private pendingRequests = new Set<() => void>();
   constructor(private events: EventBus, readonly enabled: boolean,
     private inspectOwned: typeof inspectNativeSessionWork = inspectNativeSessionWork) {
     if (enabled) installSessionLiveness();
@@ -139,15 +141,26 @@ export class SessionBackground {
     } catch { this.attention = true; return true; }
   }
   private request(method: 'status' | 'stop', params?: { id: string }) {
+    if (this.released) return Promise.reject(managementError('native_work_released'));
     const requestId = randomUUID();
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => { unsubscribe(); reject(managementError('native_work_rpc_timeout')); }, 1000);
+      const cleanup = () => {
+        clearTimeout(timer);
+        unsubscribe();
+        this.pendingRequests.delete(abortPending);
+      };
+      const abortPending = () => {
+        cleanup();
+        reject(managementError('native_work_released'));
+      };
+      const timer = setTimeout(() => { cleanup(); reject(managementError('native_work_rpc_timeout')); }, 1000);
       const unsubscribe = this.events.on(`subagents:rpc:v1:reply:${requestId}`, raw => {
-        clearTimeout(timer); unsubscribe();
+        cleanup();
         const reply = replySchema.safeParse(raw);
         if (!reply.success || reply.data.requestId !== requestId || !reply.data.success) reject(managementError('native_work_rpc_failed'));
         else resolve(reply.data.data);
       });
+      this.pendingRequests.add(abortPending);
       this.events.emit('subagents:rpc:v1:request', { version: 1, requestId, method, ...(params ? { params } : {}) });
     });
   }
@@ -243,19 +256,30 @@ export class SessionBackground {
     }
     return { drained: true, remaining: [] };
   }
-  async cancel(timeoutMs = 5000): Promise<boolean> {
-    if (!this.session) return true;
+  cancel(timeoutMs = 5000): Promise<boolean> {
+    if (this.released || !this.session) return Promise.resolve(true);
+    if (this.cancelInFlight) return this.cancelInFlight;
+    const work = this.runCancel(timeoutMs).finally(() => {
+      if (this.cancelInFlight === work) this.cancelInFlight = undefined;
+    });
+    this.cancelInFlight = work;
+    return work;
+  }
+  private async runCancel(timeoutMs: number): Promise<boolean> {
+    if (this.released || !this.session) return true;
     this.cancelling = true;
     const deadline = Date.now() + timeoutMs;
     try {
       // Pi's abort waits for idle; native before-settle hooks can be waiting on these children.
       // Request their cancellation concurrently, rather than waiting for parent abort first.
       const aborting = this.session.abort();
-      void aborting.catch(() => { this.attention = true; });
-      if (!this.enabled) { await within(aborting, deadline - Date.now()); return !this.active; }
+      void aborting.catch(() => { if (!this.released) this.attention = true; });
+      if (!this.enabled) { await within(aborting, deadline - Date.now()); return this.released || !this.active; }
       const requested = new Set<string>();
       do {
+        if (this.released) return true;
         const status = await within(this.status(), deadline - Date.now());
+        if (this.released) return true;
         const snapshot = status.asyncSnapshot;
         const active = snapshot.runs.filter(run => ['queued', 'running'].includes(run.state));
         for (const run of active) this.launched.add(run.id);
@@ -271,14 +295,22 @@ export class SessionBackground {
         await within(Promise.allSettled([...this.launched].filter(id => !requested.has(id)).map(async id => {
           await this.request('stop', { id }); requested.add(id);
         })), deadline - Date.now());
+        if (this.released) return true;
         if (!this.active) { await within(aborting, deadline - Date.now()); return true; }
         await within(delay(50), deadline - Date.now());
       } while (Date.now() < deadline);
-    } catch { this.attention = true; }
+    } catch { if (this.released) return true; this.attention = true; }
+    if (this.released) return true;
     if (this.active) this.attention = true;
     return !this.active;
   }
-  release() { this.released = true; this.trackedPids.clear(); this.unsubscribe(); }
+  release() {
+    this.released = true;
+    this.trackedPids.clear();
+    this.unsubscribe();
+    for (const abortPending of [...this.pendingRequests]) abortPending();
+    this.pendingRequests.clear();
+  }
 }
 
 const nativeTempDirectory = () => {
@@ -562,7 +594,7 @@ export class SessionWorkJournal {
     if (!this.needsAttention) return;
     this.scan();
   }
-  private indexSessionFiles(): Map<string, string> {
+  private indexSessionFiles(rootDir = this.root): Map<string, string> {
     const byId = new Map<string, string>();
     const scan = (dir: string, depth: number) => {
       if (depth > 3) return;
@@ -578,7 +610,7 @@ export class SessionWorkJournal {
         if (match) byId.set(match[1]!.toLowerCase(), full);
       }
     };
-    scan(this.root, 0);
+    scan(rootDir, 0);
     return byId;
   }
   private discoverNativeWork(receiptSessionIds: Map<string, string>) {
@@ -631,6 +663,20 @@ export class SessionWorkJournal {
     }
   }
   get needsAttention() { return this.unknown || [...this.unresolved].some(file => !this.owned.has(file)); }
+  needsAttentionForTask(taskSessionRoot: string): boolean {
+    const normalized = resolve(taskSessionRoot);
+    let taskUuids: Map<string, string> | undefined;
+    for (const entry of this.unresolved) {
+      if (this.owned.has(entry)) continue;
+      if (isAbsolute(entry)) {
+        if (entry === normalized || inside(normalized, entry)) return true;
+      } else {
+        taskUuids ??= this.indexSessionFiles(normalized);
+        if (taskUuids.has(entry.toLowerCase())) return true;
+      }
+    }
+    return false;
+  }
   get unresolvedSessions() { return [...this.unresolved]; }
   private path(sessionFile: string) { return join(this.directory, `${createHash('sha256').update(sessionFile).digest('hex')}.json`); }
   own(session: SessionIdentity) {

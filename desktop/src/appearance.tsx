@@ -258,7 +258,7 @@ export function AppearanceSettings({ appearance }: { appearance: Appearance }) {
           </div>
         </SettingRow>
         <AppearanceToggleRow title="Collapse sidebar" icon={<PanelLeft size={18} />} checked={appearance.sidebarCollapsed}
-          onChange={appearance.setSidebarCollapsed} description="Hover the left edge to reveal it. Pin it inside the sidebar, or use ⌘B." />
+          onChange={appearance.setSidebarCollapsed} description="Show a compact icon rail with vertical window controls. Expand it anytime with ⌘B." />
       </Section>
       {appearance.error && <p role="alert" className="error-text">{appearance.error}</p>}
     </div>

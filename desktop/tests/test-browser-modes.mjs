@@ -58,6 +58,7 @@ try {
         { tabId: 'beta', url: 'https://example.org/', title: 'Second tab', active: false, pointer: { x: 300, y: 260, action: 'hover', seq: 2, at: Date.now() } },
       ].map(tab => ({ ...tab, canGoBack: false, canGoForward: false, crashed: false, loading: false, document: 1, viewport: 0 }));
       let control = null;
+      let searchChallenge = false;
       window.__browserRequests = [];
       window.isTauri = true;
       window.__TAURI_INTERNALS__ = {
@@ -79,7 +80,14 @@ try {
               if (req.tabId) tabs.forEach(tab => { tab.active = tab.tabId === req.tabId; });
               return control;
             }
-            if (req.type === 'release') { control = { ...control, state: 'released' }; return { ...control, resumed: true }; }
+            if (req.type === 'input' && req.input?.action === 'navigate') {
+              searchChallenge = req.input.url.startsWith('https://www.google.com/search?');
+            }
+            if (req.type === 'release') {
+              if (searchChallenge) return { ...control, resumed: false, blocked: 'Google Search is still asking for human verification.' };
+              control = { ...control, state: 'released' };
+              return { ...control, resumed: true };
+            }
             return { applied: true };
           }
           if (command === 'query') {
@@ -108,7 +116,34 @@ try {
     assert.equal(await viewer.getByRole('textbox', { name: 'Search or enter a URL' }).getAttribute('readonly'), '');
     assert.equal(await viewer.locator(':scope > :first-child').getAttribute('class'), 'browser-tab-strip');
     const stage = viewer.locator('.browser-page-stage');
-    assert.ok((await stage.boundingBox()).height > 500);
+    const stageBounds = await stage.boundingBox();
+    assert.ok(stageBounds && stageBounds.height > 500);
+    const expectedSplitW = Math.max(480, Math.min(2560, Math.floor(Math.round(stageBounds.width) / 2) * 2));
+    const expectedSplitH = Math.max(400, Math.min(1600, Math.floor(Math.round(stageBounds.height) / 2) * 2));
+    // Viewing Pi's browser auto-resizes to exact visible stage viewport without needing Take control / leaseId
+    await page.waitForFunction(({ w, h }) => window.__browserRequests.some(request =>
+      request.type === 'resize' && !request.leaseId && request.layout === 'vertical' && request.width === w && request.height === h
+    ), { w: expectedSplitW, h: expectedSplitH });
+
+    // Browser size picker switches between Full screen and Split view, dynamically matching each viewport
+    await viewer.getByLabel('Browser size').click();
+    await viewer.getByRole('menuitemradio', { name: /Full screen/i }).click();
+    await page.locator('.workspace-panel-full').waitFor();
+    const fullBounds = await stage.boundingBox();
+    assert.ok(fullBounds && fullBounds.width >= width - 2);
+    const expectedFullW = Math.max(480, Math.min(2560, Math.floor(Math.round(fullBounds.width) / 2) * 2));
+    const expectedFullH = Math.max(400, Math.min(1600, Math.floor(Math.round(fullBounds.height) / 2) * 2));
+    await page.waitForFunction(({ w, h }) => window.__browserRequests.some(request =>
+      request.type === 'resize' && request.layout === 'fullscreen' && request.width === w && request.height === h
+    ), { w: expectedFullW, h: expectedFullH });
+
+    await viewer.getByLabel('Browser size').click();
+    await viewer.getByRole('menuitemradio', { name: /Split view/i }).click();
+    await page.locator('.workspace-panel-full').waitFor({ state: 'hidden' });
+    await page.waitForFunction(({ w, h }) => window.__browserRequests.filter(request =>
+      request.type === 'resize' && request.layout === 'vertical' && request.width === w && request.height === h
+    ).length >= 2, { w: expectedSplitW, h: expectedSplitH });
+
     const agentCursor = stage.locator('.browser-agent-cursor');
     await agentCursor.waitFor({ state: 'visible' });
     const cursorTransform = await agentCursor.evaluate(el => getComputedStyle(el).transform);
@@ -138,6 +173,12 @@ try {
     await address.fill('outpost browser');
     await address.press('Enter');
     await page.waitForFunction(() => window.__browserRequests.some(request => request.input?.url === 'https://www.google.com/search?q=outpost+browser'));
+    await viewer.getByRole('button', { name: 'Return to agent', exact: true }).click();
+    await viewer.getByRole('alert').getByText('Google Search is still asking for human verification.').waitFor();
+    assert.equal(await viewer.getByRole('tab', { name: 'Second tab' }).getAttribute('aria-selected'), 'true');
+    await address.fill('https://drive.google.com/');
+    await address.press('Enter');
+    await page.waitForFunction(() => window.__browserRequests.some(request => request.input?.url === 'https://drive.google.com/' && request.tabId === 'beta'));
     await viewer.getByRole('button', { name: 'Return to agent', exact: true }).click();
     await viewer.getByRole('button', { name: 'Take control', exact: true }).waitFor();
     assert.deepEqual(errors, []);

@@ -343,7 +343,13 @@ try {
   await page.evaluate(() => window.__queueTest.pause());
   await composer.fill('Continue after the timeout');
   await page.getByRole('button', { name: 'Send & continue' }).click();
-  assert.equal(await page.evaluate(() => window.__queueTest.commands.at(-1).payload.delivery), 'steer');
+  assert.deepEqual(await page.evaluate(() => {
+    const { kind, payload } = window.__queueTest.commands.at(-1);
+    return { kind, payload };
+  }), {
+    kind: 'task.resume',
+    payload: { text: 'Continue after the timeout', modelRef: { providerId: 'prov-a', modelId: 'model-a' } },
+  });
 
   await page.getByRole('button', { name: 'Copy task context' }).click();
   const handoff = await page.evaluate(() => navigator.clipboard.readText());

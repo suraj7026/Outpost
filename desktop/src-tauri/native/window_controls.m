@@ -4,6 +4,7 @@
 @interface OutpostWindowControls : NSObject
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic) BOOL visible;
+@property(nonatomic) BOOL vertical;
 @property(nonatomic) BOOL applying;
 @property(nonatomic) BOOL reapplyScheduled;
 @property(nonatomic) NSPoint anchor;
@@ -77,14 +78,28 @@
     if (self.visible) {
         NSView *content = window.contentView;
         NSRect frame = container.frame;
-        frame.size.height = self.anchor.y + close.frame.size.height / 2 + 8;
-        frame.size.width = self.anchor.x + self.spacing * 2 + close.frame.size.width + 12;
+        if (self.vertical) {
+            frame.size.height = self.anchor.y + self.spacing * 2 + zoom.frame.size.height / 2 + 8;
+            frame.size.width = self.anchor.x + close.frame.size.width / 2 + 12;
+        } else {
+            frame.size.height = self.anchor.y + close.frame.size.height / 2 + 8;
+            frame.size.width = self.anchor.x + self.spacing * 2 + close.frame.size.width + 12;
+        }
         frame.origin.y = container.superview.flipped ? 0 : NSHeight(container.superview.bounds) - frame.size.height;
         if (!NSEqualRects(container.frame, frame)) container.frame = frame;
+        if (close.superview && !NSEqualRects(close.superview.frame, container.bounds)) {
+            close.superview.frame = container.bounds;
+        }
         for (NSUInteger index = 0; index < buttons.count; index++) {
             NSButton *button = buttons[index];
-            NSRect target = NSMakeRect(self.anchor.x + index * self.spacing,
-                content.flipped ? self.anchor.y - button.frame.size.height / 2 : NSHeight(content.bounds) - self.anchor.y - button.frame.size.height / 2,
+            CGFloat targetX = self.vertical
+                ? self.anchor.x - button.frame.size.width / 2
+                : self.anchor.x + index * self.spacing;
+            CGFloat centerY = self.vertical
+                ? self.anchor.y + index * self.spacing
+                : self.anchor.y;
+            NSRect target = NSMakeRect(targetX,
+                content.flipped ? centerY - button.frame.size.height / 2 : NSHeight(content.bounds) - centerY - button.frame.size.height / 2,
                 button.frame.size.width, button.frame.size.height);
             NSRect local = [button.superview convertRect:target fromView:content];
             if (!NSEqualRects(button.frame, local)) button.frame = local;
@@ -94,7 +109,7 @@
 }
 @end
 
-void outpost_set_window_controls(void *pointer, bool visible, double x, double centerY) {
+void outpost_set_window_controls(void *pointer, bool visible, double x, double centerY, bool vertical) {
     NSWindow *window = (__bridge NSWindow *)pointer;
     static char controlsKey;
     OutpostWindowControls *controls = objc_getAssociatedObject(window, &controlsKey);
@@ -103,6 +118,7 @@ void outpost_set_window_controls(void *pointer, bool visible, double x, double c
         objc_setAssociatedObject(window, &controlsKey, controls, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     controls.visible = visible;
+    controls.vertical = vertical;
     controls.anchor = NSMakePoint(x, centerY);
     // AppKit may restore its default frames during resize/titlebar layout. Keep
     // the last DOM anchor synchronously on the main thread, not via resize IPC.

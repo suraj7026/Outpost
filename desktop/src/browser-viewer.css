@@ -93,6 +93,55 @@
 .browser-tab-actions { margin-inline-start: auto; gap: 3px; flex: 0 0 auto; }
 .browser-tab-actions .task-workspace-toggle { position: static; inset: auto; inline-size: 32px; block-size: 32px; }
 
+.browser-size-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  block-size: 28px;
+  padding-inline: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.browser-size-trigger:hover,
+.browser-size-menu[open] > .browser-size-trigger {
+  color: var(--text);
+  background: var(--active);
+}
+.browser-size-items {
+  min-inline-size: 214px;
+  z-index: 8;
+}
+.browser-size-items button {
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+}
+.browser-size-option-copy {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-inline-size: 0;
+  gap: 1px;
+}
+.browser-size-option-copy strong {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+.browser-size-option-copy small {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.browser-size-check {
+  margin-inline-start: auto;
+  color: var(--positive);
+}
+
 .browser-toolbar {
   gap: 7px;
   flex: 0 0 auto;
@@ -233,6 +282,8 @@
   .browser-toolbar { gap: 4px; padding-inline: 5px; }
   .browser-history .browser-icon { inline-size: 27px; }
   .browser-take-control span { display: none; }
+  .browser-size-trigger { padding-inline: 6px; }
+  .browser-size-trigger span { display: none; }
 }
 
 .task-unified.workspace-enabled .workspace-panel:not(.workspace-panel-full) .browser-tab-strip {

@@ -11,9 +11,9 @@ button:disabled { opacity: 1; color: var(--subtle); background: var(--raised); b
 input, select, textarea { border-radius: 8px; }
 .primary { border-radius: 999px; padding: 8px 16px; }
 .send-button { border-radius: 50%; }
-.app-shell { --shell-inset: 12px; padding: var(--shell-inset); }
+.app-shell { --shell-inset: 0px; padding: 0; }
 .web-shell { grid-template-columns: 222px minmax(0, 1fr); }
-.main-shell { background: var(--surface); border-radius: 8px; overflow: clip; }
+.main-shell { background: var(--surface); border-radius: 0; overflow: clip; }
 
 .statusbar { border-top: 0; height: 28px; padding: 0 24px; }
 .web-sidebar { border-right: 0; padding: 20px 14px 12px; }
@@ -127,7 +127,7 @@ input, select, textarea { border-radius: 8px; }
 }
 @media (max-width: 780px) {
   .web-shell { grid-template-columns: 190px minmax(0, 1fr); }
-  .main-shell { border-radius: 16px; }
+  .main-shell { border-radius: 0; }
   .task-columns { display: block; }
   .evidence-column { margin: 0 12px 12px; height: calc(100% - 12px); }
   .show-conversation .evidence-column, .show-evidence .conversation-column { display: none; }
@@ -293,7 +293,7 @@ button { min-height: 34px; }
 
 }
 @media (max-width: 620px) {
-  .main-shell { border-radius: 6px; }
+  .main-shell { border-radius: 0; }
 
   .conversation-column { padding: 0 20px 12px; }
   .conversation { margin: 0 -8px; padding: 24px 8px 20px; }
@@ -308,26 +308,75 @@ button { min-height: 34px; }
   .composer-model { font-size: 11px; }
   .reply-composer .send-button { width: 36px; height: 36px; min-height: 36px; }
 }
-/* Only browser drawers change the outer inset; native desktop resizing must not
-   move sidebar content or its measured traffic-light anchor at breakpoints. */
+/* Edge-to-edge window layout: sidebar and main workspace meet cleanly along a hairline divider. */
 @media (max-width: 780px) {
-  .app-shell { --shell-inset: 8px; }
-  .main-shell { border-radius: 6px; }
+  .app-shell { --shell-inset: 0px; }
+  .main-shell { border-radius: 0; }
 }
 .web-shell.sidebar-overlay { grid-template-columns: minmax(0, 1fr); }
-.sidebar-overlay .web-sidebar { position: absolute; inset: var(--shell-inset) auto var(--shell-inset) var(--shell-inset); width: 234px; max-width: calc(100% - 2 * var(--shell-inset)); padding: 15px 16px 12px; border-radius: 8px; z-index: 6; background: var(--bg); }
-.app-shell { --sidebar-width: 222px; }
+.sidebar-overlay .web-sidebar { position: absolute; inset: 0 auto 0 0; width: 234px; max-width: 100%; padding: 16px 14px 14px 16px; border-right: 1px solid var(--line); border-radius: 0; box-shadow: 12px 0 36px rgb(0 0 0 / 28%); z-index: 6; background: var(--bg); }
+.app-shell { --sidebar-width: 222px; --sidebar-compact-width: 52px; }
 .web-shell.sidebar-push { grid-template-columns: 0px minmax(0, 1fr); }
 .web-shell.sidebar-push.sidebar-visible { grid-template-columns: var(--sidebar-width) minmax(0, 1fr); }
-.sidebar-push .web-sidebar { position: relative; inset: auto; width: var(--sidebar-width); padding: 15px 16px 12px calc(16px - var(--shell-inset)); grid-column: 1; grid-row: 1; border: 0; border-radius: 0; box-shadow: none; }
+.web-shell.sidebar-push.sidebar-compact { grid-template-columns: var(--sidebar-compact-width) minmax(0, 1fr); }
+.sidebar-push .web-sidebar { position: relative; inset: auto; width: var(--sidebar-width); padding: 16px 14px 14px 16px; grid-column: 1; grid-row: 1; border: 0; border-radius: 0; box-shadow: none; }
+.sidebar-push.sidebar-compact .web-sidebar { width: var(--sidebar-compact-width); margin-left: 0; padding: 0; align-items: center; }
+.compact-sidebar-rail { display: flex; flex-direction: column; align-items: center; width: 100%; height: 100%; min-height: 0; }
+.compact-traffic-lights { width: 100%; height: 12px; flex: none; }
+.desktop-window .compact-traffic-lights { height: 76px; }
+.compact-rail-top,
+.web-sidebar-compact nav.compact-rail-nav,
+.compact-rail-bottom { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 100%; margin: 0; flex: none; }
+.compact-rail-spacer { flex: 1; width: 100%; min-height: 16px; }
+.compact-rail-bottom { padding-bottom: 12px; }
+.web-sidebar-compact .compact-rail-button,
+.web-sidebar-compact nav.compact-rail-nav .compact-rail-button,
+.web-sidebar-compact .compact-rail-button.connection-nav {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  margin: 0;
+  gap: 0;
+  justify-content: center;
+  align-items: center;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--subtle);
+}
+.web-sidebar-compact .compact-rail-button:hover:not(:disabled):not([aria-current="page"]),
+.web-sidebar-compact nav.compact-rail-nav .compact-rail-button:hover:not(:disabled):not([aria-current="page"]),
+.web-sidebar-compact .compact-rail-button.connection-nav:hover:not(:disabled):not([aria-current="page"]) {
+  background: color-mix(in srgb, var(--active) 65%, transparent);
+  color: var(--text);
+}
+.web-sidebar-compact .compact-rail-button[aria-current="page"],
+.web-sidebar-compact nav.compact-rail-nav .compact-rail-button[aria-current="page"],
+.web-sidebar-compact .compact-rail-button.connection-nav[aria-current="page"] {
+  background: var(--active);
+  color: var(--text);
+}
+.web-sidebar-compact .server-update-indicator {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  margin: 0;
+  padding: 0;
+  gap: 0;
+  pointer-events: none;
+}
+.web-sidebar-compact .server-update-indicator svg { display: none; }
 /* Share the native traffic lights' midpoint from the window top to New task. */
-.sidebar-push .sidebar-chrome { height: calc(32px + 15px + var(--shell-inset)); margin: calc(-15px - var(--shell-inset)) 0 0; }
+.sidebar-push .sidebar-chrome { height: 56px; margin: -16px 0 0; }
 .sidebar-push .main-shell { grid-column: 2; grid-row: 1; }
 .sidebar-present .web-sidebar { display: flex; }
 .app-shell:not(.sidebar-present) .web-sidebar { display: none; }
 .sidebar-hidden .web-sidebar { transform: translateX(calc(-100% - 24px)); opacity: 0; pointer-events: none; }
 .web-sidebar[data-motion="opening"], .web-sidebar[data-motion="closing"] { will-change: transform, opacity; }
-.app-shell .sidebar-edge { position: absolute; z-index: 7; left: 0; top: 0; bottom: 0; width: var(--shell-inset); min-width: 0; padding: 0; border: 0; border-radius: 0; appearance: none; opacity: 0; background: transparent; box-shadow: none; transition: none; }
+.app-shell .sidebar-edge { position: absolute; z-index: 7; left: 0; top: 0; bottom: 0; width: 12px; min-width: 0; padding: 0; border: 0; border-radius: 0; appearance: none; opacity: 0; background: transparent; box-shadow: none; transition: none; }
 .app-shell .sidebar-edge:hover:not(:disabled), .app-shell .sidebar-edge:active { background: transparent; transform: none !important; }
 /* Focus immediately moves to the visible sidebar control, not a full-height strip. */
 .app-shell .sidebar-edge:focus-visible { outline: none; }
@@ -348,8 +397,8 @@ button { min-height: 34px; }
 .appearance-controls p { margin: 0; }
 html[data-glass="true"] { background: transparent; }
 html[data-glass="true"] .app-shell { background: color-mix(in srgb, var(--bg) var(--glass-opacity, 45%), transparent); }
-html[data-glass="true"] .web-sidebar { background: transparent; }
 html[data-glass="true"] .web-sidebar {
+  background: transparent;
   --sidebar-control-opacity: var(--glass-opacity, 45%);
   --sidebar-hover-opacity: min(100%, var(--sidebar-control-opacity) + 8%);
   --sidebar-selection-opacity: min(100%, var(--sidebar-control-opacity) + 17%);
@@ -380,6 +429,16 @@ html[data-glass="true"] .connection-nav:hover,
 html[data-glass="true"] .connection-nav[aria-current="page"],
 html[data-glass="true"] .connection-nav[aria-current="page"]:hover,
 html[data-glass="true"] .connection-nav .profile-avatar { background: transparent; }
+html[data-glass="true"] .web-sidebar-compact .compact-rail-button:hover:not(:disabled):not([aria-current="page"]),
+html[data-glass="true"] .web-sidebar-compact .compact-rail-button.connection-nav:hover:not(:disabled):not([aria-current="page"]) {
+  background: color-mix(in srgb, var(--active) var(--sidebar-hover-opacity), transparent);
+  color: var(--text);
+}
+html[data-glass="true"] .web-sidebar-compact .compact-rail-button[aria-current="page"],
+html[data-glass="true"] .web-sidebar-compact .compact-rail-button.connection-nav[aria-current="page"] {
+  background: color-mix(in srgb, var(--active) var(--sidebar-selection-opacity), transparent);
+  color: var(--text);
+}
 html[data-glass="true"] .connection-nav:hover,
 html[data-glass="true"] .connection-nav[aria-current="page"] { color: var(--text); }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {

@@ -418,6 +418,20 @@ test('Coordinator fast-paths task.queue.enqueue directly when task is idle with 
     assert.equal(resumed.data.state, 'queued');
     await coordinator.drain();
     assert.equal(startedPrompts.at(-1), 'Continue with new model while paused', 'Retry preserves the last accepted follow-up even before a Pi session exists');
+
+    for (let i = 0; i < 40 && db.need<Task>('task', taskId).data.state !== 'verifying'; i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    coordinator.command(cmd(deviceId, 'task.pause', taskId, db.need<Task>('task', taskId).revision));
+    await coordinator.drain();
+    const text = 'Resume straight from the composer';
+    const send = cmd(deviceId, 'task.resume', taskId, db.need<Task>('task', taskId).revision, { text });
+    coordinator.command(send);
+    coordinator.command(send);
+    await coordinator.drain();
+    assert.equal(startedPrompts.at(-1), text);
+    assert.equal(startedPrompts.filter(prompt => prompt === text).length, 1);
+    assert.equal(db.list('message').filter(row => row.data.taskId === taskId && row.data.text === text).length, 1);
   } finally {
     await coordinator.close();
     db.close();
@@ -490,6 +504,68 @@ test('Coordinator reverts stuck queue.steer after bounded retries instead of spi
     const item = db.need<QueueItem>('queue_item', q.id);
     assert.equal(item.data.state, 'queued', 'Queue item must revert from steering after bounded retries');
     assert.ok(item.data.error && item.data.error.includes('did not stop in time'), `Expected descriptive error, got: ${String(item.data.error)}`);
+  } finally {
+    await coordinator.close();
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Coordinator preserves queue.steer retry backoff when gate remains active after runtime is idle', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'outpost-coord-steer-gate-'));
+  const db = new Ledger(join(root, 'ledger.sqlite'));
+  const deviceId = id();
+  const worker = { request: async () => ({ ok: true }) } as unknown as WorkerClient;
+  const coordinator = new Coordinator(db, root, { worker });
+  try {
+    const taskId = id();
+    db.put<Task>('task', taskId, 0, {
+      goal: 'Busy gate tool',
+      profile: 'code',
+      provider: 'prov',
+      model: 'model-a',
+      state: 'running',
+      runId: id(),
+      instructionSequence: 1,
+      plan: [],
+      evidence: [],
+      blocker: null,
+    });
+    db.put('policy', taskId, 0, { mode: 'full_control' });
+
+    const gate = coordinator.gate(taskId);
+    let releaseTool!: () => void;
+    const toolGate = new Promise<void>(resolve => { releaseTool = resolve; });
+    gate.register('test.slow', {
+      version: 1,
+      effects: ['workspace.read'],
+      parse: value => value as Record<string, never>,
+      target: () => 'slow',
+      execute: async () => { await toolGate; return { ok: true }; },
+    });
+    const proposed = await gate.propose(taskId, 'test.slow', {});
+    const dispatching = gate.dispatch(proposed.id);
+    assert.equal(gate.isActive(taskId), true);
+
+    const q = coordinator.command(cmd(deviceId, 'task.queue.enqueue', taskId, 0, {
+      text: 'Steer while gate tool still settling',
+      modelRef: { providerId: 'prov', modelId: 'model-a' },
+    })) as { id: string; revision: number };
+    coordinator.command(cmd(deviceId, 'task.queue.steer', q.id, q.revision, {}));
+
+    const retries = (coordinator as unknown as { unsettledRetries: Map<string, { attempts: number; nextAttemptAt: number; alerted: boolean }> }).unsettledRetries;
+    await coordinator.drain();
+    assert.equal(retries.size, 1);
+    const firstAttempts = [...retries.values()][0]!.attempts;
+    assert.equal(firstAttempts, 1);
+
+    // Subsequent drain before backoff expires must NOT wipe unsettledRetries just because runtime is idle.
+    await coordinator.drain();
+    assert.equal(retries.size, 1);
+    assert.equal([...retries.values()][0]!.attempts, 1);
+
+    releaseTool();
+    await dispatching;
   } finally {
     await coordinator.close();
     db.close();
